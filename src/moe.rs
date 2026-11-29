@@ -1235,6 +1235,46 @@ fn tiled_tile_rows(rows: i32, experts: i32) -> i32 {
     if rows >= experts * 32 { 64 } else { 32 }
 }
 
+pub(crate) fn tiled_q8_dense(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: &Array,
+    tile_rows: i32,
+) -> Result<Array> {
+    if x.ndim() != 2 || x.dtype() != Dtype::Bfloat16 {
+        return Err(Exception::custom(
+            "dense tiled Q8 requires a BF16 [tokens, inputs] input",
+        ));
+    }
+    if weight.ndim() != 2
+        || scales.ndim() != 2
+        || biases.ndim() != 2
+        || weight.shape()[1] * 4 != x.shape()[1]
+        || weight.shape()[0] != scales.shape()[0]
+        || scales.shape() != biases.shape()
+        || weight.shape()[1] != scales.shape()[1] * 16
+    {
+        return Err(Exception::custom(
+            "invalid dense affine Q8 projection shapes",
+        ));
+    }
+    let rows = x.shape()[0];
+    if rows == 0 || ![32, 64].contains(&tile_rows) {
+        return Err(Exception::custom(
+            "dense tiled Q8 requires nonempty input and BM=32 or BM=64",
+        ));
+    }
+    let grouped = GroupedLinear {
+        weight: weight.reshape(&[1, weight.shape()[0], weight.shape()[1]])?,
+        scales: scales.reshape(&[1, scales.shape()[0], scales.shape()[1]])?,
+        biases: biases.reshape(&[1, biases.shape()[0], biases.shape()[1]])?,
+    };
+    let input = x.reshape(&[rows, 1, x.shape()[1]])?;
+    let ids = Array::zeros::<u32>(&[rows])?;
+    grouped.gather_tiled_with_rows(&input, &ids, None, tile_rows)
+}
+
 #[derive(Debug, Clone)]
 struct GroupedExperts {
     gate_proj: GroupedLinear,

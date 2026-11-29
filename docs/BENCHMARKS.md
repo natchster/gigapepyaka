@@ -78,6 +78,40 @@ The 1K chunk sweep at this stage produced 260.262 / 325.610 / 351.063 / 333.630 
 
 Rejected experiments include packed gate/up through stock grouped QMM (360.405 tok/s at 1K), BM=96/128 (471.509/421.199), BN=32 (481.118), adaptive BM=64/32 tails (477.853), and unrestricted gate/up pairing at 1K (496.226 versus 504.429 for separate projections). Temporary Q8-to-BF16 dequantization reached 264.441 tok/s at 1K with a 46.40 GB footprint and was removed.
 
+### Direct dense/shared/attention Q8 probe
+
+A working-tree experiment after `8ab037f` reused the sorted routed-expert tile as a one-expert dense projection. `GIGA_DENSE_Q8=tiled` explicitly selected BM=64 for every two-dimensional Q8 projection with at least 128 rows, covering the dense layer-0 MLP, shared experts, and GDN/MLA projections. Decode, BF16 projections, smaller prefill chunks, and the default path remained on stock MLX. Selected Q8 MLPs used the existing uncompiled fallback because MLX compilation cannot infer custom-kernel output shapes.
+
+The isolated comparison used deterministic synthetic Q8 weights and BF16 activations, two warmups per variant, seven samples, and alternating MLX/BM32/BM64 order. Each cell below is the median stock-MLX time followed by the faster of the two custom-variant medians; this is variant selection, not best-of-sample timing. No actual shape won at any length.
+
+| N | K | 128 MLX / custom, ms | 512 MLX / custom, ms | 1024 MLX / custom, ms |
+|---:|---:|---:|---:|---:|
+| 8192 | 2560 | 1.451 / 1.853 | 3.913 / 4.985 | 7.077 / 9.185 |
+| 2560 | 8192 | 1.020 / 1.706 | 3.799 / 6.746 | 7.055 / 12.834 |
+| 768 | 2560 | 0.226 / 0.445 | 0.465 / 1.254 | 0.840 / 2.352 |
+| 2560 | 768 | 0.213 / 0.320 | 0.908 / 1.186 | 1.256 / 1.875 |
+| 12288 | 2560 | 1.882 / 2.295 | 5.495 / 6.579 | 10.309 / 12.458 |
+| 2560 | 4096 | 0.548 / 0.902 | 2.189 / 3.621 | 3.885 / 6.665 |
+| 1536 | 2560 | 0.315 / 0.496 | 0.844 / 1.847 | 1.859 / 3.260 |
+| 6144 | 1536 | 0.508 / 0.715 | 2.114 / 2.645 | 3.571 / 4.369 |
+| 576 | 2560 | 0.218 / 0.492 | 0.386 / 1.246 | 0.680 / 2.342 |
+| 8192 | 512 | 0.804 / 0.887 | 1.348 / 1.638 | 2.225 / 2.764 |
+| 128 | 2560 | 0.168 / 0.462 | 0.209 / 1.323 | 0.263 / 2.348 |
+| 8192 | 1536 | 1.091 / 1.293 | 2.616 / 3.295 | 4.522 / 5.749 |
+| 4096 | 2560 | 0.562 / 0.883 | 2.300 / 3.421 | 3.907 / 6.068 |
+
+The end-to-end A/B used the saved clean `8ab037f` binary as control and `GIGA_DENSE_Q8=tiled` as the candidate. Warm rows used two warmups and five samples; cold rows were separate processes without warmup. Prompt IDs, chunk size, hardware, OS, AC power, and other settings match the current deterministic table. There was no concurrent GPU benchmark. Means are shown below; cold rows have one sample.
+
+| Prompt tokens | Control/candidate warm TTFT, s | Control/candidate warm tok/s | Control/candidate cold TTFT, s | Control/candidate cold tok/s |
+|---:|---:|---:|---:|---:|
+| 128 | 0.391725 / 0.541544 | 326.956 / 264.547 | 4.017878 / 4.258148 | 31.858 / 30.060 |
+| 512 | 1.023891 / 1.234106 | 500.215 / 415.139 | 4.632270 / 4.633258 | 110.529 / 110.505 |
+| 1024 | 2.065609 / 3.759871 | 495.898 / 323.384 | 5.240475 / 5.325690 | 195.402 / 192.276 |
+
+Warm control TTFT ranges were 0.386746–0.411271, 1.012849–1.061122, and 2.037875–2.140329 s. Candidate ranges were 0.427274–0.992035, 1.214836–1.296692, and 2.348192–6.323998 s; the outliers are retained. The fresh control's 495.898 tok/s at 1K was below the established 507.344 core result, while the candidate regressed further. Every control/candidate warmup and sample retained the existing 128/512/1024 output hashes. Actual-shape tests passed for both BM=32 and BM=64 at all 39 shape/length combinations under the existing `4 + 5%|expected|` bound with finite-value checks. No dense shape was promoted, and the current core table and defaults remain unchanged.
+
+A separate final default-path verification produced warm means of 329.874/501.727/435.434 tok/s and cold values of 29.309/119.817/209.280 tok/s at 128/512/1024. The final 1K warm TTFT range was 2.047495–5.565643 s; its outlier is retained, and this contested series does not replace the core result. All final hashes again matched.
+
 ## Decode and text round trips
 
 Commit `f7b2a41`, using the real instant prompt `Назови столицу России.`, 19 prompt tokens, 64 output tokens, EOS disabled, grouped QMM, 256-token prefill chunks, one warmup and three samples:
@@ -152,6 +186,17 @@ target/release/giga bench \
   --prefill-chunk-size 1024 \
   --samples 5 \
   --warmups 2
+```
+
+Set `GIGA_DENSE_Q8=tiled` to reproduce the rejected direct dense/shared/attention candidate; omit it or use `GIGA_DENSE_Q8=mlx` for the unchanged default. The isolated shape comparison is available as:
+
+```bash
+cargo build --release --example q8_prefill_bench
+target/release/examples/q8_prefill_bench \
+  --rows 8192 \
+  --inputs 2560 \
+  --tokens 1024 \
+  --samples 7
 ```
 
 Real-text decode/round-trip example:

@@ -216,6 +216,7 @@ The following environment variables select diagnostic fallbacks or experiments; 
 - `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence.
 - `GIGA_MOE_PREFILL=unsorted`: disable sorted grouped-MoE prefill.
 - `GIGA_MOE_Q8=mlx`: force stock sorted MLX grouped Q8 instead of custom tiled kernels.
+- `GIGA_DENSE_Q8=tiled`: enable the experimental direct tiled Q8 path for dense, shared-expert, and GDN/MLA prefill projections with at least 128 rows. It is not a measured win and is disabled by default; selected MLPs use their uncompiled fallback. `GIGA_DENSE_Q8=mlx` explicitly selects the default stock behavior. Decode is unaffected.
 - `GIGA_MOE_Q8_PAIR=separate`: disable medium-occupancy gate/up co-scheduling.
 - `GIGA_GDN_RECURRENT=fused`: enable the experimental custom DeltaNet decode recurrence. It is not the default and must not be assumed to preserve every golden output or improve speed.
 

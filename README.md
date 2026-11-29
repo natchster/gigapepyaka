@@ -76,7 +76,7 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB. Values below use the current default dispatch policy, shared with `50067b4`. Cold rows are separate first-touch processes; warm rows repeat measurement after warmups. Full conditions, raw ranges, output hashes, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB. Values below use the current default dispatch policy, shared with `50067b4`; the direct dense-Q8 probe after `8ab037f` did not change that policy or these core results. Cold rows are separate first-touch processes; warm rows repeat measurement after warmups. Full conditions, raw ranges, output hashes, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Prefill at different prompt sizes
 
