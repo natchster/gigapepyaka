@@ -1,0 +1,198 @@
+# GigaChat4 Q8 native-engine plan
+
+## Goal
+
+Build a fixed-model, Rust-orchestrated, Metal-accelerated local inference engine for `GigaChat4-37B-A4B-MLX-Q8`. It must accept an existing local model directory, never download model files automatically, provide a Splash-like local API, and validate outputs against the Python implementation and official model semantics.
+
+## Research conclusions
+
+### Splash
+
+Splash is C++20/Objective-C++/Metal, not Rust and not an MLX runtime. It loads MLX/GGUF checkpoints but executes its own native Metal implementation. Its relevant design choices are:
+
+- Fixed model dimensions and model-specific execution plans.
+- Separate kernels for prefill, ordinary decode, and speculative verification.
+- Direct compressed-weight execution without whole-model BF16 dequantization.
+- Explicit memory plans based on weights, draft state, request state, and runtime reserves.
+- GPU-side draft/verify/accept/state commit and overlap of draft execution with target command construction.
+- Paged prefix caches, recurrent-state snapshots, admission control, and memory-pressure eviction.
+- Per-GPU kernel calibration rather than copying settings between GPU generations.
+- Synthetic kernel tests, teacher-forced logits, cache/batch invariance, speculative rollback tests, sanitizers, and interleaved benchmarks.
+
+Sources: <https://inco.ai/blog/splash/> and <https://github.com/incoai/splash>.
+
+### GigaChat architecture
+
+The local checkpoint has 32 layers, hidden size 2560, vocabulary 128256, 24 Gated DeltaNet layers, eight MLA/DSA layers, 192 routed experts with top-8 plus one shared expert, and one dense NextN layer. General activations are BF16; routing, recurrent state, attention scores, and selected gates use FP32.
+
+The Q8 release uses MLX affine quantization, eight bits, group size 64. Packed weights are `uint32[out,in/4]` with BF16 scales and biases. Embeddings, routers, normalization parameters, low-rank gates, and small/sensitive projections remain BF16.
+
+Sources: <https://huggingface.co/ai-sage/GigaChat4-37B-A4B>, <https://giga.chat/blog/en/posts/gigachat-4-tech-report>, and the official SGLang implementation.
+
+### Measured baseline
+
+Stable real-chat ordinary decode is 27.24 tok/s and 36.72 ms/token. The best matched public Qwen3-Coder-30B-A3B Q8 result on M4 Pro/64 GB is 53.7 decode tok/s and 779.2 prefill tok/s at 1K context: <https://omlx.ai/benchmarks/performance/jdinbjhr>.
+
+Parity therefore requires 18.62 ms/token. Approximately 3.64 GB of active linear weights per token implies 195 GB/s at that target before state/cache traffic, around 72% of the M4 Pro's theoretical 273 GB/s bandwidth. This is ambitious and requires measurement at every step.
+
+### Current bottlenecks
+
+- `generate.py` calls `ids.tolist()` in each of 31 MoE layers, causing 31 host synchronization points per token.
+- Each token invokes approximately 945 Q8 and 353 BF16 matrix operations. MoE alone accounts for 837 Q8 calls.
+- Prompt processing calls the one-token model path for every token, including the full LM head at each position.
+- MLA caches concatenate the full K/V/index history on every token, causing quadratic copying over a sequence.
+- DeltaNet performs multiple separate passes over FP32 recurrent state.
+- Current MLA storage uses about 165888 bytes/token across eight layers, approximately 174 GB at 1M tokens.
+- Existing NextN performs additional work and shows no demonstrated net speedup despite 75% acceptance on one prompt.
+- Local output comparisons establish self-agreement, not official-model correctness. Router epsilon, indexer normalization, tie ordering, and reduction order need reference tests.
+- Existing long-prompt benchmarks were affected by heavy unrelated system load and must not be used as clean optimization targets.
+
+### Official inference optimizations to adapt
+
+The GigaChat technical report describes fused query/key/gate projections, fused RoPE/gating/cache writes, overlap of independent MLA and indexer work, factored/fused GatedNorm, direct kernel-input layouts, dense-prefill/sparse-decode handoff using a K-only indexer, and fused DSA scoring with exact top-K. NVIDIA kernel speedups are not assumed to transfer to Metal.
+
+## Backend decision
+
+Start with `oxiglade/mlx-rs` and targeted custom Metal kernels. It exposes MLX affine Q8, `gather_qmm`, fast RMS norm, advanced indexing, safetensors, and custom MSL kernels. Its in-progress Qwen3.5-MoE code contains related DeltaNet and routed-reduction implementations to use as source references, not stable drop-in dependencies.
+
+Rust owns model definitions, strict loading, scheduler, cache ownership, memory accounting, API, and tests. MLX owns the initial tensor runtime. A direct-Metal backend remains an escalation path if profiling shows MLX dispatch prevents parity. Candle is not the first choice because its Metal quantized path targets GGUF/GGUF-like layouts rather than MLX affine triplets.
+
+Use stable Hugging Face `tokenizers` and MiniJinja-compatible chat rendering. Run inference on one dedicated OS thread; optional Tokio/Axum serving stays outside the model's non-Send execution context.
+
+Also audit `../motionbricks-mlx/model-rs` for direct-Metal weight mapping, graph execution, kernel calibration, numerical parity, and testing patterns.
+
+## Performance contract
+
+Qualify ordinary, non-speculative decode before speculative modes.
+
+| Metric | Current | Public Qwen reference | Target |
+|---|---:|---:|---:|
+| Ordinary decode | 27.24 tok/s | 53.7 tok/s at 1K | >=54 tok/s |
+| TPOT | 36.72 ms | 18.62 ms | <=18.6 ms |
+| 1K prefill | No clean measurement | 779.2 tok/s | >=780 tok/s |
+| 1K TTFT | No clean measurement | ~1.3 s implied by PP | <=1.35 s |
+| 4K decode | No clean measurement | 45.3 tok/s | >=45 tok/s |
+| 8K decode | No clean measurement | 37.9 tok/s | >=38 tok/s |
+| Warm-run variability | Severe on long prompts | — | <=5% CV |
+| Correctness | Local self-agreement | — | Official per-op oracle and greedy agreement |
+
+Public Qwen results are targets, not a controlled local comparison. If Qwen is available locally later, run both models with identical token IDs, output lengths, warmups, and synchronization. Do not download it automatically.
+
+## Proposed architecture
+
+```text
+CLI / OpenAI-compatible local server
+        |
+Tokenizer + Jinja chat renderer
+        |
+Request scheduler / local model selection / admission control
+        |
+GigaChat static model descriptor
+        |
+Ordinary decode plan -- Verification plan -- Chunked prefill plan
+        |
+Transactional hybrid-state manager
+  DeltaNet recurrent/convolution state
+  MLA/DSA paged cache
+  Prefix snapshots
+  Speculative branch arenas
+        |
+Backend abstraction
+  MLX-rs + custom Metal initially
+  Direct Metal execution if required
+        |
+Mmap / safetensors / aligned model-specific weight images
+```
+
+Specialize three execution shapes: one-row decode, small-window verification, and configurable multi-row prefill. Do not assume one kernel is optimal for all three.
+
+## Milestones
+
+### 0. Correctness oracle, profiling, and backend feasibility
+
+- Freeze model revision, config, and weight hashes.
+- Produce official-reference fixtures for GatedNorm, clipped SwiGLU, router, DeltaNet, MLA, RoPE, DSA, soft cap, and NextN.
+- Separate BF16 architectural parity from Q8 quantization drift.
+- Capture Metal traces separating GPU execution, host graph construction, dispatch gaps, synchronization, and copies.
+- Microbenchmark actual Q8 shapes for M=1/2/4/8 and prefill chunks; compare dense Q8, grouped QMM, sorted routing, and gate/up packing.
+- Establish clean real-prompt baselines at 32/128/512/1024/2048/4096 tokens with at least 256 generated tokens.
+- Exit: per-layer time/memory budget and a demonstrated backend path capable of approaching the required bandwidth.
+
+### 1. Rust package and correct ordinary inference
+
+- Strict shard/key/shape/dtype validation and mixed Q8/BF16 loading.
+- Pre-resolved tensor handles and a static GigaChat descriptor.
+- Correct ordinary short-context inference using MLX primitives.
+- Instant/reasoning, Unicode, multi-turn, tools, and template token-ID tests.
+- Dense MLA through 2048 tokens before sparse selection.
+- Finite-value checks for state, logits, and attention.
+- Exit: per-operation/layer agreement and greedy token-ID agreement, including the 2048/2049 boundary.
+
+### 2. Ordinary decode optimization
+
+- Remove routing and token readbacks; keep IDs, weights, and greedy tokens on device.
+- Submit one decode step ahead with asynchronous evaluation.
+- Repack aligned expert-major arrays and benchmark `gather_qmm` against separate Q8 GEMV.
+- Fuse gate/up, clipped SwiGLU, down projection, route weighting, and reduction where profitable.
+- Add shape-specialized Q8 GEMV, fused GatedNorm/residual, and fused FP32 DeltaNet kernels.
+- Preallocate short-context MLA caches and eliminate history concatenation.
+- Escalate to direct Metal if MLX dispatch remains a first-order cost.
+- Exit: >=54 ordinary tok/s, no speculation, correct output, <=5% CV, and no per-layer routing readback.
+
+### 3. True batched/chunked prefill
+
+- Execute `[tokens,hidden]` projections and grouped token/expert pairs.
+- Compute only the final main LM head and omit cache-only NextN heads.
+- Implement causal multi-query MLA prefill.
+- Measure exact blocked/pipelined DeltaNet against chunked WY/parallel recurrence, preserving an exact fallback.
+- Sweep 256/512/1024/2048 chunks and record temporary-memory peaks.
+- Implement dense-prefill/sparse-decode handoff and fused DSA scoring/top-K for longer contexts.
+- Exit: >=780 prefill tok/s and <=1.35 s TTFT at 1K, 4K/8K targets, chunk-invariant output, and no unbounded logits/attention allocations.
+
+### 4. Hybrid state, long context, and prefix caching
+
+- Preallocated paged MLA storage, position writes, and DeltaNet convolution ring buffers.
+- Compressed latent MLA storage with absorbed/latent attention or selected-position expansion.
+- Explicit copy-on-write/scratch arenas for speculative branches.
+- Recurrent snapshots at prefix boundaries and cache identity including model/template revisions.
+- Admission and eviction based on measured memory plans.
+- Exit: cached/uncached equivalence, divergent-prefix isolation, rejection rollback at every position, 32K operation without swap, and no whole-history copies. Advertise 1M only if demonstrated on the target machine.
+
+### 5. Cost-aware recurrent MTP and optional DFlash2
+
+- Stop verification after rejection and avoid unusable logits and NextN heads.
+- Reuse the built-in layer for three recurrent draft steps and four verification positions with transactional state.
+- Move proposal, acceptance, and state selection to GPU where practical.
+- Adapt draft depth using measured committed-token cost, including plain decode as depth zero.
+- Add DFlash2 only if the matching draft artifact is supplied: persistent draft cache, GPU candidate selection, and swept verify widths.
+- Exit: ordinary-output agreement, correct stochastic residual/RNG behavior if supported, acceptance/cost telemetry, and no net regression with adaptive speculation. Stretch goal: 70–80+ tok/s on favorable content after ordinary parity.
+
+### 6. Splash-like local product and release qualification
+
+- Explicit `--model /path/to/local/model` configuration and no automatic downloads.
+- Local streaming/non-streaming HTTP API with OpenAI-compatible chat primitives where practical.
+- Instant/reasoning selection and GCML tool-call parsing.
+- Cancellation, OOM handling, observability, prefix-cache controls, and local benchmark commands.
+- Continuous batching only after single-stream parity.
+- Reproducible native packaging, sanitizers, numerical/performance CI, and published raw benchmark metadata.
+- Defer private-API Apple Neural Engine prefill until GPU prefill is stable.
+
+## Benchmark and validation discipline
+
+- Record exact model/config/weight hashes, native revisions, OS, hardware, power, low-power mode, thermal state, prompt IDs, sampling, cache state, chunk size, and speculation settings.
+- Separate cold process/first-touch weight loading, fresh warm prompts, exact repeated prompts, shared-prefix suffixes, multi-turn extension, and persistent cache hits.
+- Use interleaved A/B or ABBA runs, separate processes for cold tests, multiple warmups, and enough measured rounds for medians/tails.
+- Synchronize immediately around measured regions; use N-1 decode tokens when prefill emits the first token.
+- Compare per-op outputs, per-layer states, and final token IDs. Test every rejection position, divergent prefixes, cancellation, and OOM behavior.
+- Report draft/verify/rollback/host-sync time, acceptance by depth, bonus/correction tokens, and target positions evaluated.
+- Keep quality evaluation separate from speed and test quantized kernels for numerical drift.
+
+## Risks and non-goals
+
+- Rust translation alone is not an optimization.
+- `gather_qmm` and chunked recurrence require numerical and performance tests; neither is automatically faster at batch one.
+- High speculative acceptance does not imply speedup.
+- Continuous batching improves aggregate throughput, not necessarily one request's latency.
+- Direct Metal, DFlash2, ANE, continuous batching, and 1M context are separate large workstreams and must not be attempted simultaneously.
+- DFlash2 is blocked until the matching local artifact exists.
+- GigaChat4-37B-A4B has a noncommercial license with additional restrictions. Review it before redistribution or commercial use; preserve Splash and third-party notices when porting source.
