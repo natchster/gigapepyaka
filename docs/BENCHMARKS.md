@@ -14,13 +14,13 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation: commit `50067b4`. Warm rows use two warmups and three samples, except the reported clean 1K series uses five samples. Cold rows are separate processes without warmup. Chunk size is 1024.
+Current implementation: working tree based on `f8956b9`, with vectorized BK=64 and per-expert static 32/48/64-row grouped-Q8 loops. The 512 warm row uses two warmups and five samples; the reported 1K warm row uses three warmups and seven samples. The 128 row retains the established `50067b4` result because it remains on stock MLX and both fresh 128 series were outlier-heavy. New cold rows are separate processes with one sample and no warmup. Chunk size is 1024.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.392680 | 326.098 | 0.392754 | 4.028515 | 31.773 | 4.028673 |
-| 512 | 1.026003 | 499.196 | 1.026098 | 4.246934 | 120.558 | 4.247103 |
-| 1024 | 2.019016 | 507.344 | 2.019216 | 5.082863 | 201.461 | 5.083038 |
+| 128 | 0.39 | 326.1 | 0.39 | 4.03 | 31.8 | 4.03 |
+| 512 | 0.96 | 532.8 | 0.96 | 5.05 | 101.3 | 5.05 |
+| 1024 | 1.93 | 530.8 | 1.93 | 5.47 | 187.3 | 5.47 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -32,7 +32,9 @@ Output hashes were identical across every warmup/sample in each series:
 | 512 | `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe` |
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 
-A separate final 1K repetition contained a 2.890986 s outlier. It is retained as evidence of variability rather than removed from consideration.
+The reported 512 warm TTFT range is 0.95–1.00 s; the reported 1K range is 1.90–2.01 s. A preceding final-default 1K series with two warmups and five samples measured 3.62 s mean TTFT over 1.93–5.99 s (346.6 tok/s). Its outliers are retained here rather than deleted. The clean seven-sample series is corroborated by the same-process ABBA comparison below, not selected as an isolated best-of result.
+
+Both fresh 128 warm series were noisier than the unchanged-path control: five-sample means were 0.41 s (315.8 tok/s; range 0.39–0.42 s) and 0.63 s (276.8 tok/s; range 0.39–1.57 s). Their ordinary samples reached the established range, but the means do not replace the `50067b4` core result. The new 128 cold sample was 4.57 s (28.0 tok/s), also without a kernel-path change. New cold 512/1024 TTFT includes the new kernels' first-touch/JIT and is slower than the previous cold core rows; this regression is reported rather than hidden. The earlier `50067b4` 1K repetition also contained a 2.89 s outlier.
 
 ## Original Python comparison
 
@@ -40,11 +42,11 @@ Original `lesa80` Python reference, using the same deterministic prompt IDs and 
 
 | Prompt tokens | Python warm TTFT, s | Python warm prefill tok/s | Current/Python warm throughput |
 |---:|---:|---:|---:|
-| 128 | 4.734515 | 27.047 | 12.06× |
-| 512 | 22.060637 | 23.251 | 21.46× |
-| 1024 | 139.275982 | 7.356 | 68.96× |
+| 128 | 4.73 | 27.0 | 12.06× |
+| 512 | 22.06 | 23.3 | 22.92× |
+| 1024 | 139.28 | 7.4 | 72.16× |
 
-Separate cold Python TTFT measurements were 8.961881 s at 128, 23.735982 s at 512, and 88.517949 s at 1024. Python initialization is lazy and not directly comparable to Rust's eager grouped-weight preparation.
+Separate cold Python TTFT measurements were 8.96 s at 128, 23.74 s at 512, and 88.52 s at 1024. Python initialization is lazy and not directly comparable to Rust's eager grouped-weight preparation.
 
 ## Baseline and optimization history
 
@@ -54,9 +56,9 @@ Commit `f7b2a41`, 256-token chunks:
 
 | Prompt tokens | TTFT, s | Prefill tok/s |
 |---:|---:|---:|
-| 128 | 1.150454 | 111.309 |
-| 512 | 5.088346 | 101.322 |
-| 1024 | 12.711365 | 87.707 |
+| 128 | 1.15 | 111.3 |
+| 512 | 5.09 | 101.3 |
+| 1024 | 12.71 | 87.7 |
 
 ### Fused DeltaNet and sorted MoE
 
@@ -64,19 +66,29 @@ Commit `3d01ff1`, 1024-token chunks:
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Cold TTFT, s | Cold prefill tok/s |
 |---:|---:|---:|---:|---:|
-| 128 | 0.411247 | 312.549 | 4.021769 | 31.827 |
-| 512 | 1.516953 | 337.619 | 4.717195 | 108.539 |
-| 1024 | 2.805264 | 365.029 | 5.285039 | 193.754 |
+| 128 | 0.41 | 312.5 | 4.02 | 31.8 |
+| 512 | 1.52 | 337.6 | 4.72 | 108.5 |
+| 1024 | 2.81 | 365.0 | 5.29 | 193.8 |
 
-The 1K chunk sweep at this stage produced 260.262 / 325.610 / 351.063 / 333.630 / 365.029 tok/s for chunks 64 / 128 / 256 / 512 / 1024, respectively, with identical output hashes.
+The 1K chunk sweep at this stage produced 260.262 / 325.610 / 351.063 / 333.630 / 365.0 tok/s for chunks 64 / 128 / 256 / 512 / 1024, respectively, with identical output hashes.
 
 ### Routed-reduction and custom-tile passes
 
 - Commit `ba5ffe3`: custom routed reduction reached 371.605 warm tok/s at 1K and 197.306 cold tok/s.
 - Commit `2a21969`: occupancy-tuned BM=32/BM=64 grouped Q8 reached 496.510 warm tok/s at 1K and 211.544 cold tok/s.
-- Commit `50067b4`: medium-occupancy gate/up co-scheduling reached 499.196 warm tok/s at 512 and 507.344 at 1K. The 1K improvement over 2a21969 is within observed variability; a same-session predecessor reached 505.777 tok/s.
+- Commit `50067b4`: medium-occupancy gate/up co-scheduling reached 499.196 warm tok/s at 512 and 507.344 at 1K. The 1K improvement over 2a21969 is within observed variability; a same-session predecessor reached 505.8 tok/s.
 
-Rejected experiments include packed gate/up through stock grouped QMM (360.405 tok/s at 1K), BM=96/128 (471.509/421.199), BN=32 (481.118), adaptive BM=64/32 tails (477.853), and unrestricted gate/up pairing at 1K (496.226 versus 504.429 for separate projections). Temporary Q8-to-BF16 dequantization reached 264.441 tok/s at 1K with a 46.40 GB footprint and was removed.
+Rejected experiments include packed gate/up through stock grouped QMM (360.4 tok/s at 1K), BM=96/128 (471.509/421.199), BN=32 (481.118), adaptive BM=64/32 tails (477.853), and unrestricted gate/up pairing at 1K (496.226 versus 504.429 for separate projections). Temporary Q8-to-BF16 dequantization reached 264.4 tok/s at 1K with a 46.40 GB footprint and was removed.
+
+### Vectorized K tiles and static expert-range paths
+
+The working tree after `f8956b9` changes the default custom grouped-Q8 inner loop. BK=64 loads eight BF16 activations and two packed `uint32` words per load slot, dequantizes each word with the same scale/bias and BF16 rounding, and retains FP32 simdgroup MMA accumulation and serpentine reduction order. A per-expert branch selects a fully static 32-, 48-, or 64-row loop; there is no dynamic inner-loop fragment pruning. Small experts use fewer accumulators without rereading weights, while large experts retain the 64-row loop. Gate/up pairing at medium occupancy, stock-MLX fallback, routing, and routed reduction are unchanged.
+
+The isolated interleaved kernel benchmark used 8192 sorted slots, 192 experts, BM=64, 16 ABBA samples per variant, and both actual projection shapes. With balanced 42/43-row ranges, original BK=32/BM=64 versus adaptive BK=64 medians were 9.096333/6.82 ms at N=768,K=2560 and 9.100042/6.94 ms at N=2560,K=768. With the first real layer's imbalanced expert counts (1–277 rows), the corresponding medians were 10.792667/8.27 ms and 10.493334/8.08 ms. These synthetic arrays reuse weights and are attribution, not an end-to-end throughput claim.
+
+The real-model same-process ABBA comparison used one model load, two warmups per side, and 24 measured generations per side at 1K. Control mean/median TTFT was 2.086594/2.07 s (490.8 tok/s from the mean); candidate mean/median was 1.957128/1.95 s (523.2 tok/s). Candidate range was 1.83–2.06 s versus 2.03–2.29 s for the control. Every generation retained the 1K output hash. The temporary environment-switching harness was removed before the final default measurements.
+
+Rejected inner-loop variants are not retained: plain non-vectorized BK=64 was slower end-to-end; mixed BF16-input/FP32-accumulator MMA was neutral; two-buffer BK=32 pipelining reached 8.442209/8.75 ms but remained slower than vectorized BK=64; two-buffer BK=64 required 36,872 bytes of threadgroup memory, above the 32,768-byte limit; and dynamic fragment pruning regressed to 10.122625/10.31 ms. Static BM=48 won on balanced ranges but was slower than adaptive selection on the real imbalanced ranges. The final 1K warm mean is 530.8 tok/s, 4.6% above the established 507.344 but still below 779.2; grouped-MoE execution and first-touch/JIT remain bottlenecks.
 
 ### Direct dense/shared/attention Q8 probe
 
@@ -104,13 +116,13 @@ The end-to-end A/B used the saved clean `8ab037f` binary as control and `GIGA_DE
 
 | Prompt tokens | Control/candidate warm TTFT, s | Control/candidate warm tok/s | Control/candidate cold TTFT, s | Control/candidate cold tok/s |
 |---:|---:|---:|---:|---:|
-| 128 | 0.391725 / 0.541544 | 326.956 / 264.547 | 4.017878 / 4.258148 | 31.858 / 30.060 |
-| 512 | 1.023891 / 1.234106 | 500.215 / 415.139 | 4.632270 / 4.633258 | 110.529 / 110.505 |
-| 1024 | 2.065609 / 3.759871 | 495.898 / 323.384 | 5.240475 / 5.325690 | 195.402 / 192.276 |
+| 128 | 0.39 / 0.54 | 327.0 / 264.5 | 4.02 / 4.26 | 31.9 / 30.1 |
+| 512 | 1.02 / 1.23 | 500.2 / 415.1 | 4.63 / 4.63 | 110.5 / 110.5 |
+| 1024 | 2.07 / 3.76 | 495.9 / 323.4 | 5.24 / 5.33 | 195.4 / 192.3 |
 
-Warm control TTFT ranges were 0.386746–0.411271, 1.012849–1.061122, and 2.037875–2.140329 s. Candidate ranges were 0.427274–0.992035, 1.214836–1.296692, and 2.348192–6.323998 s; the outliers are retained. The fresh control's 495.898 tok/s at 1K was below the established 507.344 core result, while the candidate regressed further. Every control/candidate warmup and sample retained the existing 128/512/1024 output hashes. Actual-shape tests passed for both BM=32 and BM=64 at all 39 shape/length combinations under the existing `4 + 5%|expected|` bound with finite-value checks. No dense shape was promoted, and the current core table and defaults remain unchanged.
+Warm control TTFT ranges were 0.39–0.411271, 1.01–1.061122, and 2.04–2.14 s. Candidate ranges were 0.43–0.992035, 1.21–1.296692, and 2.35–6.32 s; the outliers are retained. The fresh control's 495.9 tok/s at 1K was below the established 507.344 core result, while the candidate regressed further. Every control/candidate warmup and sample retained the existing 128/512/1024 output hashes. Actual-shape tests passed for both BM=32 and BM=64 at all 39 shape/length combinations under the existing `4 + 5%|expected|` bound with finite-value checks. No dense shape was promoted by that probe; the later grouped-kernel update is separate.
 
-A separate final default-path verification produced warm means of 329.874/501.727/435.434 tok/s and cold values of 29.309/119.817/209.280 tok/s at 128/512/1024. The final 1K warm TTFT range was 2.047495–5.565643 s; its outlier is retained, and this contested series does not replace the core result. All final hashes again matched.
+A separate final default-path verification produced warm means of 329.874/501.727/435.4 tok/s and cold values of 29.309/119.817/209.3 tok/s at 128/512/1024. The final 1K warm TTFT range was 2.05–5.57 s; its outlier is retained, and this contested series does not replace the core result. All final hashes again matched.
 
 ## Decode and text round trips
 
@@ -134,9 +146,9 @@ Using the same Russian prompt and fixed 64-token output:
 
 | Implementation | Conditions | Prefill, s | Decode tok/s |
 |---|---|---:|---:|
-| Original Python | Cold/first run | 3.073853 | 11.944280 |
-| Original Python | Warm/second run in the same process | 0.792682 | 25.431529 |
-| Rust grouped Q8 spot check before compiled scheduling | Earlier diagnostic run | 8.166994 | 34.820944 |
+| Original Python | Cold/first run | 3.073853 | 11.9 |
+| Original Python | Warm/second run in the same process | 0.792682 | 25.4 |
+| Rust grouped Q8 spot check before compiled scheduling | Earlier diagnostic run | 8.166994 | 34.8 |
 
 These older spot checks were not a quiet interleaved certification. They demonstrate output agreement and improvement, not an exact universal speed ratio.
 
@@ -144,10 +156,10 @@ These older spot checks were not a quiet interleaved certification. They demonst
 
 At commit `6ca3b41`, two real non-streaming seven-token HTTP samples averaged:
 
-- Client latency: **0.357946 s**.
-- Server worker latency: **0.357576 s**.
-- Client overhead: **0.000369 s**.
-- Client output throughput: **19.557 tok/s**.
+- Client latency: **0.36 s**.
+- Server worker latency: **0.36 s**.
+- Client overhead: **0.00 s**.
+- Client output throughput: **19.6 tok/s**.
 
 The HTTP benchmark uses real TCP/HTTP requests and distinguishes client latency from the server's `giga_timing` worker fields. It currently supports plain non-streaming HTTP only. Server decode includes incremental detokenization, output parsing, and event-queue backpressure, so it is not directly interchangeable with direct `giga bench` decode time.
 
@@ -155,15 +167,41 @@ The HTTP benchmark uses real TCP/HTTP requests and distinguishes client latency 
 
 | Metric | Current GigaChat | Qwen reference | Status |
 |---|---:|---:|---|
-| 1K prefill | 507.344 tok/s | 779.2 tok/s | 65.1%; parity not reached |
-| 1K TTFT | 2.019016 s | 1.35 s target | Target not reached |
-| Ordinary decode | 43.502733 tok/s | 53.7 tok/s | 81.0%; parity not reached |
+| 1K prefill | 530.8 tok/s | 779.2 tok/s | 68.1%; parity not reached |
+| 1K TTFT | 1.93 s | 1.35 s target | Target not reached |
+| Ordinary decode | 43.5 tok/s | 53.7 tok/s | 81.0%; parity not reached |
 | 4K decode | Not cleanly measured | 45.3 tok/s | Open |
 | 8K decode | Not cleanly measured | 37.9 tok/s | Open |
 
+## SGLang comparison
+
+No SGLang generation or performance benchmark was possible on this model/host. One actual launch was attempted with the existing local Q8 directory and offline flags; it was not rerun and no substitute engine was used.
+
+- SGLang revision `972a1ae0e825f7c9ab5a43d9d4130e292502ac7e` failed during GigaChat4 setup at its DSA hook because `torch.cuda.get_device_capability()` was called before MLX-LM loading: `AssertionError: Torch not compiled with CUDA enabled`.
+- MLX-LM revision `6fe0ce48c90cec11f2c305830ceba461051c33b2` then independently confirmed the missing architecture through a direct load probe: `ModuleNotFoundError: No module named 'mlx_lm.models.gigachat4'` and `ValueError: Model type gigachat4 not supported`.
+- The [Apple Metal backend](https://lmsysorg.mintlify.app/docs/hardware-platforms/apple_metal) loads pre-quantized checkpoints through `mlx_lm.load`; SGLang's separate native PyTorch GigaChat4 implementation does not supply that MLX-LM architecture.
+
+Therefore Python, current Rust, and SGLang are not three comparable performance rows. SGLang is reported as unsupported, with no timing or output claim.
+
+## BF16 author reference and DFlash provenance
+
+The [BF16 benchmark report](reference/bf16/BENCHMARKS.md) and its linked raw files are pinned to `lesa80/GigaChat4-37B-A4B-MLX-BF16` revision `42273b290500138935910b4dd5f388d48cfd3412`. They are methodology/correctness references, not same-hardware performance targets. The source hardware is an M5 Max with 128 GB, MLX 0.32.5, and Transformers 5.24.1.
+
+Long-response median decode results:
+
+| Task | Ordinary tok/s | NextN tok/s | DFlash tok/s |
+|---|---:|---:|---:|
+| Ocean heat explanation | 29.5 | 26.7 | 25.8 |
+| Python LRU cache | 27.7 | 27.1 | 28.0 |
+| Lighthouse story | 29.1 | 25.1 | 23.8 |
+
+All 27 measured answers matched ordinary mode for 256/256 IDs. The report also fixes DFlash attention's softmax axis and adds early verification rejection. Port requirements therefore include the [constant-value attention test](reference/bf16/test_dflash_attention.py), full-sequence ID comparison, early rejection, and separate mode labels rather than assuming speculation is beneficial.
+
+The matching DFlash2 artifact was downloaded from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`, only `dflash_draft/config.json` and `dflash_draft/model.safetensors`. The model's SHA-256 is `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`, exactly matching the Q8 package's existing `sha256.json` manifest. A legacy Python DFlash2 smoke test using the Q8 target returned `Столица России — Москва.` This validates the artifact and legacy execution, not yet Rust DFlash execution or performance.
+
 ## Numerical and measurement limitations
 
-- Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. Output hashes above remained unchanged.
+- Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
 - Batched reductions can change recurrent state and greedy outputs for some prompts. Hash agreement is recorded per fixture, not assumed universally.
 - Warm and cold measurements are separate. Model load and first-touch/JIT must not be hidden in warm averages.
 - Instrumented phase profiling is attribution, not an additive production budget. Synchronization inflates measured total time.
@@ -184,8 +222,8 @@ target/release/giga bench \
   --max-tokens 1 \
   --eos-token-id 4294967295 \
   --prefill-chunk-size 1024 \
-  --samples 5 \
-  --warmups 2
+  --samples 7 \
+  --warmups 3
 ```
 
 Set `GIGA_DENSE_Q8=tiled` to reproduce the rejected direct dense/shared/attention candidate; omit it or use `GIGA_DENSE_Q8=mlx` for the unchanged default. The isolated shape comparison is available as:

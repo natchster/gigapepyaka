@@ -211,6 +211,8 @@ Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` w
 
 ## Experimental controls and fallbacks
 
+The matching DFlash2 draft is available locally from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`. Only its `dflash_draft/` files were downloaded. Its model SHA-256 is `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`, matching the Q8 manifest. A legacy Python DFlash2 smoke test succeeded with `Столица России — Москва.` Rust DFlash support and performance are not yet claimed; ordinary generation remains the default.
+
 The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
 
 - `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence.

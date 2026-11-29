@@ -76,17 +76,17 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB. Values below use the current default dispatch policy, shared with `50067b4`; the direct dense-Q8 probe after `8ab037f` did not change that policy or these core results. Cold rows are separate first-touch processes; warm rows repeat measurement after warmups. Full conditions, raw ranges, output hashes, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vectorized 64-wide K tiles and static 32/48/64-row paths selected from each expert's sorted range. The unchanged 128-token path retains its established `50067b4` result. Cold rows are separate first-touch processes; warm rows repeat measurement after warmups. Full conditions, raw ranges, output hashes, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Prefill at different prompt sizes
 
 | Prompt tokens | Original Python warm tok/s | Rust baseline `f7b2a41` warm tok/s | Current warm TTFT, s | Current warm tok/s | Current cold TTFT, s | Current cold tok/s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 27.047 | 111.309 | 0.392680 | 326.098 | 4.028515 | 31.773 |
-| 512 | 23.251 | 101.322 | 1.026003 | 499.196 | 4.246934 | 120.558 |
-| 1024 | 7.356 | 87.707 | 2.019016 | 507.344 | 5.082863 | 201.461 |
+| 128 | 27.0 | 111.3 | 0.39 | 326.1 | 4.03 | 31.8 |
+| 512 | 23.3 | 101.3 | 0.96 | 532.8 | 5.05 | 101.3 |
+| 1024 | 7.4 | 87.7 | 1.93 | 530.8 | 5.47 | 187.3 |
 
-The public Qwen3-Coder Q8 reference is **779.2 prefill tok/s at 1K**. Current warm throughput is 65.1% of that reference; parity is not achieved.
+The public Qwen3-Coder Q8 reference is **779.2 prefill tok/s at 1K**. Current warm throughput is 68.1% of that reference; parity is not achieved.
 
 ### Decode and text round trip
 
@@ -94,10 +94,10 @@ Real instant Russian prompt, 19 input tokens, 64 output tokens, EOS disabled. Cu
 
 | Implementation | Conditions | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
-| Original Python | Cold/first run | 11.944 | — |
-| Original Python | Warm/second run | 25.432 | — |
-| Rust baseline `6ca3b41` | Warm, one warmup/three samples | 35.460 | 32.647 |
-| Current Rust | Warm, one warmup/three samples | **43.503** | **39.321** |
+| Original Python | Cold/first run | 11.9 | — |
+| Original Python | Warm/second run | 25.4 | — |
+| Rust baseline `6ca3b41` | Warm, one warmup/three samples | 35.5 | 32.6 |
+| Current Rust | Warm, one warmup/three samples | **43.5** | **39.3** |
 
 The Qwen reference is **53.7 decode tok/s**. Current decode is 81.0% of that reference; parity is not achieved. All current warmup/sample outputs retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
 
@@ -133,6 +133,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-The engine reproduces the Python reference IDs for the documented Russian instant prompt and substantially beats its prefill throughput. Qwen parity, universal numerical equivalence, stable worst-case long-context latency, concurrent serving, and non-greedy sampling remain unfinished. Experimental kernels are opt-in unless a measured default is documented.
+The engine reproduces the Python reference IDs for the documented Russian instant prompt and substantially beats its prefill throughput. **SGLang has no benchmark result here:** its current Apple MLX path lacks the GigaChat4 architecture and its launch also hits a CUDA-only capability check; see [the exact SGLang blockers](docs/BENCHMARKS.md#sglang-comparison). Qwen parity, universal numerical equivalence, stable worst-case long-context latency, concurrent serving, and non-greedy sampling remain unfinished. Experimental kernels are opt-in unless a measured default is documented.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.

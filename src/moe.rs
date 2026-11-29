@@ -262,7 +262,7 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         tile_rows: i32,
     ) -> Result<Array> {
-        let mut outputs = self.gather_tiled_impl(x, ids, lhs_indices, tile_rows, None)?;
+        let mut outputs = self.gather_tiled_impl(x, ids, lhs_indices, tile_rows, None, 64, true)?;
         Ok(outputs.remove(0))
     }
 
@@ -274,7 +274,8 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         tile_rows: i32,
     ) -> Result<(Array, Array)> {
-        let mut outputs = self.gather_tiled_impl(x, ids, lhs_indices, tile_rows, Some(other))?;
+        let mut outputs =
+            self.gather_tiled_impl(x, ids, lhs_indices, tile_rows, Some(other), 64, true)?;
         let second = outputs.pop().expect("paired Q8 kernel returns two outputs");
         let first = outputs.pop().expect("paired Q8 kernel returns two outputs");
         Ok((first, second))
@@ -287,7 +288,10 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         tile_rows: i32,
         other: Option<&GroupedLinear>,
+        block_k: i32,
+        adaptive: bool,
     ) -> Result<Vec<Array>> {
+        let adaptive = adaptive && tile_rows == 64 && block_k == 64;
         const BN: i32 = 64;
         const THREADS: i32 = 256;
         let experts = self.weight.shape()[0];
@@ -316,16 +320,15 @@ impl GroupedLinear {
 // Tile structure adapted from motionbricks-mlx/model-rs gemm_mma (Apache-2.0).
 // Modifications Copyright 2026 The motionbricks-mlx Authors (see its NOTICE).
 // Original model Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, Apache-2.0.
+using bfloat8v = metal::vec<bfloat, 8>;
 constexpr int BN = 64;
-constexpr int BK = 32;
 constexpr int WM = 2;
 constexpr int WN = 4;
 constexpr int NT = WM * WN * 32;
-constexpr int TM = BM / (8 * WM);
 constexpr int TN = BN / (8 * WN);
 constexpr int LDS = BK + 8;
-constexpr int SA = BM * BK / 4 / NT;
-constexpr int SB = BN * BK / 4 / NT;
+constexpr int LDV = BK == 64 ? 8 : 4;
+constexpr int SB = (BN * BK / LDV + NT - 1) / NT;
 threadgroup bfloat As[BM * LDS];
 threadgroup bfloat Bs[BN * LDS];
 threadgroup int bounds[2];
@@ -363,118 +366,155 @@ const short fm = (qid & 4) + ((short(lane) / 2) % 4);
 const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
 const short tm = 8 * (short(sg) / WN);
 const short tn = 8 * (short(sg) % WN);
-int a_r[SA], a_c[SA], b_r[SB], b_c[SB];
+int b_r[SB], b_c[SB];
 device const uint* bq_src[SB];
 size_t weight_rows[SB];
 bool b_valid[SB];
 #pragma clang loop unroll(full)
-for (int s = 0; s < SA; ++s) {
-    int i = tid + s * NT;
-    a_r[s] = i / (BK / 4);
-    a_c[s] = (i % (BK / 4)) * 4;
-}
-#pragma clang loop unroll(full)
 for (int s = 0; s < SB; ++s) {
-    int i = tid + s * NT;
-    b_r[s] = i / (BK / 4);
-    b_c[s] = (i % (BK / 4)) * 4;
+    int i = min(int(tid) + s * NT, BN * BK / LDV - 1);
+    b_r[s] = i / (BK / LDV);
+    b_c[s] = (i % (BK / LDV)) * LDV;
     b_valid[s] = n0 + b_r[s] < N;
     int row = min(n0 + b_r[s], N - 1);
     size_t weight_row = size_t(expert) * N + row;
     weight_rows[s] = weight_row;
     bq_src[s] = w + weight_row * (K / 4) + b_c[s] / 4;
 }
-const threadgroup bfloat* a_base = As + (tm + fm) * LDS + fn;
-const threadgroup bfloat* b_base = Bs + (tn + fn) * LDS + fm;
-for (int begin_row = begin; begin_row < end; begin_row += BM) {
-    device const bfloat* a_src[SA];
-    bool a_valid[SA];
+auto compute_rows = [&](auto tile) {
+    constexpr int ROWS = decltype(tile)::value;
+    constexpr int TM = ROWS / (8 * WM);
+    constexpr int SA = (ROWS * BK / LDV + NT - 1) / NT;
+    int a_r[SA], a_c[SA];
 #pragma clang loop unroll(full)
     for (int s = 0; s < SA; ++s) {
-        int row = begin_row + a_r[s];
-        a_valid[s] = row < end;
-        row = min(row, end - 1);
-        int source = GATHER ? int(lhs_indices[row]) : row;
-        a_src[s] = x + size_t(source) * K + a_c[s];
+        int i = min(int(tid) + s * NT, ROWS * BK / LDV - 1);
+        a_r[s] = i / (BK / LDV);
+        a_c[s] = (i % (BK / LDV)) * LDV;
     }
-    simdgroup_float8x8 acc[TM][TN];
-#pragma clang loop unroll(full)
-    for (int i = 0; i < TM; ++i)
-#pragma clang loop unroll(full)
-        for (int j = 0; j < TN; ++j)
-            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    for (int k0 = 0; k0 < K; k0 += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int begin_row = begin; begin_row < end; begin_row += ROWS) {
+        device const bfloat* a_src[SA];
+        bool a_valid[SA];
 #pragma clang loop unroll(full)
         for (int s = 0; s < SA; ++s) {
-            bfloat4 value = bfloat4(0);
-            if (a_valid[s])
-                value = *(device const bfloat4*)(a_src[s] + k0);
-            *(threadgroup bfloat4*)(As + a_r[s] * LDS + a_c[s]) = value;
+            int row = begin_row + a_r[s];
+            a_valid[s] = row < end;
+            row = min(row, end - 1);
+            int source = GATHER ? int(lhs_indices[row]) : row;
+            a_src[s] = x + size_t(source) * K + a_c[s];
         }
-        const int group = k0 / 64;
+        simdgroup_float8x8 acc[TM][TN];
 #pragma clang loop unroll(full)
-        for (int s = 0; s < SB; ++s) {
-            bfloat4 value = bfloat4(0);
-            if (b_valid[s]) {
-                uint q = bq_src[s][k0 / 4];
+        for (int i = 0; i < TM; ++i)
+#pragma clang loop unroll(full)
+            for (int j = 0; j < TN; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int k0 = 0; k0 < K; k0 += BK) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int s = 0; s < SA; ++s) {
+                threadgroup bfloat* dst = As + a_r[s] * LDS + a_c[s];
+                if (BK == 64) {
+                    bfloat8v value = bfloat8v(0);
+                    if (a_valid[s])
+                        value = *(device const bfloat8v*)(a_src[s] + k0);
+                    *(threadgroup bfloat8v*)dst = value;
+                } else {
+                    bfloat4 value = bfloat4(0);
+                    if (a_valid[s])
+                        value = *(device const bfloat4*)(a_src[s] + k0);
+                    *(threadgroup bfloat4*)dst = value;
+                }
+            }
+            const int group = k0 / 64;
+#pragma clang loop unroll(full)
+            for (int s = 0; s < SB; ++s) {
+                threadgroup bfloat* dst = Bs + b_r[s] * LDS + b_c[s];
                 size_t scale_index = weight_rows[s] * (K / 64) + group;
                 float scale = float(projection == 0 ? scales0[scale_index] : scales1[scale_index]);
                 float bias = float(projection == 0 ? biases0[scale_index] : biases1[scale_index]);
-                float4 dequantized = float4(
-                    float(q & 0xff),
-                    float((q >> 8) & 0xff),
-                    float((q >> 16) & 0xff),
-                    float(q >> 24)) * scale + bias;
-                value = bfloat4(dequantized);
+                if (BK == 64) {
+                    bfloat8v value = bfloat8v(0);
+                    if (b_valid[s]) {
+                        uint2 q = *(device const uint2*)(bq_src[s] + k0 / 4);
+                        float4 low = float4(
+                            float(q.x & 0xff),
+                            float((q.x >> 8) & 0xff),
+                            float((q.x >> 16) & 0xff),
+                            float(q.x >> 24)) * scale + bias;
+                        float4 high = float4(
+                            float(q.y & 0xff),
+                            float((q.y >> 8) & 0xff),
+                            float((q.y >> 16) & 0xff),
+                            float(q.y >> 24)) * scale + bias;
+                        value = bfloat8v(bfloat4(low), bfloat4(high));
+                    }
+                    *(threadgroup bfloat8v*)dst = value;
+                } else {
+                    bfloat4 value = bfloat4(0);
+                    if (b_valid[s]) {
+                        uint q = bq_src[s][k0 / 4];
+                        float4 dequantized = float4(
+                            float(q & 0xff),
+                            float((q >> 8) & 0xff),
+                            float((q >> 16) & 0xff),
+                            float(q >> 24)) * scale + bias;
+                        value = bfloat4(dequantized);
+                    }
+                    *(threadgroup bfloat4*)dst = value;
+                }
             }
-            *(threadgroup bfloat4*)(Bs + b_r[s] * LDS + b_c[s]) = value;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const threadgroup bfloat* a_base = As + (tm + fm) * LDS + fn;
+            const threadgroup bfloat* b_base = Bs + (tn + fn) * LDS + fm;
+#pragma clang loop unroll(full)
+            for (int kk = 0; kk < BK; kk += 8) {
+                simdgroup_float8x8 a[TM], b[TN];
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int i = 0; i < TM; ++i) {
+                    const threadgroup bfloat* ap = a_base + (i * 8 * WM) * LDS + kk;
+                    reinterpret_cast<thread float2&>(a[i].thread_elements()) =
+                        float2(float(ap[0]), float(ap[1]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < TN; ++j) {
+                    const threadgroup bfloat* bp = b_base + (j * 8 * WN) * LDS + kk;
+                    reinterpret_cast<thread float2&>(b[j].thread_elements()) =
+                        float2(float(bp[0]), float(bp[LDS]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+                    for (int jj = 0; jj < TN; ++jj) {
+                        const int j = (i % 2) ? (TN - 1 - jj) : jj;
+                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                    }
+                }
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
-        for (int kk = 0; kk < BK; kk += 8) {
-            simdgroup_float8x8 a[TM], b[TN];
-            simdgroup_barrier(mem_flags::mem_none);
-#pragma clang loop unroll(full)
-            for (int i = 0; i < TM; ++i) {
-                const threadgroup bfloat* ap = a_base + (i * 8 * WM) * LDS + kk;
-                reinterpret_cast<thread float2&>(a[i].thread_elements()) =
-                    float2(float(ap[0]), float(ap[1]));
-            }
-            simdgroup_barrier(mem_flags::mem_none);
+        for (int i = 0; i < TM; ++i) {
 #pragma clang loop unroll(full)
             for (int j = 0; j < TN; ++j) {
-                const threadgroup bfloat* bp = b_base + (j * 8 * WN) * LDS + kk;
-                reinterpret_cast<thread float2&>(b[j].thread_elements()) =
-                    float2(float(bp[0]), float(bp[LDS]));
-            }
-            simdgroup_barrier(mem_flags::mem_none);
+                auto elements = acc[i][j].thread_elements();
+                const int row = begin_row + tm + i * 8 * WM + fm;
+                const int column = n0 + tn + j * 8 * WN + fn;
+                if (row >= end) continue;
 #pragma clang loop unroll(full)
-            for (int i = 0; i < TM; ++i) {
-#pragma clang loop unroll(full)
-                for (int jj = 0; jj < TN; ++jj) {
-                    const int j = (i % 2) ? (TN - 1 - jj) : jj;
-                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                for (int c = 0; c < 2; ++c) {
+                    int n = column + c;
+                    if (n < N) out[size_t(row) * N + n] = bfloat(elements[c]);
                 }
             }
         }
     }
-#pragma clang loop unroll(full)
-    for (int i = 0; i < TM; ++i) {
-#pragma clang loop unroll(full)
-        for (int j = 0; j < TN; ++j) {
-            auto elements = acc[i][j].thread_elements();
-            const int row = begin_row + tm + i * 8 * WM + fm;
-            const int column = n0 + tn + j * 8 * WN + fn;
-            if (row >= end) continue;
-#pragma clang loop unroll(full)
-            for (int c = 0; c < 2; ++c) {
-                int n = column + c;
-                if (n < N) out[size_t(row) * N + n] = bfloat(elements[c]);
-            }
-        }
-    }
-}
+};
+if (ADAPTIVE && end - begin <= 32) compute_rows(metal::integral_constant<int, 32>{});
+else if (ADAPTIVE && end - begin <= 48) compute_rows(metal::integral_constant<int, 48>{});
+else compute_rows(metal::integral_constant<int, BM>{});
 "#,
             MetalKernelOptions {
                 ensure_row_contiguous: true,
@@ -514,11 +554,13 @@ for (int begin_row = begin; begin_row < end; begin_row += BM) {
                 fast::MetalKernelApplyOptions {
                     template_args: vec![
                         ("BM".into(), TemplateArg::Int(tile_rows)),
+                        ("BK".into(), TemplateArg::Int(block_k)),
                         ("K".into(), TemplateArg::Int(inputs)),
                         ("N".into(), TemplateArg::Int(outputs)),
                         ("M".into(), TemplateArg::Int(rows)),
                         ("GATHER".into(), TemplateArg::Bool(gather_rows)),
                         ("PAIR".into(), TemplateArg::Bool(pair)),
+                        ("ADAPTIVE".into(), TemplateArg::Bool(adaptive)),
                     ],
                     ..Default::default()
                 },
@@ -1769,22 +1811,32 @@ mod tests {
             .reshape(&[rows, linear.weight.shape()[1]])
             .unwrap();
         let expected_values = expected.to_vec_cast::<f32>().unwrap();
-        for tile_rows in [32, 64] {
-            let actual = linear
-                .gather_tiled_with_rows(&x, &ids, lhs, tile_rows)
-                .unwrap();
-            assert_eq!(actual.shape(), expected.shape());
-            let actual_values = actual.to_vec_cast::<f32>().unwrap();
-            for (index, (&actual, &expected)) in
-                actual_values.iter().zip(&expected_values).enumerate()
-            {
-                let difference = (actual - expected).abs();
-                assert!(
-                    actual.is_finite()
-                        && expected.is_finite()
-                        && difference <= max_abs + 0.05 * expected.abs(),
-                    "BM={tile_rows}, rows={rows}, gather={gather}, element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
-                );
+        for tile_rows in [32, 48, 64] {
+            let baseline = linear
+                .gather_tiled_impl(&x, &ids, lhs, tile_rows, None, 32, false)
+                .unwrap()
+                .remove(0);
+            for block_k in [32, 64] {
+                for adaptive in [false, true] {
+                    let actual = linear
+                        .gather_tiled_impl(&x, &ids, lhs, tile_rows, None, block_k, adaptive)
+                        .unwrap()
+                        .remove(0);
+                    assert_eq!(actual.shape(), expected.shape());
+                    assert_same_bf16(&actual, &baseline);
+                    let actual_values = actual.to_vec_cast::<f32>().unwrap();
+                    for (index, (&actual, &expected)) in
+                        actual_values.iter().zip(&expected_values).enumerate()
+                    {
+                        let difference = (actual - expected).abs();
+                        assert!(
+                            actual.is_finite()
+                                && expected.is_finite()
+                                && difference <= max_abs + 0.05 * expected.abs(),
+                            "BM={tile_rows}, BK={block_k}, adaptive={adaptive}, rows={rows}, gather={gather}, element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -2040,7 +2092,9 @@ mod tests {
                 assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
             }
         }
-        for rows in [64, 65, 127, 128, 129, 130] {
+        for rows in [
+            1, 16, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 97, 127, 128, 129, 130,
+        ] {
             let ids = vec![0_u32; rows];
             for gather in [false, true] {
                 assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
@@ -2073,26 +2127,34 @@ mod tests {
         let lhs = (0..130_u32).rev().collect::<Vec<_>>();
         let lhs = Array::from_slice(&lhs, &[130]);
         for tile_rows in [32, 64] {
-            let (actual_gate, actual_up) = gate
-                .gather_tiled_pair_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
-                .unwrap();
-            let expected_gate = gate
-                .gather_tiled_with_rows(&x, &ids, Some(&lhs), tile_rows)
-                .unwrap();
-            let expected_up = up
-                .gather_tiled_with_rows(&x, &ids, Some(&lhs), tile_rows)
-                .unwrap();
-            assert_same_bf16(&actual_gate, &expected_gate);
-            assert_same_bf16(&actual_up, &expected_up);
-            let actual_hidden = gate
-                .gather_tiled_swiglu_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
-                .unwrap();
-            let expected_hidden = clipped_swiglu(&expected_gate, &expected_up).unwrap();
-            assert_bf16_close(
-                &actual_hidden,
-                &expected_hidden.to_vec_cast::<f32>().unwrap(),
-                2,
-            );
+            for block_k in [32, 64] {
+                let mut paired = gate
+                    .gather_tiled_impl(&x, &ids, Some(&lhs), tile_rows, Some(&up), block_k, false)
+                    .unwrap();
+                let actual_up = paired.pop().unwrap();
+                let actual_gate = paired.pop().unwrap();
+                let expected_gate = gate
+                    .gather_tiled_impl(&x, &ids, Some(&lhs), tile_rows, None, block_k, false)
+                    .unwrap()
+                    .remove(0);
+                let expected_up = up
+                    .gather_tiled_impl(&x, &ids, Some(&lhs), tile_rows, None, block_k, false)
+                    .unwrap()
+                    .remove(0);
+                assert_same_bf16(&actual_gate, &expected_gate);
+                assert_same_bf16(&actual_up, &expected_up);
+                if block_k == 32 {
+                    let actual_hidden = gate
+                        .gather_tiled_swiglu_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
+                        .unwrap();
+                    let expected_hidden = clipped_swiglu(&expected_gate, &expected_up).unwrap();
+                    assert_bf16_close(
+                        &actual_hidden,
+                        &expected_hidden.to_vec_cast::<f32>().unwrap(),
+                        2,
+                    );
+                }
+            }
         }
     }
 
