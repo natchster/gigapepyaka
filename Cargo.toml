@@ -11,11 +11,15 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 half = "2"
+indexmap = "2"
 memmap2 = "0.9"
+minijinja = { version = "2.12", features = ["loader", "loop_controls", "preserve_order"] }
+minijinja-contrib = { version = "2.12", features = ["pycompat"] }
 mlx-rs = { version = "0.34", features = ["safetensors"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+tokenizers = { version = "0.22.1", default-features = false, features = ["onig"] }
 
 [dev-dependencies]
 tempfile = "3"

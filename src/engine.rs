@@ -124,6 +124,8 @@ impl GenerationState {
 #[derive(Debug, Serialize)]
 pub struct GenerationResult {
     pub output_ids: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_text: Option<String>,
     pub stopped_on_eos: bool,
     pub prefill_seconds: f64,
     pub decode_seconds: f64,
@@ -289,6 +291,7 @@ impl GigaChat4 {
         let output_len = output_ids.len();
         Ok(GenerationResult {
             output_ids,
+            output_text: None,
             stopped_on_eos,
             prefill_seconds: seconds(prefill_elapsed),
             decode_seconds: seconds(decode_elapsed),

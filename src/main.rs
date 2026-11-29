@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
 use giga_engine::{
     engine::{DEFAULT_EOS_TOKEN_ID, GigaChat4},
     model::ModelPackage,
+    tokenizer::{DEFAULT_REASONING, LocalTokenizer},
 };
 
 #[derive(Parser)]
@@ -23,13 +24,25 @@ enum Command {
         model: PathBuf,
     },
     /// Run ordinary greedy generation from a local Q8 model.
+    #[command(group(
+        ArgGroup::new("input")
+            .required(true)
+            .multiple(false)
+            .args(["prompt", "prompt_ids"])
+    ))]
     Generate {
         /// Existing local model directory.
         #[arg(long = "model-dir", alias = "model", value_name = "PATH")]
         model_dir: PathBuf,
+        /// User text to render with the model's local chat template.
+        #[arg(long, value_name = "TEXT")]
+        prompt: Option<String>,
         /// Comma-separated prompt token IDs.
         #[arg(long, value_delimiter = ',', value_name = "ID,...")]
-        prompt_ids: Vec<u32>,
+        prompt_ids: Option<Vec<u32>>,
+        /// Enable reasoning in the chat template.
+        #[arg(long, default_value_t = DEFAULT_REASONING, action = clap::ArgAction::Set)]
+        reasoning: bool,
         /// Maximum number of greedy output tokens.
         #[arg(long, default_value_t = 24)]
         max_tokens: usize,
@@ -48,19 +61,117 @@ fn main() -> Result<()> {
         }
         Command::Generate {
             model_dir,
+            prompt,
             prompt_ids,
+            reasoning,
             max_tokens,
             eos_token_id,
         } => {
             let model = GigaChat4::load(&model_dir).with_context(|| {
                 format!("could not initialize model at {}", model_dir.display())
             })?;
-            let result = model
+            let tokenizer = LocalTokenizer::load(model.package())
+                .context("could not load the local tokenizer and chat template")?;
+            let prompt_ids = match (prompt, prompt_ids) {
+                (Some(prompt), None) => tokenizer
+                    .encode_user(&prompt, reasoning)
+                    .context("could not render and tokenize the prompt")?,
+                (None, Some(ids)) => ids,
+                _ => unreachable!("clap requires exactly one prompt input"),
+            };
+            let mut result = model
                 .generate(&prompt_ids, max_tokens, eos_token_id)
                 .context("generation failed")?;
+            result.output_text = Some(
+                tokenizer
+                    .decode(&result.output_ids)
+                    .context("could not decode generated token IDs")?,
+            );
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_requires_exactly_one_input_form() {
+        assert!(
+            Cli::try_parse_from(["giga", "generate", "--model-dir", "model"]).is_err(),
+            "missing input must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "generate",
+                "--model-dir",
+                "model",
+                "--prompt",
+                "hello",
+                "--prompt-ids",
+                "1,2",
+            ])
+            .is_err(),
+            "simultaneous text and IDs must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "generate",
+                "--model-dir",
+                "model",
+                "--prompt",
+                "hello",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "generate",
+                "--model-dir",
+                "model",
+                "--prompt-ids",
+                "1,2",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn text_prompt_defaults_to_template_reasoning_and_accepts_explicit_false() {
+        let default = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+        ])
+        .unwrap();
+        let Command::Generate { reasoning, .. } = default.command else {
+            unreachable!()
+        };
+        assert_eq!(reasoning, DEFAULT_REASONING);
+
+        let instant = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+            "--reasoning",
+            "false",
+        ])
+        .unwrap();
+        let Command::Generate { reasoning, .. } = instant.command else {
+            unreachable!()
+        };
+        assert!(!reasoning);
+    }
 }

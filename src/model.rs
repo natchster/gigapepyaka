@@ -28,6 +28,7 @@ const TOKENIZER_FILES: [&str; 3] = [
 
 #[derive(Debug)]
 pub struct ModelPackage {
+    root: PathBuf,
     summary: ModelSummary,
     weights: WeightRepository,
 }
@@ -65,6 +66,7 @@ impl ModelPackage {
         let q8_weight_count = weights.q8_triplets().len();
 
         Ok(Self {
+            root: root.clone(),
             summary: ModelSummary {
                 model_path: root.display().to_string(),
                 model_type: config.model_type,
@@ -95,6 +97,10 @@ impl ModelPackage {
 
     pub fn summary(&self) -> &ModelSummary {
         &self.summary
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn weights(&self) -> &WeightRepository {
