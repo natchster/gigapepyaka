@@ -1,0 +1,290 @@
+# MLX and Metal optimization research
+
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **530.8 warm prefill tok/s at 1K** and **43.5 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
+
+## Current implementation facts
+
+- `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
+- MoE prefill performs a second `argsort` to recover the inverse route permutation.
+- Ordinary MoE decode still separates routing, three gathered projections, weighted reduction, and shared-expert addition.
+- GDN prefill uses a fused but serial token recurrence. Its sliding-window construction creates a logical 64 MiB BF16 tensor at 1K per GDN layer before other temporaries.
+- GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
+- MLA decode concatenates complete K/V/index histories on every token; prefill concatenates once per chunk.
+- Ordinary decode already has one-step-ahead asynchronous evaluation.
+- Multi-chunk prefill synchronously drains state at every chunk boundary.
+
+## 1. Preallocated MLA/DSA caches
+
+Replace growing concatenation with logical-length-plus-capacity storage and slice updates. Allocate in 256-position increments, donate newly produced arrays during initial prefill, and expose only the logical prefix to attention/DSA.
+
+[MLX issue #3886](https://github.com/ml-explore/mlx/issues/3886) demonstrates an allocator pathology: growing allocations can miss Metal's buffer-reuse window and degrade unrelated later work. Current MLX-LM uses stepwise allocation and slice updates in its [KV cache](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/cache.py).
+
+Requirements:
+
+- Test 255/256/257 growth, nonzero prefixes, multiple prefill partitions, and DSA 2048/2049/2050.
+- Verify dropped DSA positions can be selected again and that the newest token appears exactly once.
+- Use copy-on-write/branch arenas for cloned or speculative states; shared mutable capacity must not leak between branches.
+- Require exact output/state agreement with concatenating decode.
+- Measure allocation counts, active/cache/peak memory, and 1K/4K/8K behavior, not only short-prompt TPOT.
+- Verify actual MLX donation in a trace; an API named `slice_update` is not proof that allocation was avoided.
+
+## 2. Non-NAX chunked GDN prefill
+
+The current serial kernel corresponds to [mlx-lm PR #1559](https://github.com/ml-explore/mlx-lm/pull/1559). A newer [MLX PR #4020](https://github.com/ml-explore/mlx/pull/4020) includes sequential, non-NAX simdgroup chunk, and NAX chunk implementations. Its non-NAX C=8 path supports GigaChat's exact Hk=16, Hv=32, Dk=Dv=128 shape.
+
+The WY/chunkwise algorithm resolves triangular in-chunk corrections using matrix operations and transfers recurrent state once per chunk. [Prysm's Apple implementation](https://prysmlabs.ai/blog/gated-deltanet-apple-silicon) reports 1.54× end-to-end prefill at 4K on M4 Max, not M4 Pro.
+
+Port requirements:
+
+- Start with non-NAX C=8, not NAX C=16.
+- Preserve GigaChat state layout, Q/K repetition, readout scaling, BF16 value/beta behavior, FP32 decay/state, and BF16 rounding before output RMS norm.
+- Retain pre-exponential log-decay rather than taking a logarithm of an already rounded value near one. [mlx-lm PR #1870](https://github.com/ml-explore/mlx-lm/pull/1870) documents cumulative-decay underflow and bounded-ratio precautions.
+- Do not automatically adopt upstream FP32 beta changes such as [MLX PR #4760](https://github.com/ml-explore/mlx/pull/4760); GigaChat currently uses BF16 beta.
+- Test nonzero prefixes, zero-norm heads, strong/weak decay, ragged tails, chunk partitions, NaN/Inf, and real token hashes.
+- Keep the serial path for exact fallback and initial speculative verification.
+
+Chunking changes reduction order and must not be assumed bitwise-identical.
+
+## 3. Compile larger stateless decode regions
+
+The engine currently compiles individual norms/MLPs. [MLX's compilation guidance](https://ml-explore.github.io/mlx/build/html/usage/compile.html) recommends compiling the outermost useful pure function for common-work elimination and fusion.
+
+Rapid-MLX has direct M4 Pro evidence for larger stateless decode blocks in [PR #5920](https://github.com/raullenchai/Rapid-MLX/pull/5920) and small-chain fusion in [PR #5919](https://github.com/raullenchai/Rapid-MLX/pull/5919). Do not add their percentages together.
+
+Experiment:
+
+1. Compile the fixed-shape M=1 MoE block, including router, gathered experts, clipped SwiGLU, weighted combine, and shared expert.
+2. Keep dynamic cache mutation outside the compiled region.
+3. Consider stateless GDN/MLA projection/output chains around the state boundary.
+4. Use fixed rather than shapeless routing compilation and warm every specialization before measuring.
+5. Preserve eager fallback and compare exact/near-tie routing and real output IDs.
+
+[MLX PR #4461](https://github.com/ml-explore/mlx/pull/4461) changed compiled sigmoid precision. A backend upgrade can therefore change results even without a Giga code change.
+
+## 4. Replace the inverse `argsort` with scatter
+
+For route order `order[j]`, the inverse mapping is:
+
+```text
+restore[order[j]] = j
+```
+
+Use a zeroed `u32[slots]` array, scatter `arange(slots)` at `order`, or a one-thread-per-slot Metal kernel. Assert exact equality with the second `argsort` for balanced, skewed, repeated-expert, and all-one-expert routes. Require bit-identical MoE output and real hashes.
+
+A fixed 192-bin counting sort is a later experiment, not the starting point.
+
+## 5. Direct GDN convolution and projection layout
+
+### Decode convolution
+
+Fuse history append, four-tap convolution, stabilized SiLU, and next-history output into one kernel. [mlx-lm PR #1741](https://github.com/ml-explore/mlx-lm/pull/1741) reported a large micro-kernel reduction but only 1.7–2.2% end-to-end improvement on M3 Ultra. [Rapid-MLX PR #5918](https://github.com/raullenchai/Rapid-MLX/pull/5918) is related M4 Pro evidence but does not isolate convolution alone.
+
+Preserve materialization/FMA order, accumulation dtype, and BF16 rounding points. Safe math mode alone does not guarantee identical contraction or transcendental behavior.
+
+### Prefill convolution
+
+Replace the token-slice/stack loop with one depthwise causal-convolution kernel over `[tokens,channels]`. Each output reads at most three history values and three earlier in-chunk values. A small epilogue writes the final three history rows. This removes the 64 MiB logical window tensor at 1K per GDN layer.
+
+### QKVZ row layout
+
+Repack `in_proj_qkvz` rows once at load into `[mixed Q/K/V in convolution order, Z]`, applying the same permutation to packed weights, scales, and biases. Projection then splits once into mixed and Z, eliminating repeated Q/K/V split/concatenation. Row-independent output should remain bitwise-identical.
+
+## 6. Decode-specific grouped-Q8 MoE work
+
+Prefill packing/fusion results do not answer the M=1 decode case.
+
+### Router fusion
+
+A decode-specific kernel can fuse score gathering and normalization, initially leaving stock `argpartition` untouched. GigaChat needs 192-expert support; upstream kernels limited to 128 experts are not drop-in. Preserve corrected-score selection versus raw-score normalization, `argpartition` order/ties, legacy zero-denominator behavior, and official epsilon handling.
+
+Relevant small-scale evidence: [Rapid-MLX PR #5962](https://github.com/raullenchai/Rapid-MLX/pull/5962), [PR #5974](https://github.com/raullenchai/Rapid-MLX/pull/5974), and [oMLX PR #5315](https://github.com/jundot/omlx/pull/5315).
+
+### Decode-only projection packing
+
+Pack routed gate/up along the output axis for one M=1 stock grouped call. This is not a rerun of rejected multi-row packing. [Rapid-MLX PR #5965](https://github.com/raullenchai/Rapid-MLX/pull/5965) found same-input projection packing worthwhile on M5 Max with bit-identical output. Only pack projections with compatible Q8 formats; do not quantize sensitive BF16 projections to enable packing.
+
+### M=1 grouped GEMV/down-combine occupancy
+
+[MLX issue #4509](https://github.com/ml-explore/mlx/issues/4509) found stock M=1 gathered experts achieved much lower effective bandwidth than M=4 on M3 Ultra. [oMLX PR #4055](https://github.com/jundot/omlx/pull/4055) changed only down/combine occupancy and gained 2.3% on M5 Ultra. That setting is not an M4 Pro recommendation, but it is a concrete initial arm.
+
+Preserve per-row Q8 arithmetic, FP32 routed product/sum, BF16 rounding, and the shared-expert addition point.
+
+## 7. Qualify a newer MLX backend separately
+
+[MLX 0.32.3](https://github.com/ml-explore/mlx/releases/tag/v0.32.3) added expert-aware row scheduling through [PR #4572](https://github.com/ml-explore/mlx/pull/4572), with improvements measured on M5 Ultra, not M4 Pro. The custom prefill path already assigns expert-specific ranges, so this is not a new technique to copy into it. Upgrades may help stock fallback/dense/shared paths and later evaluators.
+
+Other relevant work includes custom-kernel source/hash caching in [PR #4568](https://github.com/ml-explore/mlx/pull/4568) and optional rejection of unexpected runtime compilation in [PR #4908](https://github.com/ml-explore/mlx/pull/4908). The latter can serve as a steady-state JIT qualification check.
+
+Upgrade independently of Giga changes. [MLX issue #4631](https://github.com/ml-explore/mlx/issues/4631) documents numerical differences in 4-bit grouped QMM, not a proven Q8 bug; reproduce the test at Giga's Q8 shapes without assuming either a bug or bitwise guarantee.
+
+## 8. Bounded asynchronous multi-chunk prefill
+
+For prompts larger than one chunk, allow at most one outstanding chunk with `async_eval`, constructing the next host graph while the GPU executes the previous one. This cannot improve the current single-chunk 1K fixture.
+
+Measure retained graph memory carefully. Require identical partition outputs/state and a final synchronization before logits/readback. Do not allow unbounded lazy construction of multiple chunks.
+
+## 9. Fused SDPA after cache storage is fixed
+
+Evaluate [MLX fused scaled-dot-product attention](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.fast.scaled_dot_product_attention.html) for dense M=1 decode, dense causal prefill, and selected sparse K/V sets. Probe QK width 192 and V width 128 explicitly and verify lower-right causal alignment with nonzero prefixes.
+
+Compare attention output, final state, DSA sets, and real IDs. Do not combine this change with cache preallocation in one experiment.
+
+## Memory-residency guidance
+
+- Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.
+- MLX wired limits apply only to memory allocated by MLX, not caller-owned wrapped arrays. Do not modify global `sysctl` settings for an experiment.
+- Apple's [`recommendedMaxWorkingSetSize`](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize) is an approximation, not free VRAM or a throughput guarantee.
+- [MLX PR #4633](https://github.com/ml-explore/mlx/pull/4633) concerns pages becoming unwired after idle time. Test idle-server TTFT separately; do not claim steady-state decode gains.
+- Rapid-MLX's expert-bank view work was measured off on M4 Pro in [PR #5728](https://github.com/raullenchai/Rapid-MLX/pull/5728). Do not prioritize it without a local trace showing the same command-buffer splits.
+
+## Hardware boundaries
+
+### M4 Pro and M1–M4
+
+Use conventional simdgroup matrices, C=8 chunked GDN, compilation, preallocated caches, and custom Q8 decode kernels. No NAX-only implementation or performance result is acceptable without an M4 Pro fallback and local ABBA evidence.
+
+### M5/NAX
+
+C=16 GDN, Metal tensor operations, NAX gather tiles, and NAX-specific fusions are separate implementations. Use `MLX_ENABLE_TF32=0` for exact reference testing where relevant. NAX results are not M4 Pro forecasts.
+
+### NVIDIA-only mechanisms
+
+The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specialization, H100/H200 tile choices, Triton schedules, tensor-memory layouts, and NVIDIA acceptance results do not transfer directly. Token-major expert-weight rereads and persistent warp specialization are not goals for the current M4 Pro prefill regime.
+
+## Suggested execution order
+
+1. Add allocation/command/memory tracing and land inverse-permutation scatter.
+2. Implement preallocated MLA/DSA caches.
+3. Compile the M=1 MoE block, then optimize GDN decode convolution and QKVZ layout.
+4. Port non-NAX C=8 GDN prefill behind an opt-in.
+5. Test decode-specific router fusion and projection packing.
+6. Build the custom M=1 grouped-Q8 down/combine experiment.
+7. Evaluate a newer MLX backend separately, followed by bounded async prefill and fused SDPA.
+
+Every experiment requires release tests, real acceptance IDs, the fixed 64-token output hash, per-operation/state checks, cold/warm separation, and repeated interleaved measurements. Follow the documentation display convention: at most two digits after the decimal for times and one for tok/s. Raw JSON and pinned external references retain their original precision.
+
+
+## Architecture-normalized Qwen comparison
+
+Raw Qwen throughput is useful as an external stretch goal, but it is not an architecture-adjusted requirement. The following normalization uses Qwen3-Coder-30B-A3B-Instruct Q8 and the existing GigaChat Q8 checkpoint. It uses configs, index JSON, and SafeTensors headers only; no weight payloads were downloaded.
+
+Sources:
+
+- [Public Qwen oMLX result](https://omlx.ai/benchmarks/performance/jdinbjhr): 779.2 prefill tok/s and 53.7 decode tok/s at 1K on M4 Pro/64 GB.
+- [Qwen model card](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct) and [config](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/config.json).
+- [Qwen MLX Q8 config/index](https://huggingface.co/mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit/tree/7c6ee1bbb5ee3051c4b3bc6553f24bdc2d01393a), revision `7c6ee1bbb5ee3051c4b3bc6553f24bdc2d01393a`.
+- [GigaChat model card](https://huggingface.co/ai-sage/GigaChat4-37B-A4B), [official config](https://huggingface.co/ai-sage/GigaChat4-37B-A4B/blob/main/config.json), and [local Q8 card](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8).
+- [Apple M4 Pro announcement](https://www.apple.com/newsroom/2024/10/apple-introduces-m4-pro-and-m4-max/) for 273 GB/s theoretical memory bandwidth.
+
+### Model-size accounting
+
+| Quantity | Qwen3-Coder Q8 | GigaChat4 Q8 |
+|---|---:|---:|
+| Published total parameters | 30.5B | 37.0B |
+| Published active parameters, rounded | 3.3B | 4.0B |
+| Q8 tensor payload | 32.44 GB | 41.30 GB |
+| Active matrix parameters/token | 3.04B | 3.37B |
+| Active linear storage/token | 3.23 GB | 3.64 GB |
+| Active linear arithmetic/token | 6.08 GFLOP | 6.73 GFLOP |
+| MoE layers | 48 | 31 plus one dense FFN |
+| Routed experts / selected | 128 / 8 | 192 / 8 plus shared |
+
+Qwen's active-byte estimate comes from active attention, router, expert, and LM-head matrices. For MLX affine Q8/group 64, each logical matrix parameter occupies approximately 1.0625 bytes after packed weights and BF16 scales/biases. Small BF16 norm tensors are included in the 3.23 GB estimate. Embedding lookup, elementwise work, activation traffic, and NextN/speculation are excluded.
+
+The published active-parameter figures are rounded and should not be used as exact FLOP counts. GigaChat's 3.64 GB and 6.73 GFLOP values come from the existing local audit.
+
+### Decode normalization
+
+Decode cannot amortize an expert weight read across many prompt rows, so active weight bytes, cache/state traffic, and small-matrix efficiency dominate. On identical hardware, theoretical bandwidth cancels:
+
+```text
+GigaChat tok/s = Qwen tok/s × Qwen active bytes / GigaChat active bytes
+               = 53.7 × 3.2322 / 3.64
+               = 47.7 tok/s
+```
+
+This corresponds to approximately 20.97 ms TPOT. A sensitivity scenario that includes 1K KV/MLA history reads and zero to two GDN recurrent-state transfers produces approximately **45.8–47.7 tok/s**, summarized as **about 46–48 tok/s**.
+
+| Scenario | Normalized GigaChat tok/s | TPOT |
+|---|---:|---:|
+| Active weights only | 47.7 | 20.97 ms |
+| Add 1K KV/MLA history reads | 47.0 | 21.29 ms |
+| Add one GDN state read | 46.4 | 21.57 ms |
+| Add GDN state read and write | 45.8 | 21.85 ms |
+
+Active-weight equivalents are not measured DRAM counters:
+
+- Public Qwen: 53.7 × 3.2322 = 173.6 GB/s, 63.6% of theoretical bandwidth.
+- Current GigaChat: 43.5 × 3.64 = 158.3 GB/s, 58.0%.
+- GigaChat at raw 54 tok/s: 196.6 GB/s, 72.0%.
+
+Thus raw 54 tok/s requires about 12% more active-weight bandwidth than the public Qwen result before cache/state traffic. Current short-context GigaChat is about 91% of the weight-only normalized reference, or 91–95% across the 1K traffic scenarios, rather than 81% of raw Qwen throughput.
+
+This does not convert GigaChat's existing short-prompt measurement into a measured 1K result. The public Qwen figure is at 1K, while the current GigaChat decode measurement uses a short instant prompt. Do not extrapolate the scenario directly to 4K/8K; DSA selection, indexer work, and Qwen KV growth differ above 2048 tokens.
+
+### Prefill normalization
+
+At equal effective active-linear compute throughput:
+
+```text
+GigaChat prefill tok/s = 779.2 × 6.0833 / 6.73
+                       = 704.3 tok/s
+```
+
+This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 3.57 TFLOP/s for current GigaChat. Current GigaChat reaches 75.4% of this simple compute-normalized reference, compared with 68.1% of raw Qwen throughput.
+
+Expert reuse differs substantially at 1K:
+
+```text
+Qwen average rows/expert = 1024 × 8 / 128 = 64.0
+GigaChat average rows/expert = 1024 × 8 / 192 = 42.67
+```
+
+Qwen offers 50% more average rows per routed-expert weight tile. This can improve weight reuse and tile utilization, but actual routing is nonuniform.
+
+The expert arithmetic itself does not favor GigaChat. Qwen's routed experts account for about 3.62 GFLOP/token, versus 2.93 for GigaChat. Qwen also has no shared expert. GigaChat's 24 recurrent GDN layers and eight MLA/DSA layers are not interchangeable with Qwen's 48 GQA layers.
+
+Two sensitivity scenarios:
+
+1. If GigaChat's average 42.67-row range is padded to 48 rows, routed work rises 12.5%. Since routed experts are 43.5% of active-linear work, the normalized result becomes approximately **668.0 tok/s** and **1.53 s TTFT**.
+2. Adding causal attention-score/value estimates moves the equal-compute result to approximately **734–742 tok/s**. GDN recurrence, elementwise work, dispatch, and kernel efficiency remain uncounted.
+
+A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. Reaching the band from 530.8 tok/s requires about 26–40% more throughput, versus about 47% for raw 779.2 parity.
+
+### Required validation
+
+- Pin the exact Qwen checkpoint and oMLX/native revisions.
+- Run both locally with identical prompt IDs and context lengths.
+- Use identical output lengths, warmup policy, cache state, and synchronization.
+- Measure actual expert-row histograms, cache/state traffic, and per-phase GPU time.
+- Keep raw public parity separate from architecture-normalized planning estimates.
+
+
+## Final-stage parallel-prompt benchmark
+
+Run this only after the DFlash implementation and best validated single-prompt performance are complete. It is a throughput and scheduling experiment, not a way to claim lower single-request latency.
+
+### Workload
+
+- Use 2 and 4 independent prompts at identical token lengths.
+- Give every prompt a distinct prefix; disable cross-request prefix reuse for the primary cold scenario.
+- Include shared-prefix variants separately to measure cache benefit rather than mixing it into the cold workload.
+- Use identical output lengths and fixed sampling settings for every request.
+- Measure end-to-end batch latency, per-request TTFT/TPOT, aggregate output tok/s, per-request output tok/s, model-load state, memory pressure, and output hashes.
+- Compare against the same prompts run serially and against one request alone.
+
+### Optimization opportunities
+
+- Packed prefill across independent requests with no causal or state leakage.
+- Continuous decode batching with independent recurrent/attention state ownership.
+- Grouping token/expert assignments across requests to improve expert-weight reuse.
+- Bounded scheduler queues, memory admission, and fairness between prefill and decode.
+- Optional one-outstanding-chunk scheduling without retaining unbounded lazy graphs.
+- Cancellation and error isolation between requests.
+
+### Correctness
+
+- Every result must equal the corresponding isolated request by token ID, within the documented numerical policy.
+- Test equal and unequal prompt lengths, distinct prefixes, early EOS in one request, cancellation, and OOM/admission failures.
+- Ensure no prefix, recurrent state, DSA selection, draft state, sampling RNG, or output text crosses request boundaries.
+- Use separate labels for batch size 1, 2, and 4, and for cold/shared-prefix cache scenarios. Do not compare aggregate throughput directly with single-request tok/s without saying so.

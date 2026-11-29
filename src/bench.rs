@@ -16,6 +16,7 @@ use crate::{
     engine::{GenerationResult, GigaChat4, VOCAB_SIZE},
     moe::MoeBackend,
     serve::WorkerTimings,
+    speculation::{SpeculationMode, SpeculationTelemetry},
     tokenizer::LocalTokenizer,
 };
 
@@ -33,6 +34,7 @@ pub struct LocalBenchmarkConfig {
     pub prefill_chunk_size: usize,
     pub eos_token_id: u32,
     pub moe_backend: MoeBackend,
+    pub speculation: SpeculationMode,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +61,7 @@ struct BenchmarkSettings {
     prefill_chunk_size: Option<usize>,
     eos_token_id: Option<u32>,
     moe_backend: Option<String>,
+    speculation: Option<SpeculationMode>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
@@ -95,6 +98,8 @@ struct LocalBenchmarkSample {
     output_sha256: String,
     output_ids: Vec<u32>,
     output_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speculation: Option<SpeculationTelemetry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -164,6 +169,7 @@ pub fn run_local(config: LocalBenchmarkConfig) -> Result<()> {
                 }
                 .to_owned(),
             ),
+            speculation: Some(config.speculation),
         },
         warmup_output_sha256: warmup_hashes,
         samples,
@@ -206,11 +212,12 @@ fn local_sample(
             _ => bail!("exactly one text prompt or deterministic prompt length is required"),
         };
     let generated = model
-        .generate_with_prefill_chunk_size(
+        .generate_with_speculation(
             &prompt_ids,
             config.max_tokens,
             config.eos_token_id,
             config.prefill_chunk_size,
+            config.speculation,
         )
         .context("generation failed")?;
     let detokenization_start = Instant::now();
@@ -263,6 +270,7 @@ fn local_sample_from_generation(
         output_sha256: token_ids_sha256(&generated.output_ids),
         output_ids: generated.output_ids,
         output_text,
+        speculation: generated.speculation,
     }
 }
 
@@ -302,6 +310,13 @@ fn local_summaries(samples: &[LocalBenchmarkSample]) -> BTreeMap<String, MetricS
 
 fn print_local_report(report: &LocalBenchmarkReport) {
     println!("mode: local (model loaded once)");
+    println!(
+        "speculation: {}",
+        match report.settings.speculation {
+            Some(SpeculationMode::NextN) => "nextn",
+            _ => "off",
+        }
+    );
     println!("model load: {:.6} s", report.model_load_seconds);
     println!(
         "samples: {}, warmups: {}, output tokens: {}",
@@ -317,6 +332,18 @@ fn print_local_report(report: &LocalBenchmarkReport) {
             sample.round_trip_output_tokens_per_second,
             sample.output_sha256
         );
+        if let Some(speculation) = &sample.speculation {
+            println!(
+                "  NextN: {}/{} accepted ({:.1}%), {} blocks, {} verified positions, {} corrections, {} bonuses",
+                speculation.accepted_tokens,
+                speculation.proposed_tokens,
+                100.0 * speculation.acceptance_rate,
+                speculation.blocks,
+                speculation.verified_positions,
+                speculation.correction_tokens,
+                speculation.bonus_tokens
+            );
+        }
     }
     print_summaries(&report.summaries);
     print_repeatability(&report.repeatability);
@@ -393,6 +420,7 @@ pub fn run_http(config: HttpBenchmarkConfig) -> Result<()> {
             prefill_chunk_size: None,
             eos_token_id: None,
             moe_backend: None,
+            speculation: None,
         },
         warmup_output_sha256: warmup_hashes,
         samples,

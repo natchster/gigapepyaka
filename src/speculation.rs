@@ -1,0 +1,390 @@
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeculationMode {
+    #[default]
+    Off,
+    NextN,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct SpeculationTelemetry {
+    pub blocks: usize,
+    pub proposed_tokens: usize,
+    pub accepted_tokens: usize,
+    pub acceptance_rate: f64,
+    pub verified_positions: usize,
+    pub correction_tokens: usize,
+    pub bonus_tokens: usize,
+    pub draft_seconds: f64,
+    pub verification_seconds: f64,
+    pub replay_seconds: f64,
+}
+
+impl SpeculationTelemetry {
+    fn finish(&mut self) {
+        self.acceptance_rate = if self.proposed_tokens == 0 {
+            0.0
+        } else {
+            self.accepted_tokens as f64 / self.proposed_tokens as f64
+        };
+    }
+}
+
+#[derive(Debug)]
+pub struct SpeculativeOutcome<H> {
+    pub output_ids: Vec<u32>,
+    pub stopped_on_eos: bool,
+    pub final_hidden: H,
+    pub telemetry: SpeculationTelemetry,
+}
+
+#[derive(Debug)]
+struct Verification<H> {
+    accepted: usize,
+    next_token: u32,
+    final_hidden: H,
+    replay: Vec<(u32, H)>,
+    verified_positions: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingToken {
+    Correction,
+    Bonus,
+}
+
+pub fn generate_speculative<S, D, H>(
+    initial_token: u32,
+    initial_hidden: H,
+    target_state: &mut S,
+    draft_state: &mut D,
+    max_tokens: usize,
+    eos_token_id: u32,
+    mut propose: impl FnMut(u32, &H, &mut D) -> Result<Vec<u32>>,
+    mut target: impl FnMut(u32, &mut S) -> Result<(u32, H)>,
+    mut replay: impl FnMut(u32, &H, &mut D) -> Result<()>,
+    mut on_token: impl FnMut(u32) -> Result<()>,
+) -> Result<SpeculativeOutcome<H>>
+where
+    S: Clone,
+    H: Clone,
+{
+    let mut output_ids = Vec::with_capacity(max_tokens);
+    let mut stopped_on_eos = false;
+    let mut telemetry = SpeculationTelemetry::default();
+    let mut token = initial_token;
+    let mut hidden = initial_hidden;
+    let mut pending = None;
+
+    while output_ids.len() < max_tokens {
+        if token == eos_token_id {
+            stopped_on_eos = true;
+            break;
+        }
+        output_ids.push(token);
+        on_token(token)?;
+        match pending.take() {
+            Some(PendingToken::Correction) => telemetry.correction_tokens += 1,
+            Some(PendingToken::Bonus) => telemetry.bonus_tokens += 1,
+            None => {}
+        }
+        if output_ids.len() == max_tokens {
+            break;
+        }
+
+        let draft_start = Instant::now();
+        let mut proposals = propose(token, &hidden, draft_state)?;
+        telemetry.draft_seconds += draft_start.elapsed().as_secs_f64();
+        if proposals.is_empty() {
+            bail!("speculative draft returned no proposal");
+        }
+        proposals.truncate(max_tokens - output_ids.len());
+        if let Some(eos) = proposals.iter().position(|&id| id == eos_token_id) {
+            proposals.truncate(eos + 1);
+        }
+
+        let verification_start = Instant::now();
+        let verification =
+            verify_block(token, &proposals, eos_token_id, target_state, &mut target)?;
+        telemetry.verification_seconds += verification_start.elapsed().as_secs_f64();
+        telemetry.blocks += 1;
+        telemetry.proposed_tokens += proposals.len();
+        telemetry.accepted_tokens += verification.accepted;
+        telemetry.verified_positions += verification.verified_positions;
+
+        for &(accepted, _) in &verification.replay {
+            output_ids.push(accepted);
+            on_token(accepted)?;
+        }
+
+        let replay_start = Instant::now();
+        for (accepted, previous_hidden) in &verification.replay {
+            replay(*accepted, previous_hidden, draft_state)?;
+        }
+        telemetry.replay_seconds += replay_start.elapsed().as_secs_f64();
+
+        pending = Some(if verification.accepted == proposals.len() {
+            PendingToken::Bonus
+        } else {
+            PendingToken::Correction
+        });
+        token = verification.next_token;
+        hidden = verification.final_hidden;
+    }
+
+    telemetry.finish();
+    Ok(SpeculativeOutcome {
+        output_ids,
+        stopped_on_eos,
+        final_hidden: hidden,
+        telemetry,
+    })
+}
+
+fn verify_block<S, H>(
+    anchor: u32,
+    proposals: &[u32],
+    eos_token_id: u32,
+    state: &mut S,
+    target: &mut impl FnMut(u32, &mut S) -> Result<(u32, H)>,
+) -> Result<Verification<H>>
+where
+    S: Clone,
+    H: Clone,
+{
+    let mut branch = state.clone();
+    let (mut prediction, hidden) = target(anchor, &mut branch)?;
+    let mut checkpoints = vec![(branch.clone(), hidden)];
+    let mut accepted = 0;
+    let mut replay = Vec::new();
+
+    for &proposal in proposals {
+        if prediction != proposal || proposal == eos_token_id {
+            break;
+        }
+        let previous_hidden = checkpoints[accepted].1.clone();
+        let (next_prediction, hidden) = target(proposal, &mut branch)?;
+        checkpoints.push((branch.clone(), hidden));
+        replay.push((proposal, previous_hidden));
+        accepted += 1;
+        prediction = next_prediction;
+    }
+
+    let (_, final_hidden) = &checkpoints[accepted];
+    *state = checkpoints[accepted].0.clone();
+    Ok(Verification {
+        accepted,
+        next_token: prediction,
+        final_hidden: final_hidden.clone(),
+        replay,
+        verified_positions: checkpoints.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct ToyState {
+        position: usize,
+        tokens: Vec<u32>,
+    }
+
+    fn scripted_target(
+        predictions: BTreeMap<u32, u32>,
+    ) -> impl FnMut(u32, &mut ToyState) -> Result<(u32, u32)> {
+        move |token, state| {
+            state.tokens.push(token);
+            state.position += 1;
+            Ok((predictions[&token], token + 100))
+        }
+    }
+
+    fn run(
+        initial: u32,
+        proposals: Vec<Vec<u32>>,
+        predictions: BTreeMap<u32, u32>,
+        max_tokens: usize,
+        eos: u32,
+    ) -> (SpeculativeOutcome<u32>, ToyState, ToyState, Vec<Vec<u32>>) {
+        let mut target_state = ToyState::default();
+        let mut draft_state = ToyState::default();
+        let mut proposal_index = 0;
+        let mut replayed = Vec::new();
+        let outcome = generate_speculative(
+            initial,
+            0,
+            &mut target_state,
+            &mut draft_state,
+            max_tokens,
+            eos,
+            |token, _, state| {
+                state.tokens.push(token);
+                state.position += 1;
+                let result = proposals[proposal_index].clone();
+                proposal_index += 1;
+                Ok(result)
+            },
+            scripted_target(predictions),
+            |token, previous_hidden, state| {
+                state.tokens.push(token);
+                state.position += 1;
+                replayed.push(vec![token, *previous_hidden]);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        (outcome, target_state, draft_state, replayed)
+    }
+
+    fn predictions(values: &[(u32, u32)]) -> BTreeMap<u32, u32> {
+        values.iter().copied().collect()
+    }
+
+    #[test]
+    fn all_accept_commits_bonus_and_replays_accepted_tokens() {
+        let (outcome, target, draft, replayed) = run(
+            10,
+            vec![vec![11, 12]],
+            predictions(&[(10, 11), (11, 12), (12, 13)]),
+            4,
+            2,
+        );
+
+        assert_eq!(outcome.output_ids, [10, 11, 12, 13]);
+        assert_eq!(target.tokens, [10, 11, 12]);
+        assert_eq!(target.position, 3);
+        assert_eq!(draft.tokens, [10, 11, 12]);
+        assert_eq!(replayed, [vec![11, 110], vec![12, 111]]);
+        assert_eq!(outcome.telemetry.accepted_tokens, 2);
+        assert_eq!(outcome.telemetry.bonus_tokens, 1);
+        assert_eq!(outcome.telemetry.correction_tokens, 0);
+        assert_eq!(outcome.telemetry.verified_positions, 3);
+        assert_eq!(outcome.final_hidden, 112);
+    }
+
+    #[test]
+    fn first_rejection_commits_only_anchor_and_emits_correction() {
+        let (outcome, target, draft, replayed) =
+            run(10, vec![vec![99]], predictions(&[(10, 11)]), 2, 2);
+
+        assert_eq!(outcome.output_ids, [10, 11]);
+        assert_eq!(target.tokens, [10]);
+        assert_eq!(draft.tokens, [10]);
+        assert!(replayed.is_empty());
+        assert_eq!(outcome.telemetry.accepted_tokens, 0);
+        assert_eq!(outcome.telemetry.correction_tokens, 1);
+        assert_eq!(outcome.telemetry.verified_positions, 1);
+    }
+
+    #[test]
+    fn middle_rejection_stops_early_and_rolls_back_rejected_suffix() {
+        let (outcome, target, _, replayed) = run(
+            10,
+            vec![vec![11, 99, 13]],
+            predictions(&[(10, 11), (11, 12), (12, 14)]),
+            3,
+            2,
+        );
+
+        assert_eq!(outcome.output_ids, [10, 11, 12]);
+        assert_eq!(target.tokens, [10, 11], "rejected token was evaluated");
+        assert_eq!(target.position, 2);
+        assert_eq!(replayed, [vec![11, 110]]);
+        assert_eq!(outcome.telemetry.accepted_tokens, 1);
+        assert_eq!(outcome.telemetry.correction_tokens, 1);
+        assert_eq!(outcome.telemetry.verified_positions, 2);
+    }
+
+    #[test]
+    fn eos_proposal_is_not_emitted_accepted_or_replayed() {
+        let (outcome, target, _, replayed) = run(10, vec![vec![2]], predictions(&[(10, 2)]), 8, 2);
+
+        assert!(outcome.stopped_on_eos);
+        assert_eq!(outcome.output_ids, [10]);
+        assert_eq!(target.tokens, [10]);
+        assert!(replayed.is_empty());
+        assert_eq!(outcome.telemetry.accepted_tokens, 0);
+        assert_eq!(outcome.telemetry.verified_positions, 1);
+    }
+
+    #[test]
+    fn eos_bonus_stops_after_all_accepted_proposals() {
+        let (outcome, target, _, replayed) =
+            run(10, vec![vec![11]], predictions(&[(10, 11), (11, 2)]), 8, 2);
+
+        assert!(outcome.stopped_on_eos);
+        assert_eq!(outcome.output_ids, [10, 11]);
+        assert_eq!(target.tokens, [10, 11]);
+        assert_eq!(replayed, [vec![11, 110]]);
+        assert_eq!(outcome.telemetry.bonus_tokens, 0);
+    }
+
+    #[test]
+    fn token_limit_skips_unneeded_draft_and_does_not_emit_bonus() {
+        let mut target_state = ToyState::default();
+        let mut draft_state = ToyState::default();
+        let mut proposals = 0;
+        let outcome = generate_speculative(
+            10,
+            0,
+            &mut target_state,
+            &mut draft_state,
+            1,
+            2,
+            |_, _, _| {
+                proposals += 1;
+                Ok(vec![11])
+            },
+            scripted_target(predictions(&[(10, 11)])),
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(outcome.output_ids, [10]);
+        assert_eq!(proposals, 0);
+        assert!(target_state.tokens.is_empty());
+
+        let (outcome, target, _, replayed) =
+            run(10, vec![vec![11]], predictions(&[(10, 11), (11, 12)]), 2, 2);
+        assert_eq!(outcome.output_ids, [10, 11]);
+        assert_eq!(target.tokens, [10, 11]);
+        assert_eq!(replayed, [vec![11, 110]]);
+        assert_eq!(outcome.telemetry.bonus_tokens, 0);
+    }
+
+    #[test]
+    fn target_failure_rolls_back_entire_uncommitted_branch() {
+        let mut target_state = ToyState {
+            position: 7,
+            tokens: vec![7],
+        };
+        let original = target_state.clone();
+        let error = verify_block(
+            10,
+            &[11],
+            2,
+            &mut target_state,
+            &mut |token, state: &mut ToyState| {
+                state.tokens.push(token);
+                state.position += 1;
+                if token == 11 {
+                    bail!("injected target failure");
+                }
+                Ok((11, token))
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected"));
+        assert_eq!(target_state, original);
+    }
+}

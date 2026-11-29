@@ -84,11 +84,11 @@ Rejected experiments include packed gate/up through stock grouped QMM (360.4 tok
 
 The working tree after `f8956b9` changes the default custom grouped-Q8 inner loop. BK=64 loads eight BF16 activations and two packed `uint32` words per load slot, dequantizes each word with the same scale/bias and BF16 rounding, and retains FP32 simdgroup MMA accumulation and serpentine reduction order. A per-expert branch selects a fully static 32-, 48-, or 64-row loop; there is no dynamic inner-loop fragment pruning. Small experts use fewer accumulators without rereading weights, while large experts retain the 64-row loop. Gate/up pairing at medium occupancy, stock-MLX fallback, routing, and routed reduction are unchanged.
 
-The isolated interleaved kernel benchmark used 8192 sorted slots, 192 experts, BM=64, 16 ABBA samples per variant, and both actual projection shapes. With balanced 42/43-row ranges, original BK=32/BM=64 versus adaptive BK=64 medians were 9.096333/6.82 ms at N=768,K=2560 and 9.100042/6.94 ms at N=2560,K=768. With the first real layer's imbalanced expert counts (1–277 rows), the corresponding medians were 10.792667/8.27 ms and 10.493334/8.08 ms. These synthetic arrays reuse weights and are attribution, not an end-to-end throughput claim.
+The isolated interleaved kernel benchmark used 8192 sorted slots, 192 experts, BM=64, 16 ABBA samples per variant, and both actual projection shapes. With balanced 42/43-row ranges, original BK=32/BM=64 versus adaptive BK=64 medians were 9.10/6.82 ms at N=768,K=2560 and 9.10/6.94 ms at N=2560,K=768. With the first real layer's imbalanced expert counts (1–277 rows), the corresponding medians were 10.79/8.27 ms and 10.49/8.08 ms. These synthetic arrays reuse weights and are attribution, not an end-to-end throughput claim.
 
-The real-model same-process ABBA comparison used one model load, two warmups per side, and 24 measured generations per side at 1K. Control mean/median TTFT was 2.086594/2.07 s (490.8 tok/s from the mean); candidate mean/median was 1.957128/1.95 s (523.2 tok/s). Candidate range was 1.83–2.06 s versus 2.03–2.29 s for the control. Every generation retained the 1K output hash. The temporary environment-switching harness was removed before the final default measurements.
+The real-model same-process ABBA comparison used one model load, two warmups per side, and 24 measured generations per side at 1K. Control mean/median TTFT was 2.09/2.07 s (490.8 tok/s from the mean); candidate mean/median was 1.96/1.95 s (523.2 tok/s). Candidate range was 1.83–2.06 s versus 2.03–2.29 s for the control. Every generation retained the 1K output hash. The temporary environment-switching harness was removed before the final default measurements.
 
-Rejected inner-loop variants are not retained: plain non-vectorized BK=64 was slower end-to-end; mixed BF16-input/FP32-accumulator MMA was neutral; two-buffer BK=32 pipelining reached 8.442209/8.75 ms but remained slower than vectorized BK=64; two-buffer BK=64 required 36,872 bytes of threadgroup memory, above the 32,768-byte limit; and dynamic fragment pruning regressed to 10.122625/10.31 ms. Static BM=48 won on balanced ranges but was slower than adaptive selection on the real imbalanced ranges. The final 1K warm mean is 530.8 tok/s, 4.6% above the established 507.344 but still below 779.2; grouped-MoE execution and first-touch/JIT remain bottlenecks.
+Rejected inner-loop variants are not retained: plain non-vectorized BK=64 was slower end-to-end; mixed BF16-input/FP32-accumulator MMA was neutral; two-buffer BK=32 pipelining reached 8.44/8.75 ms but remained slower than vectorized BK=64; two-buffer BK=64 required 36,872 bytes of threadgroup memory, above the 32,768-byte limit; and dynamic fragment pruning regressed to 10.12/10.31 ms. Static BM=48 won on balanced ranges but was slower than adaptive selection on the real imbalanced ranges. The final 1K warm mean is 530.8 tok/s, 4.60% above the established 507.34 but still below 779.20; grouped-MoE execution and first-touch/JIT remain bottlenecks.
 
 ### Direct dense/shared/attention Q8 probe
 
@@ -120,11 +120,28 @@ The end-to-end A/B used the saved clean `8ab037f` binary as control and `GIGA_DE
 | 512 | 1.02 / 1.23 | 500.2 / 415.1 | 4.63 / 4.63 | 110.5 / 110.5 |
 | 1024 | 2.07 / 3.76 | 495.9 / 323.4 | 5.24 / 5.33 | 195.4 / 192.3 |
 
-Warm control TTFT ranges were 0.39–0.411271, 1.01–1.061122, and 2.04–2.14 s. Candidate ranges were 0.43–0.992035, 1.21–1.296692, and 2.35–6.32 s; the outliers are retained. The fresh control's 495.9 tok/s at 1K was below the established 507.344 core result, while the candidate regressed further. Every control/candidate warmup and sample retained the existing 128/512/1024 output hashes. Actual-shape tests passed for both BM=32 and BM=64 at all 39 shape/length combinations under the existing `4 + 5%|expected|` bound with finite-value checks. No dense shape was promoted by that probe; the later grouped-kernel update is separate.
+Warm control TTFT ranges were 0.39–0.41, 1.01–1.06, and 2.04–2.14 s. Candidate ranges were 0.43–0.99, 1.21–1.30, and 2.35–6.32 s; the outliers are retained. The fresh control's 495.9 tok/s at 1K was below the established 507.34 core result, while the candidate regressed further. Every control/candidate warmup and sample retained the existing 128/512/1024 output hashes. Actual-shape tests passed for both BM=32 and BM=64 at all 39 shape/length combinations under the existing `4 + 5%|expected|` bound with finite-value checks. No dense shape was promoted by that probe; the later grouped-kernel update is separate.
 
-A separate final default-path verification produced warm means of 329.874/501.727/435.4 tok/s and cold values of 29.309/119.817/209.3 tok/s at 128/512/1024. The final 1K warm TTFT range was 2.05–5.57 s; its outlier is retained, and this contested series does not replace the core result. All final hashes again matched.
+A separate final default-path verification produced warm means of 329.87/501.73/435.4 tok/s and cold values of 29.31/119.82/209.3 tok/s at 128/512/1024. The final 1K warm TTFT range was 2.05–5.57 s; its outlier is retained, and this contested series does not replace the core result. All final hashes again matched.
 
 ## Decode and text round trips
+
+### Current one-proposal NextN comparison
+
+Working tree based on `9ed6b03`, with explicit `model.layers.32` NextN execution. The real instant prompt `Назови столицу России.` has 19 input tokens; every generation emitted 64 tokens with EOS disabled. Both modes used grouped QMM, 1024-token prefill chunks, and greedy selection. Four fresh processes ran sequentially in ABBA order (`off`, `nextn`, `nextn`, `off`) on the reference M4 Pro/64 GB under AC power, macOS 27.0, with no concurrent GPU benchmark. Each process performed two warmups and five measured samples, giving ten measured samples per mode. Model config SHA-256 is `2c1afd344313d1517a198ac92190270fc0314cf246f6cb4ed9268c9fef9fb774`; index SHA-256 is `77afa5df0f6b0b9d8a04985e1ee466c4c93e6bf9aa6fa71d4c0b751fa927303d`; the existing model weight hashes are pinned by the checkpoint's `sha256.json`.
+
+| Speculation | Decode tok/s | TPOT, ms | TTFT, s | Decode, s | Round trip, s | Round-trip output tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| off | **43.2** | 23.15 | 0.10 | 1.46 | 1.56 | **41.0** |
+| nextn | 36.4 | 27.48 | 0.11 | 1.73 | 1.84 | 34.8 |
+
+The two off-process decode means were 43.3 and 43.1 tok/s; the two NextN means were 36.4 and 36.3 tok/s. Combined decode ranges were 43.0–43.3 off and 36.2–36.5 NextN. NextN is 15.8% slower in decode and 15.2% slower in round-trip output throughput. It is not a speed win and remains disabled by default.
+
+Every NextN sample had identical deterministic telemetry: 41 blocks, 41 proposals, 23 accepted proposals (56.1%), 64 verified target positions, 18 emitted correction tokens, and 22 emitted bonus tokens. Mean phase times were 0.11 s draft, 1.61 s target verification, and 0.01 s accepted-token replay. These phases are included in decode time and are attribution, not an independent additive budget. Early rejection avoids evaluating rejected suffixes; each accepted token is replayed through NextN at its original explicit position.
+
+All 28 warmups/samples across the four processes retained output SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. Separate seven-token off and NextN generation both returned `[9375,10383,2356,3712,783,21900,16]` and `Столица России — Москва.` This establishes equality on the documented prompt, not universal numerical equivalence.
+
+### Historical ordinary decode
 
 Commit `f7b2a41`, using the real instant prompt `Назови столицу России.`, 19 prompt tokens, 64 output tokens, EOS disabled, grouped QMM, 256-token prefill chunks, one warmup and three samples:
 
@@ -132,13 +149,13 @@ Commit `f7b2a41`, using the real instant prompt `Назови столицу Р�
 |---|---:|---:|---:|
 | Decode tok/s | 43.455437 | 43.502733 | 43.530299 |
 | TPOT, ms | 22.973 | 22.987 | 23.012 |
-| Prefill/TTFT, s | 0.176635 | 0.176838 | 0.177242 |
-| Full round trip, s | 1.626406 | 1.627642 | 1.629031 |
-| Round-trip output tok/s | 39.287151 | 39.320707 | 39.350570 |
+| Prefill/TTFT, s | 0.18 | 0.18 | 0.18 |
+| Full round trip, s | 1.63 | 1.63 | 1.63 |
+| Round-trip output tok/s | 39.29 | 39.32 | 39.35 |
 
 Every warmup and sample retained output SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. Early-EOS behavior separately returned `[9375,10383,2356,3712,783,21900,16]` and `Столица России — Москва.`
 
-The immediately preceding implementation at `6ca3b41` measured 35.554715 decode tok/s and 32.695047 round-trip output tok/s in the parent verification run. This established the baseline for the 22.7% decode improvement in `f7b2a41`.
+The immediately preceding implementation at `6ca3b41` measured 35.55 decode tok/s and 32.70 round-trip output tok/s in the parent verification run. This established the baseline for the 22.70% decode improvement in `f7b2a41`.
 
 ### Original Python decode spot checks
 
@@ -169,9 +186,20 @@ The HTTP benchmark uses real TCP/HTTP requests and distinguishes client latency 
 |---|---:|---:|---|
 | 1K prefill | 530.8 tok/s | 779.2 tok/s | 68.1%; parity not reached |
 | 1K TTFT | 1.93 s | 1.35 s target | Target not reached |
-| Ordinary decode | 43.5 tok/s | 53.7 tok/s | 81.0%; parity not reached |
+| Ordinary decode, speculation off | 43.2 tok/s | 53.7 tok/s | 80.4%; parity not reached |
+| One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than off; opt-in |
 | 4K decode | Not cleanly measured | 45.3 tok/s | Open |
 | 8K decode | Not cleanly measured | 37.9 tok/s | Open |
+
+## Architecture-normalized interpretation
+
+Raw Qwen parity is a stretch goal, not an architecture-adjusted requirement. The analysis in [docs/RESEARCH.md](RESEARCH.md#architecture-normalized-qwen-comparison) derives:
+
+- Ordinary decode: **about 46–48 tok/s**, using active-weight bytes and cache/state sensitivity scenarios.
+- 1K prefill: **about 670–740 tok/s**, using active-linear FLOPs, expert-reuse, padding, and attention sensitivities.
+- Normalized 1K TTFT: **1.38–1.53 s**.
+
+These are planning estimates, not controlled measurements. Current decode uses a short instant prompt while public Qwen decode is reported at 1K. Full formulas, sources, assumptions, and validation requirements are in the research file.
 
 ## SGLang comparison
 
@@ -246,9 +274,13 @@ target/release/giga bench \
   --reasoning false \
   --max-tokens 64 \
   --eos-token-id 4294967295 \
-  --samples 3 \
-  --warmups 1
+  --prefill-chunk-size 1024 \
+  --speculation off \
+  --samples 5 \
+  --warmups 2
 ```
+
+For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. NextN generation also accepts the same flag; `serve` has no speculation option and remains off.
 
 With a separately running server:
 

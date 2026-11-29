@@ -9,6 +9,7 @@ use giga_engine::{
     model::ModelPackage,
     moe::MoeBackend,
     serve::{self, ServeConfig},
+    speculation::SpeculationMode,
     tokenizer::{DEFAULT_REASONING, LocalTokenizer},
 };
 
@@ -31,6 +32,23 @@ impl From<MoeBackendArg> for MoeBackend {
         match value {
             MoeBackendArg::Legacy => Self::Legacy,
             MoeBackendArg::GatherQmm => Self::GatherQmm,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum SpeculationArg {
+    #[default]
+    Off,
+    #[value(name = "nextn")]
+    NextN,
+}
+
+impl From<SpeculationArg> for SpeculationMode {
+    fn from(value: SpeculationArg) -> Self {
+        match value {
+            SpeculationArg::Off => Self::Off,
+            SpeculationArg::NextN => Self::NextN,
         }
     }
 }
@@ -89,6 +107,9 @@ enum Command {
         /// Routed expert implementation; gather-qmm packs Q8 weights per layer at load time.
         #[arg(long, value_enum, default_value_t)]
         moe_backend: MoeBackendArg,
+        /// Greedy speculation mode; NextN proposes one token per block.
+        #[arg(long, value_enum, default_value_t)]
+        speculation: SpeculationArg,
     },
     /// Benchmark a running server's real HTTP request/response round trips.
     BenchHttp {
@@ -164,6 +185,9 @@ enum Command {
         /// Routed expert implementation; gather-qmm packs Q8 weights per layer at load time.
         #[arg(long, value_enum, default_value_t)]
         moe_backend: MoeBackendArg,
+        /// Greedy speculation mode; NextN proposes one token per block.
+        #[arg(long, value_enum, default_value_t)]
+        speculation: SpeculationArg,
     },
 }
 
@@ -208,6 +232,7 @@ fn main() -> Result<()> {
             prefill_chunk_size,
             eos_token_id,
             moe_backend,
+            speculation,
         } => bench::run_local(LocalBenchmarkConfig {
             model_dir,
             prompt,
@@ -221,6 +246,7 @@ fn main() -> Result<()> {
             prefill_chunk_size,
             eos_token_id,
             moe_backend: moe_backend.into(),
+            speculation: speculation.into(),
         })?,
         Command::BenchHttp {
             url,
@@ -261,6 +287,7 @@ fn main() -> Result<()> {
             prefill_chunk_size,
             eos_token_id,
             moe_backend,
+            speculation,
         } => {
             let model = GigaChat4::load_with_moe_backend(&model_dir, moe_backend.into())
                 .with_context(|| {
@@ -276,11 +303,12 @@ fn main() -> Result<()> {
                 _ => unreachable!("clap requires exactly one prompt input"),
             };
             let mut result = model
-                .generate_with_prefill_chunk_size(
+                .generate_with_speculation(
                     &prompt_ids,
                     max_tokens,
                     eos_token_id,
                     prefill_chunk_size,
+                    speculation.into(),
                 )
                 .context("generation failed")?;
             result.output_text = Some(
@@ -354,10 +382,16 @@ mod tests {
             "hello",
         ])
         .unwrap();
-        let Command::Generate { moe_backend, .. } = default.command else {
+        let Command::Generate {
+            moe_backend,
+            speculation,
+            ..
+        } = default.command
+        else {
             unreachable!()
         };
         assert!(matches!(moe_backend, MoeBackendArg::GatherQmm));
+        assert!(matches!(speculation, SpeculationArg::Off));
 
         let legacy = Cli::try_parse_from([
             "giga",
@@ -374,6 +408,22 @@ mod tests {
             unreachable!()
         };
         assert!(matches!(moe_backend, MoeBackendArg::Legacy));
+
+        let nextn = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+            "--speculation",
+            "nextn",
+        ])
+        .unwrap();
+        let Command::Generate { speculation, .. } = nextn.command else {
+            unreachable!()
+        };
+        assert!(matches!(speculation, SpeculationArg::NextN));
     }
 
     #[test]
@@ -457,6 +507,8 @@ mod tests {
             "4294967295",
             "--moe-backend",
             "legacy",
+            "--speculation",
+            "nextn",
         ])
         .unwrap();
         let Command::Bench {
@@ -467,6 +519,7 @@ mod tests {
             prefill_chunk_size,
             eos_token_id,
             moe_backend,
+            speculation,
             ..
         } = cli.command
         else {
@@ -477,6 +530,7 @@ mod tests {
         assert_eq!(prefill_chunk_size, 128);
         assert_eq!(eos_token_id, u32::MAX);
         assert!(matches!(moe_backend, MoeBackendArg::Legacy));
+        assert!(matches!(speculation, SpeculationArg::NextN));
 
         assert!(
             Cli::try_parse_from([

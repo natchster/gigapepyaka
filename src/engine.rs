@@ -14,6 +14,7 @@ use crate::{
     model::ModelPackage,
     moe::{Moe, MoeBackend, Router},
     ops::{GatedNorm, Linear, Mlp, soft_cap_logits},
+    speculation::{SpeculationMode, SpeculationTelemetry, generate_speculative},
 };
 
 pub const NUM_LAYERS: usize = 32;
@@ -152,6 +153,82 @@ pub struct GenerationResult {
     pub decode_seconds: f64,
     pub prefill_tokens_per_second: f64,
     pub decode_tokens_per_second: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speculation: Option<SpeculationTelemetry>,
+}
+
+#[derive(Debug, Clone)]
+struct NextN {
+    embeddings: Array,
+    embedding_norm: GatedNorm,
+    hidden_norm: GatedNorm,
+    projection: Linear,
+    layer: DecoderLayer,
+    output_norm: GatedNorm,
+    output_head: Linear,
+}
+
+#[derive(Debug)]
+struct NextNState {
+    layer: LayerState,
+    position: usize,
+}
+
+impl NextNState {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            layer: LayerState::Mla(MlaState::new(&MlaConfig::gigachat4())?),
+            position: 0,
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        let LayerState::Mla(state) = &self.layer else {
+            bail!("NextN state must contain MLA history");
+        };
+        if state.len() as usize != self.position {
+            bail!("NextN MLA history length does not match draft position");
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self) -> Result<()> {
+        self.validate()?;
+        let LayerState::Mla(state) = &self.layer else {
+            unreachable!()
+        };
+        transforms::eval([&state.keys, &state.values, &state.index_keys])?;
+        Ok(())
+    }
+}
+
+impl NextN {
+    fn forward(
+        &self,
+        token: u32,
+        previous_hidden: &Array,
+        state: &mut NextNState,
+    ) -> Result<Array> {
+        validate_token(token)?;
+        state.validate()?;
+        let index = Array::from_slice(&[token], &[1]);
+        let embedding = self
+            .embeddings
+            .take_axis(&index, 0)?
+            .reshape(&[HIDDEN_SIZE])?;
+        let embedding = self.embedding_norm.forward(&embedding)?;
+        let hidden = self.hidden_norm.forward(previous_hidden)?;
+        let inputs = ops::concatenate(&[&embedding, &hidden], 0)?;
+        let hidden = self.projection.forward(&inputs)?;
+        let hidden = self.layer.forward(&hidden, &mut state.layer)?;
+        state.position = state
+            .position
+            .checked_add(1)
+            .context("NextN position overflow")?;
+        Ok(self
+            .output_head
+            .forward(&self.output_norm.forward(&hidden)?)?)
+    }
 }
 
 #[derive(Debug)]
@@ -161,6 +238,7 @@ pub struct GigaChat4 {
     layers: Vec<DecoderLayer>,
     final_norm: GatedNorm,
     lm_head: Linear,
+    nextn: NextN,
 }
 
 impl GigaChat4 {
@@ -194,6 +272,7 @@ impl GigaChat4 {
         let embeddings = weights.array("model.embed_tokens.weight")?;
         let final_norm = weights.gated_norm("model.norm")?;
         let lm_head = weights.linear("lm_head")?;
+        let nextn = weights.nextn().context("NextN layer 32")?;
         let mut layers = Vec::with_capacity(NUM_LAYERS);
         for index in 0..NUM_LAYERS {
             layers.push(
@@ -208,6 +287,7 @@ impl GigaChat4 {
             layers,
             final_norm,
             lm_head,
+            nextn,
         })
     }
 
@@ -317,6 +397,17 @@ impl GigaChat4 {
         state: &mut GenerationState,
         chunk_size: usize,
     ) -> Result<Array> {
+        self.prefill_internal(prompt_ids, state, chunk_size, None)
+            .map(|(logits, _)| logits)
+    }
+
+    fn prefill_internal(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut GenerationState,
+        chunk_size: usize,
+        mut draft_state: Option<&mut NextNState>,
+    ) -> Result<(Array, Array)> {
         if prompt_ids.is_empty() {
             bail!("prompt must contain at least one token ID");
         }
@@ -324,14 +415,26 @@ impl GigaChat4 {
             bail!("prefill requires a fresh generation state");
         }
         let mut final_hidden = None;
+        let mut previous_hidden = None;
         for range in chunk_ranges(prompt_ids.len(), chunk_size)? {
             let hidden = self.forward_hidden_chunk(&prompt_ids[range.clone()], state)?;
             evaluate_prefill_boundary(&hidden, state)?;
+            if let Some(draft_state) = draft_state.as_deref_mut() {
+                for (offset, &token) in prompt_ids[range.clone()].iter().enumerate() {
+                    if let Some(previous_hidden) = &previous_hidden {
+                        self.nextn.forward(token, previous_hidden, draft_state)?;
+                        draft_state.evaluate()?;
+                    }
+                    previous_hidden = Some(hidden.try_index(offset as i32)?);
+                }
+            }
             if range.end == prompt_ids.len() {
                 final_hidden = Some(hidden.try_index(hidden.shape()[0] - 1)?);
             }
         }
-        self.output_logits(&final_hidden.expect("nonempty prompt"))
+        let final_hidden = final_hidden.expect("nonempty prompt");
+        let logits = self.output_logits(&final_hidden)?;
+        Ok((logits, final_hidden))
     }
 
     pub fn generate(
@@ -370,39 +473,124 @@ impl GigaChat4 {
         max_tokens: usize,
         eos_token_id: u32,
         prefill_chunk_size: usize,
+        on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerationResult> {
+        self.generate_internal(
+            prompt_ids,
+            max_tokens,
+            eos_token_id,
+            prefill_chunk_size,
+            SpeculationMode::Off,
+            on_token,
+        )
+    }
+
+    pub fn generate_with_speculation(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        eos_token_id: u32,
+        prefill_chunk_size: usize,
+        speculation: SpeculationMode,
+    ) -> Result<GenerationResult> {
+        self.generate_internal(
+            prompt_ids,
+            max_tokens,
+            eos_token_id,
+            prefill_chunk_size,
+            speculation,
+            |_| Ok(()),
+        )
+    }
+
+    fn generate_internal(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        eos_token_id: u32,
+        prefill_chunk_size: usize,
+        speculation: SpeculationMode,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<GenerationResult> {
         let mut state = self.initial_state()?;
+        let mut draft_state = match speculation {
+            SpeculationMode::Off => None,
+            SpeculationMode::NextN => Some(NextNState::new()?),
+        };
         let prefill_start = Instant::now();
-        let logits = self.prefill_with_chunk_size(prompt_ids, &mut state, prefill_chunk_size)?;
+        let (logits, final_hidden) = self.prefill_internal(
+            prompt_ids,
+            &mut state,
+            prefill_chunk_size,
+            draft_state.as_mut(),
+        )?;
         let mut candidate = greedy_candidate(&logits, false)?;
         candidate.evaluate()?;
         let prefill_elapsed = prefill_start.elapsed();
 
         let decode_start = Instant::now();
-        let mut output_ids = Vec::with_capacity(max_tokens);
-        let mut stopped_on_eos = false;
-        while output_ids.len() < max_tokens {
-            let following = if output_ids.len() + 1 < max_tokens {
-                let logits = self.forward_token_for_greedy(&candidate.token, &mut state)?;
-                let following = greedy_candidate(&logits, true)?;
-                transforms::async_eval([&following.valid, &following.token])?;
-                Some(following)
-            } else {
-                None
-            };
-            let next = candidate.read()?;
-            if next == eos_token_id {
-                stopped_on_eos = true;
-                break;
+        let (output_ids, stopped_on_eos, telemetry) = match speculation {
+            SpeculationMode::Off => {
+                let mut output_ids = Vec::with_capacity(max_tokens);
+                let mut stopped_on_eos = false;
+                while output_ids.len() < max_tokens {
+                    let following = if output_ids.len() + 1 < max_tokens {
+                        let logits = self.forward_token_for_greedy(&candidate.token, &mut state)?;
+                        let following = greedy_candidate(&logits, true)?;
+                        transforms::async_eval([&following.valid, &following.token])?;
+                        Some(following)
+                    } else {
+                        None
+                    };
+                    let next = candidate.read()?;
+                    if next == eos_token_id {
+                        stopped_on_eos = true;
+                        break;
+                    }
+                    output_ids.push(next);
+                    on_token(next)?;
+                    let Some(following) = following else {
+                        break;
+                    };
+                    candidate = following;
+                }
+                (output_ids, stopped_on_eos, None)
             }
-            output_ids.push(next);
-            on_token(next)?;
-            let Some(following) = following else {
-                break;
-            };
-            candidate = following;
-        }
+            SpeculationMode::NextN => {
+                let initial_token = candidate.read()?;
+                let draft_state = draft_state.as_mut().expect("NextN draft state");
+                let outcome = generate_speculative(
+                    initial_token,
+                    final_hidden,
+                    &mut state,
+                    draft_state,
+                    max_tokens,
+                    eos_token_id,
+                    |token, hidden, draft_state| {
+                        let logits = self.nextn.forward(token, hidden, draft_state)?;
+                        let proposal = greedy_candidate(&logits, true)?.read()?;
+                        draft_state.evaluate()?;
+                        Ok(vec![proposal])
+                    },
+                    |token, state| {
+                        let hidden = self.forward_hidden_token(token, state)?;
+                        let logits = self.uncapped_output_logits(&hidden)?;
+                        let prediction = greedy_candidate(&logits, true)?.read()?;
+                        Ok((prediction, hidden))
+                    },
+                    |token, previous_hidden, draft_state| {
+                        self.nextn.forward(token, previous_hidden, draft_state)?;
+                        draft_state.evaluate()
+                    },
+                    &mut on_token,
+                )?;
+                (
+                    outcome.output_ids,
+                    outcome.stopped_on_eos,
+                    Some(outcome.telemetry),
+                )
+            }
+        };
         let decode_elapsed = decode_start.elapsed();
         let output_len = output_ids.len();
         Ok(GenerationResult {
@@ -413,6 +601,7 @@ impl GigaChat4 {
             decode_seconds: seconds(decode_elapsed),
             prefill_tokens_per_second: prompt_ids.len() as f64 / seconds(prefill_elapsed),
             decode_tokens_per_second: output_len.saturating_sub(1) as f64 / seconds(decode_elapsed),
+            speculation: telemetry,
         })
     }
 }
@@ -575,6 +764,52 @@ impl WeightMap {
         })
     }
 
+    fn mla(&mut self, prefix: &str) -> Result<Mla> {
+        Ok(Mla::new(
+            MlaConfig::gigachat4(),
+            MlaWeights {
+                q_a_proj: self.linear(&format!("{prefix}.q_a_proj"))?,
+                q_a_layernorm: self.gated_norm(&format!("{prefix}.q_a_layernorm"))?,
+                q_b_proj: self.linear(&format!("{prefix}.q_b_proj"))?,
+                kv_a_proj_with_mqa: self.linear(&format!("{prefix}.kv_a_proj_with_mqa"))?,
+                kv_a_layernorm: self.gated_norm(&format!("{prefix}.kv_a_layernorm"))?,
+                kv_b_proj: self.linear(&format!("{prefix}.kv_b_proj"))?,
+                indexer: IndexerWeights {
+                    wk: self.linear(&format!("{prefix}.indexer.wk"))?,
+                    k_norm: self.array(&format!("{prefix}.indexer.k_norm.weight"))?,
+                    wq_b: self.linear(&format!("{prefix}.indexer.wq_b"))?,
+                    weights_proj: self.linear(&format!("{prefix}.indexer.weights_proj"))?,
+                },
+                gate_proj: self.linear(&format!("{prefix}.gate_proj"))?,
+                o_proj: self.linear(&format!("{prefix}.o_proj"))?,
+            },
+        )?)
+    }
+
+    fn nextn(&mut self) -> Result<NextN> {
+        let prefix = "model.layers.32";
+        let attention = self.mla(&format!("{prefix}.self_attn"))?;
+        Ok(NextN {
+            embeddings: self.array(&format!("{prefix}.embed_tokens.weight"))?,
+            embedding_norm: self.gated_norm(&format!("{prefix}.enorm"))?,
+            hidden_norm: self.gated_norm(&format!("{prefix}.hnorm"))?,
+            projection: self.linear(&format!("{prefix}.eh_proj"))?,
+            layer: DecoderLayer {
+                input_layernorm: self.gated_norm(&format!("{prefix}.input_layernorm"))?,
+                attention: Attention::Mla(attention),
+                post_self_attn_layernorm: self
+                    .gated_norm(&format!("{prefix}.post_self_attn_layernorm"))?,
+                post_attention_layernorm: self
+                    .gated_norm(&format!("{prefix}.post_attention_layernorm"))?,
+                feedforward: FeedForward::Dense(self.mlp(&format!("{prefix}.mlp"))?),
+                post_feedforward_layernorm: self
+                    .gated_norm(&format!("{prefix}.post_feedforward_layernorm"))?,
+            },
+            output_norm: self.gated_norm(&format!("{prefix}.shared_head.norm"))?,
+            output_head: self.linear(&format!("{prefix}.shared_head.head"))?,
+        })
+    }
+
     fn decoder_layer(&mut self, index: usize, moe_backend: MoeBackend) -> Result<DecoderLayer> {
         let prefix = format!("model.layers.{index}");
         let attention_prefix = format!("{prefix}.self_attn");
@@ -590,28 +825,7 @@ impl WeightMap {
                     out_proj: self.linear(&format!("{attention_prefix}.out_proj"))?,
                 }))
             }
-            AttentionKind::Mla => Attention::Mla(Mla::new(
-                MlaConfig::gigachat4(),
-                MlaWeights {
-                    q_a_proj: self.linear(&format!("{attention_prefix}.q_a_proj"))?,
-                    q_a_layernorm: self.gated_norm(&format!("{attention_prefix}.q_a_layernorm"))?,
-                    q_b_proj: self.linear(&format!("{attention_prefix}.q_b_proj"))?,
-                    kv_a_proj_with_mqa: self
-                        .linear(&format!("{attention_prefix}.kv_a_proj_with_mqa"))?,
-                    kv_a_layernorm: self
-                        .gated_norm(&format!("{attention_prefix}.kv_a_layernorm"))?,
-                    kv_b_proj: self.linear(&format!("{attention_prefix}.kv_b_proj"))?,
-                    indexer: IndexerWeights {
-                        wk: self.linear(&format!("{attention_prefix}.indexer.wk"))?,
-                        k_norm: self.array(&format!("{attention_prefix}.indexer.k_norm.weight"))?,
-                        wq_b: self.linear(&format!("{attention_prefix}.indexer.wq_b"))?,
-                        weights_proj: self
-                            .linear(&format!("{attention_prefix}.indexer.weights_proj"))?,
-                    },
-                    gate_proj: self.linear(&format!("{attention_prefix}.gate_proj"))?,
-                    o_proj: self.linear(&format!("{attention_prefix}.o_proj"))?,
-                },
-            )?),
+            AttentionKind::Mla => Attention::Mla(self.mla(&attention_prefix)?),
         };
         let mlp_prefix = format!("{prefix}.mlp");
         let feedforward = if has_dense_feedforward(index) {
