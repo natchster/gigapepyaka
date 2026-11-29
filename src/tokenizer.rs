@@ -346,6 +346,36 @@ mod tests {
     }
 
     #[test]
+    fn multi_turn_unicode_text_round_trips_and_preserves_history_order() {
+        let tokenizer = fixture();
+        let turns = [
+            "Первый вопрос: что такое 🦀?",
+            "Ответ с Unicode: 螃蟹 и рак.",
+            "Последний вопрос: Я́ндекс — 世界?",
+        ];
+        for text in turns {
+            let ids = tokenizer.encode(text).unwrap();
+            assert_eq!(tokenizer.decode(&ids).unwrap(), text);
+        }
+        let messages = vec![
+            json!({"role": "user", "content": turns[0]}),
+            json!({"role": "assistant", "content": turns[1]}),
+            json!({"role": "user", "content": turns[2]}),
+        ];
+
+        let rendered = tokenizer.render_messages(&messages, &[], false).unwrap();
+
+        let first = rendered.find(turns[0]).unwrap();
+        let second = rendered.find(turns[1]).unwrap();
+        let third = rendered.find(turns[2]).unwrap();
+        assert!(first < second && second < third);
+        assert_eq!(
+            tokenizer.encode_messages(&messages, &[], false).unwrap(),
+            tokenizer.encode(&rendered).unwrap()
+        );
+    }
+
+    #[test]
     fn renders_tool_definitions_calls_and_results() {
         let tokenizer = fixture();
         let tools = vec![json!({

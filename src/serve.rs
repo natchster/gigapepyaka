@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, mpsc as std_mpsc},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -425,6 +425,8 @@ async fn non_streaming_response(
             WorkerMessage::Finished {
                 completion_tokens,
                 stopped_on_eos,
+                timings,
+                output_sha256,
             } => {
                 let finish_reason = if !tool_calls.is_empty() {
                     "tool_calls"
@@ -461,6 +463,8 @@ async fn non_streaming_response(
                         "finish_reason": finish_reason,
                     }],
                     "usage": usage,
+                    "giga_timing": timings,
+                    "giga_output_sha256": output_sha256,
                 }))
                 .into_response();
             }
@@ -505,6 +509,7 @@ fn streaming_response(
             WorkerMessage::Finished {
                 completion_tokens,
                 stopped_on_eos,
+                ..
             } => {
                 let reason = if tool_count > 0 {
                     "tool_calls"
@@ -652,6 +657,21 @@ impl GenerationBackend for WorkerHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct WorkerTimings {
+    pub prompt_tokens: usize,
+    pub output_tokens: usize,
+    pub template_seconds: f64,
+    pub tokenization_seconds: f64,
+    pub prefill_seconds: f64,
+    pub ttft_seconds: f64,
+    pub decode_seconds: f64,
+    pub decode_tokens_per_second: f64,
+    pub decode_tpot_seconds: Option<f64>,
+    pub detokenization_seconds: f64,
+    pub worker_round_trip_seconds: f64,
+}
+
 enum WorkerMessage {
     Started {
         prompt_tokens: usize,
@@ -660,6 +680,8 @@ enum WorkerMessage {
     Finished {
         completion_tokens: usize,
         stopped_on_eos: bool,
+        timings: WorkerTimings,
+        output_sha256: String,
     },
     Failed(ApiError),
 }
@@ -693,16 +715,30 @@ fn worker_main(
 
 fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: GenerationJob) {
     let GenerationJob { request, events } = job;
-    let prompt_ids =
-        match tokenizer.encode_messages(&request.messages, &request.tools, request.reasoning) {
-            Ok(ids) => ids,
-            Err(error) => {
-                let _ = events.blocking_send(WorkerMessage::Failed(bad_request(format!(
-                    "could not render or tokenize the request: {error}"
-                ))));
-                return;
-            }
-        };
+    let worker_start = Instant::now();
+    let tokenized = (|| {
+        let template_start = Instant::now();
+        let rendered =
+            tokenizer.render_messages(&request.messages, &request.tools, request.reasoning)?;
+        let template_seconds = template_start.elapsed().as_secs_f64();
+        let tokenization_start = Instant::now();
+        let prompt_ids = tokenizer.encode(&rendered)?;
+        let tokenization_seconds = tokenization_start.elapsed().as_secs_f64();
+        Ok::<_, crate::tokenizer::TokenizerError>((
+            prompt_ids,
+            template_seconds,
+            tokenization_seconds,
+        ))
+    })();
+    let (prompt_ids, template_seconds, tokenization_seconds) = match tokenized {
+        Ok(tokenized) => tokenized,
+        Err(error) => {
+            let _ = events.blocking_send(WorkerMessage::Failed(bad_request(format!(
+                "could not render or tokenize the request: {error}"
+            ))));
+            return;
+        }
+    };
     if events
         .blocking_send(WorkerMessage::Started {
             prompt_tokens: prompt_ids.len(),
@@ -714,6 +750,7 @@ fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: Generation
 
     let mut output_ids = Vec::with_capacity(request.max_tokens);
     let mut decoded = String::new();
+    let mut detokenization_elapsed = Duration::ZERO;
     let mut parser = OutputParser::new(request.reasoning);
     let emit = |deltas: Vec<ParsedDelta>| -> Result<()> {
         for delta in deltas {
@@ -730,9 +767,11 @@ fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: Generation
         DEFAULT_PREFILL_CHUNK_SIZE,
         |token| {
             output_ids.push(token);
+            let detokenization_start = Instant::now();
             let current = tokenizer
                 .decode(&output_ids)
                 .map_err(|error| anyhow!("could not decode generated token IDs: {error}"))?;
+            detokenization_elapsed += detokenization_start.elapsed();
             let suffix = current.strip_prefix(&decoded).ok_or_else(|| {
                 anyhow!(
                     "tokenizer output was not incremental at token {}",
@@ -749,9 +788,27 @@ fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: Generation
             if emit(parser.finish()).is_err() {
                 return;
             }
+            let output_tokens = result.output_ids.len();
+            let decode_steps = output_tokens.saturating_sub(1);
+            let timings = WorkerTimings {
+                prompt_tokens: prompt_ids.len(),
+                output_tokens,
+                template_seconds,
+                tokenization_seconds,
+                prefill_seconds: result.prefill_seconds,
+                ttft_seconds: result.prefill_seconds,
+                decode_seconds: result.decode_seconds,
+                decode_tokens_per_second: result.decode_tokens_per_second,
+                decode_tpot_seconds: (decode_steps > 0)
+                    .then_some(result.decode_seconds / decode_steps as f64),
+                detokenization_seconds: detokenization_elapsed.as_secs_f64(),
+                worker_round_trip_seconds: worker_start.elapsed().as_secs_f64(),
+            };
             let _ = events.blocking_send(WorkerMessage::Finished {
-                completion_tokens: result.output_ids.len(),
+                completion_tokens: output_tokens,
                 stopped_on_eos: result.stopped_on_eos,
+                timings,
+                output_sha256: crate::bench::token_ids_sha256(&result.output_ids),
             });
         }
         Err(error) => {
@@ -1048,9 +1105,13 @@ mod tests {
                     WorkerMessage::Finished {
                         completion_tokens,
                         stopped_on_eos,
+                        timings,
+                        output_sha256,
                     } => WorkerMessage::Finished {
                         completion_tokens: *completion_tokens,
                         stopped_on_eos: *stopped_on_eos,
+                        timings: *timings,
+                        output_sha256: output_sha256.clone(),
                     },
                     WorkerMessage::Failed(error) => WorkerMessage::Failed(ApiError::new(
                         error.status,
@@ -1060,6 +1121,22 @@ mod tests {
                 });
             }
             result
+        }
+    }
+
+    fn test_timings() -> WorkerTimings {
+        WorkerTimings {
+            prompt_tokens: 19,
+            output_tokens: 7,
+            template_seconds: 0.001,
+            tokenization_seconds: 0.002,
+            prefill_seconds: 0.5,
+            ttft_seconds: 0.5,
+            decode_seconds: 0.3,
+            decode_tokens_per_second: 20.0,
+            decode_tpot_seconds: Some(0.05),
+            detokenization_seconds: 0.003,
+            worker_round_trip_seconds: 0.806,
         }
     }
 
@@ -1135,6 +1212,8 @@ mod tests {
             WorkerMessage::Finished {
                 completion_tokens: 7,
                 stopped_on_eos: true,
+                timings: test_timings(),
+                output_sha256: "abc123".to_owned(),
             },
         ]);
         let payload = json!({
@@ -1167,6 +1246,8 @@ mod tests {
             "{\"city\":\"Москва\"}"
         );
         assert_eq!(response["usage"]["total_tokens"], 26);
+        assert_eq!(response["giga_timing"]["worker_round_trip_seconds"], 0.806);
+        assert_eq!(response["giga_output_sha256"], "abc123");
         let request = backend.request.lock().unwrap();
         let request = request.as_ref().unwrap();
         assert!(request.reasoning);
@@ -1183,6 +1264,8 @@ mod tests {
             WorkerMessage::Finished {
                 completion_tokens: 8,
                 stopped_on_eos: true,
+                timings: test_timings(),
+                output_sha256: "abc123".to_owned(),
             },
         ]);
         let response = app

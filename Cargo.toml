@@ -19,6 +19,7 @@ minijinja-contrib = { version = "2.12", features = ["pycompat"] }
 mlx-rs = { version = "0.34", features = ["safetensors"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 thiserror = "2"
 tokenizers = { version = "0.22.1", default-features = false, features = ["onig"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

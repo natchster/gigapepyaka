@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use giga_engine::{
+    bench::{self, HttpBenchmarkConfig, LocalBenchmarkConfig},
+    doctor,
     engine::{DEFAULT_EOS_TOKEN_ID, DEFAULT_PREFILL_CHUNK_SIZE, GigaChat4},
     model::ModelPackage,
     moe::MoeBackend,
@@ -40,6 +42,68 @@ enum Command {
         /// Existing local model directory.
         #[arg(long, alias = "model-dir", value_name = "PATH")]
         model: PathBuf,
+    },
+    /// Check Apple Silicon, memory, macOS, and Metal compatibility.
+    Doctor,
+    /// Benchmark complete local generation round trips with one model load.
+    Bench {
+        /// Existing local model directory.
+        #[arg(long = "model-dir", alias = "model", value_name = "PATH")]
+        model_dir: PathBuf,
+        /// Real user text rendered with the local chat template for every run.
+        #[arg(long, value_name = "TEXT")]
+        prompt: String,
+        /// Number of measured runs after warmups.
+        #[arg(long, default_value_t = 3, value_parser = parse_positive_usize)]
+        samples: usize,
+        /// Number of unmeasured warmup runs.
+        #[arg(long, default_value_t = 1)]
+        warmups: usize,
+        /// Save all samples, settings, hashes, and summaries as JSON.
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Enable reasoning in the chat template.
+        #[arg(long, default_value_t = DEFAULT_REASONING, action = clap::ArgAction::Set)]
+        reasoning: bool,
+        /// Maximum number of greedy output tokens.
+        #[arg(long, default_value_t = 24)]
+        max_tokens: usize,
+        /// Number of prompt tokens evaluated per prefill chunk; must be positive.
+        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE, value_parser = parse_prefill_chunk_size)]
+        prefill_chunk_size: usize,
+        /// End-of-sequence token ID. EOS itself is not included in output_ids.
+        #[arg(long, default_value_t = DEFAULT_EOS_TOKEN_ID)]
+        eos_token_id: u32,
+        /// Routed expert implementation; gather-qmm packs Q8 weights per layer at load time.
+        #[arg(long, value_enum, default_value_t)]
+        moe_backend: MoeBackendArg,
+    },
+    /// Benchmark a running server's real HTTP request/response round trips.
+    BenchHttp {
+        /// Non-streaming chat-completions endpoint; HTTPS is not implemented.
+        #[arg(long, default_value = "http://127.0.0.1:8000/v1/chat/completions")]
+        url: String,
+        /// Logical model ID configured on the running server.
+        #[arg(long, default_value = "local/gigachat")]
+        model: String,
+        /// Real user text sent in every request.
+        #[arg(long, value_name = "TEXT")]
+        prompt: String,
+        /// Number of measured requests after warmups.
+        #[arg(long, default_value_t = 3, value_parser = parse_positive_usize)]
+        samples: usize,
+        /// Number of unmeasured warmup requests.
+        #[arg(long, default_value_t = 1)]
+        warmups: usize,
+        /// Save all samples, worker/client timings, hashes, and summaries as JSON.
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Enable reasoning in the chat template.
+        #[arg(long, default_value_t = DEFAULT_REASONING, action = clap::ArgAction::Set)]
+        reasoning: bool,
+        /// Maximum number of greedy output tokens.
+        #[arg(long, default_value_t = 24)]
+        max_tokens: usize,
     },
     /// Serve an OpenAI-compatible local HTTP API without Hub access.
     Serve {
@@ -91,6 +155,16 @@ enum Command {
     },
 }
 
+fn parse_positive_usize(value: &str) -> std::result::Result<usize, String> {
+    let value = value
+        .parse::<usize>()
+        .map_err(|_| "value must be a positive integer".to_owned())?;
+    if value == 0 {
+        return Err("value must be greater than zero".to_owned());
+    }
+    Ok(value)
+}
+
 fn parse_prefill_chunk_size(value: &str) -> std::result::Result<usize, String> {
     let size = value
         .parse::<usize>()
@@ -108,6 +182,49 @@ fn main() -> Result<()> {
                 .with_context(|| format!("could not inspect model at {}", model.display()))?;
             println!("{}", serde_json::to_string_pretty(package.summary())?);
         }
+        Command::Doctor => doctor::run()?,
+        Command::Bench {
+            model_dir,
+            prompt,
+            samples,
+            warmups,
+            output,
+            reasoning,
+            max_tokens,
+            prefill_chunk_size,
+            eos_token_id,
+            moe_backend,
+        } => bench::run_local(LocalBenchmarkConfig {
+            model_dir,
+            prompt,
+            samples,
+            warmups,
+            output,
+            reasoning,
+            max_tokens,
+            prefill_chunk_size,
+            eos_token_id,
+            moe_backend: moe_backend.into(),
+        })?,
+        Command::BenchHttp {
+            url,
+            model,
+            prompt,
+            samples,
+            warmups,
+            output,
+            reasoning,
+            max_tokens,
+        } => bench::run_http(HttpBenchmarkConfig {
+            url,
+            model,
+            prompt,
+            samples,
+            warmups,
+            output,
+            reasoning,
+            max_tokens,
+        })?,
         Command::Serve {
             model,
             model_dir,
@@ -296,6 +413,81 @@ mod tests {
                 "0",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn benchmark_commands_validate_counts_and_expose_generation_options() {
+        let cli = Cli::try_parse_from([
+            "giga",
+            "bench",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+            "--samples",
+            "2",
+            "--warmups",
+            "1",
+            "--output",
+            "bench.json",
+            "--reasoning",
+            "false",
+            "--max-tokens",
+            "7",
+            "--prefill-chunk-size",
+            "128",
+            "--eos-token-id",
+            "4294967295",
+            "--moe-backend",
+            "legacy",
+        ])
+        .unwrap();
+        let Command::Bench {
+            samples,
+            warmups,
+            reasoning,
+            max_tokens,
+            prefill_chunk_size,
+            eos_token_id,
+            moe_backend,
+            ..
+        } = cli.command
+        else {
+            unreachable!()
+        };
+        assert_eq!((samples, warmups, max_tokens), (2, 1, 7));
+        assert!(!reasoning);
+        assert_eq!(prefill_chunk_size, 128);
+        assert_eq!(eos_token_id, u32::MAX);
+        assert!(matches!(moe_backend, MoeBackendArg::Legacy));
+
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "bench",
+                "--model-dir",
+                "model",
+                "--prompt",
+                "hello",
+                "--samples",
+                "0",
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["giga", "doctor"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "bench-http",
+                "--prompt",
+                "hello",
+                "--samples",
+                "2",
+                "--warmups",
+                "0",
+            ])
+            .is_ok()
         );
     }
 

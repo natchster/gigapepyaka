@@ -17,6 +17,8 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories.
 - `src/moe.rs`: legacy and grouped-Q8 routing/expert execution.
 - `src/engine.rs`: full 32-layer model, state, prefill, greedy generation.
+- `src/bench.rs`: repeated local round-trip and real HTTP client benchmarks, output hashes, JSON reports, and summaries.
+- `src/doctor.rs`: Apple Silicon/RAM/macOS/Metal detection and synthetic-profile compatibility tests.
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
 - `src/serve.rs`: local HTTP API, dedicated generation worker, and output parsing.
 - `src/main.rs`: CLI and server entry points.
@@ -33,7 +35,7 @@ cargo fmt --all
 cargo test --release --all-targets
 ```
 
-Run these on the final deliverable, not only on an intermediate edit. Also run `git diff --check` and inspect `git status` before committing. Do not commit `target/`, model artifacts, native captures, or generated benchmark output unless the user explicitly requests an artifact.
+Run these on the final deliverable, not only on an intermediate edit. **Run the full release test suite before every commit and before every push**, not just before a milestone or release. Also run `git diff --check` and inspect `git status` before committing. Do not commit `target/`, model artifacts, native captures, or generated benchmark output unless the user explicitly requests an artifact.
 
 Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when using a nondefault path. Missing required fixtures must fail clearly rather than silently passing.
 
@@ -80,6 +82,8 @@ For a fixed 64-token comparison, disable EOS with `--eos-token-id 4294967295`. T
 The ordinary decode parity target is at least 54 tok/s on the M4 Pro/64 GB, with the additional prefill/context targets in `PLAN.md`. Parity is not currently achieved.
 
 Do not optimize from cold, contested, or single-run measurements. Use identical prompt IDs and fixed output lengths, several warmups, repeated interleaved A/B or ABBA order, and quiet-system conditions. Record model hashes, native revisions, hardware, OS, power, thermal/load state, cache mode, chunk size, and speculation settings. Separate model initialization, first-touch/JIT, prefill, and decode. Exclude tokenization/network only when both sides exclude them.
+
+Use `giga bench` for one-load local template/tokenization/prefill/decode/detokenization/round-trip metrics and per-run output hashes. Use `giga bench-http` only against a real running server; preserve the distinction between client request latency and `giga_timing` worker metrics. Do not describe direct generation as a network benchmark. `giga doctor` checks compatibility prerequisites but does not certify performance. Only the current M4 Pro/64 GB is physically verified; other 64+ GB Macs need runtime checks and local calibration.
 
 **After every performance-affecting change, update `README.md`'s current benchmark section and the relevant targets in `PLAN.md`.** Include exact output comparison and enough raw conditions for another agent to reproduce the result. Never claim parity from acceptance rate, a fast isolated kernel, or an unstable best-of measurement.
 

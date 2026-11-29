@@ -35,6 +35,8 @@ Stable real-chat ordinary decode is 27.24 tok/s and 36.72 ms/token. The best mat
 
 Parity therefore requires 18.62 ms/token. Approximately 3.64 GB of active linear weights per token implies 195 GB/s at that target before state/cache traffic, around 72% of the M4 Pro's theoretical 273 GB/s bandwidth. This is ambitious and requires measurement at every step.
 
+The repeated 64-token instant-prompt round-trip harness (one warmup, three samples) measured 34.263 decode tok/s mean, 29.190 ms TPOT, 0.189259 s TTFT, and 31.513 round-trip output tok/s on the M4 Pro/64 GB, with one unique golden output hash. This exact-prompt result supplements rather than replaces the stable real-chat baseline or controlled cross-implementation comparisons.
+
 ### Current bottlenecks
 
 - `generate.py` calls `ids.tolist()` in each of 31 MoE layers, causing 31 host synchronization points per token.
@@ -182,15 +184,20 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 ### 6. Splash-like local product and release qualification
 
 - Explicit local-only launch compatible with current Splash syntax: `giga serve --model local/gigachat --model-dir /absolute/path/to/GigaChat4-37B-A4B-MLX-Q8 --host 127.0.0.1 --port 8000`. `--model` is only the logical API ID; `--model-dir` selects files and never contacts the Hub. `inspect`/`generate` may accept the same `--model-dir` option directly.
-- Local `GET /health`, `GET /ready`, `GET /v1/models`, `GET /v1/models/{id}`, and streaming/non-streaming `POST /v1/chat/completions` first; add `POST /v1/messages` for Anthropic compatibility after chat works.
+- Local `GET /health`, `GET /ready`, `GET /v1/models`, `GET /v1/models/{id}`, and streaming/non-streaming `POST /v1/chat/completions` first; add `POST /v1/messages` for Anthropic compatibility after chat works. Non-streaming responses expose `giga_timing` worker metrics and `giga_output_sha256` as local extensions for HTTP benchmarking.
 - Instant/reasoning selection and GCML tool-call parsing, with separate OpenAI `reasoning_content` and Anthropic `thinking` blocks. Invalid or undeclared tool calls fall back to text rather than failing the HTTP request.
-- Cancellation, OOM handling, observability, prefix-cache controls, and local benchmark commands.
+- Cancellation, OOM handling, observability, and prefix-cache controls remain open. `giga bench` now measures repeated real-prompt local round trips with one model load; `giga bench-http` measures actual non-streaming HTTP requests and separates worker from client-observed time. `giga doctor` validates generic Apple Silicon, >=64 GiB RAM, macOS, Metal runtime, and Metal compiler prerequisites.
 - Continuous batching only after single-stream parity.
 - Reproducible native packaging, sanitizers, numerical/performance CI, and published raw benchmark metadata.
 - Defer private-API Apple Neural Engine prefill until GPU prefill is stable.
 
 ## Benchmark and validation discipline
 
+`giga bench` keeps template rendering, tokenization, prefill/first-token selection, remaining-token decode, detokenization, and end-to-end local latency distinct. Decode uses `N-1` intervals; round-trip TPS uses all `N` emitted tokens. Model initialization and warmups are excluded from measured summaries. Every warmup/sample output is hashed so exact repeatability is visible rather than inferred from timing stability. `giga bench-http` requires a separately running compatible server and uses real HTTP exchanges; client overhead and server worker latency are separate fields and must never be synthesized from direct generation.
+
+Only the current M4 Pro/64 GB system is physically verified. Do not generalize its throughput or kernel calibration to other 64+ GB Apple Silicon Macs: run `doctor`, release tests, real acceptance prompts, and repeated local benchmarks on each target. `doctor` is a prerequisite check, not proof of model correctness or performance.
+
+- Run the full release test suite before every commit and before every push; inference changes also require the real-model acceptance path.
 - Record exact model/config/weight hashes, native revisions, OS, hardware, power, low-power mode, thermal state, prompt IDs, sampling, cache state, chunk size, and speculation settings.
 - Separate cold process/first-touch weight loading, fresh warm prompts, exact repeated prompts, shared-prefix suffixes, multi-turn extension, and persistent cache hits.
 - Use interleaved A/B or ABBA runs, separate processes for cold tests, multiple warmups, and enough measured rounds for medians/tails.

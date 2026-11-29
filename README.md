@@ -23,6 +23,8 @@ The engine code and model weights have separate licenses. No model weights are i
 - A current Rust toolchain.
 - An existing local copy of the Q8 model directory. The engine does not download it for you.
 
+**Verification scope:** only the current Apple M4 Pro/64 GB machine has been physically verified. Other Apple Silicon Macs with 64 GB or more must pass `giga doctor`, the release test suite, and real-model runtime checks; their kernel choices and performance need local calibration. Compatibility does not imply M4 Pro-level throughput.
+
 ## Build
 
 ```bash
@@ -70,6 +72,40 @@ Useful options:
 - `--moe-backend gather-qmm` selects the default grouped Q8 implementation; `legacy` retains the original host-dispatch fallback.
 - `--eos-token-id 2` controls normal EOS handling. Benchmarks can use an out-of-vocabulary value such as `4294967295` to force a fixed output length.
 
+## Check hardware compatibility
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  target/release/giga doctor
+```
+
+`doctor` detects the Apple chip, architecture, physical memory, macOS version, Metal runtime support, and Metal compiler availability. It requires Apple Silicon, at least **64 GiB** of RAM, and working Metal support/tooling, and prints a machine-readable JSON report. It contains no M4 Pro-only chip allowlist. A failed required check produces a nonzero exit status.
+
+## Benchmark local round trips
+
+```bash
+target/release/giga bench \
+  --model-dir "$MODEL" \
+  --prompt "Назови столицу России." \
+  --samples 3 \
+  --warmups 1 \
+  --reasoning false \
+  --max-tokens 64 \
+  --eos-token-id 4294967295 \
+  --prefill-chunk-size 256 \
+  --moe-backend gather-qmm \
+  --output bench-local.json
+```
+
+The model is loaded once. Every warmup and measured sample rerenders and retokenizes the real prompt, creates fresh generation state, and records the generated token IDs' SHA-256 hash (little-endian `u32`, matching the acceptance hash convention). Warmups are excluded from timing summaries, but their hashes are included in the repeatability check. `--output` is optional; without it, results are printed only. The command prints per-sample results and min/mean/max summaries for template rendering, tokenization, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip latency, and round-trip output TPS.
+
+Metric boundaries:
+
+- `ttft_seconds` is the current engine's `prefill_seconds`: prompt evaluation plus selection of the first greedy token, excluding template/tokenization. It is not a separately instrumented streaming timestamp.
+- Decode covers the remaining `N-1` tokens, so decode TPS is `(output_tokens - 1) / decode_seconds`; TPOT is its per-step inverse. One-token outputs have no decode interval and report no TPOT.
+- `round_trip_seconds` includes template rendering, tokenization, prefill, decode, and final detokenization. Model loading is reported separately and excluded. Round-trip output TPS uses all emitted output tokens divided by this latency.
+- EOS can shorten a run. Use `--eos-token-id 4294967295` for fixed-length comparisons; do not compare TPS from different output counts without noting that difference.
+
 ## Run the local server
 
 ```bash
@@ -108,17 +144,47 @@ Text multi-turn history and tool definitions/results are rendered by the model's
 
 Generation is greedy. Explicit nonzero sampling settings (for example, `temperature` other than zero) are rejected rather than ignored. GCML function calls are converted to OpenAI `tool_calls`, including JSON-typed parameters. Streaming tool calls are buffered until their complete GCML block is available; ordinary content and reasoning stream incrementally. Malformed or incomplete GCML is returned as raw content rather than crashing the server. Only text content is supported, and requests are processed one at a time by the model worker.
 
+Non-streaming responses also include the local extensions `giga_timing` and `giga_output_sha256`. The former reports actual template, tokenization, prefill/TTFT, decode, detokenization, and total worker time; the latter hashes the generated token IDs. Server decode includes incremental detokenization, output parsing, and event-queue backpressure, so it is not directly interchangeable with `giga bench` decode time.
+
+With the server running separately, measure real HTTP requests:
+
+```bash
+target/release/giga bench-http \
+  --url http://127.0.0.1:8000/v1/chat/completions \
+  --model local/gigachat \
+  --prompt "Назови столицу России." \
+  --samples 3 \
+  --warmups 1 \
+  --reasoning false \
+  --max-tokens 64 \
+  --output bench-http.json
+```
+
+This path performs actual TCP HTTP/1.1 requests and never substitutes direct-generation timings for network measurements. It separately reports client-observed round-trip latency/output TPS, worker time, and their difference as client overhead (including connection, HTTP handling, queueing, serialization, and response transfer). The server controls its own prefill chunk, EOS, and MoE settings. Only plain `http://` endpoints and non-streaming responses are currently supported; HTTPS can be added through a TLS-capable client without changing the worker/client metric boundary.
+
 ## Tests
 
 ```bash
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test --release --all-targets
 ```
 
-The suite covers local package validation, malformed SafeTensors, packed Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, tokenization, chat templates, and end-to-end output comparisons. Some tokenizer/integration fixtures require the local model; set `GIGACHAT_MODEL_DIR` if it is stored elsewhere.
+The suite covers local package validation, malformed SafeTensors, packed Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, Unicode tokenizer text round-trips, multi-turn chat templates, synthetic hardware compatibility profiles, benchmark aggregation/HTTP parsing, and end-to-end output comparisons. Some tokenizer/integration fixtures require the local model; set `GIGACHAT_MODEL_DIR` if it is stored elsewhere.
 
 ## Current benchmark against the original Python implementation
 
-Latest local spot check on the M4 Pro/64 GB, using the Q8 model, the instant Russian prompt `Назови столицу России.`, 19 prompt tokens, 64 output tokens, greedy ordinary decoding, and EOS disabled for fixed-length measurement. All implementations produced the same output IDs, with SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
+The new round-trip harness was run on the physically verified M4 Pro/64 GB, macOS 27.0, grouped Q8 backend, 256-token prefill chunks, the instant Russian prompt (19 tokens), 64 output tokens, and EOS disabled. Model load took 8.220872 s. After one warmup, three measured rounds produced these min/mean/max results:
+
+| Metric | Min | Mean | Max |
+|---|---:|---:|---:|
+| TTFT / prefill, s | 0.186144 | 0.189259 | 0.191977 |
+| Decode, tok/s | 33.730363 | 34.263230 | 34.640001 |
+| Decode TPOT, ms | 28.868 | 29.190 | 29.647 |
+| Full local round-trip, s | 2.008048 | 2.031125 | 2.060344 |
+| Round-trip output, tok/s | 31.062780 | 31.513245 | 31.871743 |
+
+Mean template rendering, tokenization, and final detokenization were 0.000069 s, 0.000064 s, and 0.000030 s respectively. The warmup and all samples produced identical token IDs with SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. This establishes exact repeatability for this prompt, not universal numerical stability or a controlled cross-implementation comparison. Power, thermal, and detailed background-load state were not captured.
+
+Earlier local spot checks used the same Q8 model, prompt, output length, greedy decoding, and little-endian-`u32` hash. All implementations produced the same output IDs.
 
 | Implementation | Run conditions | Prefill, s | Decode tok/s |
 |---|---|---:|---:|
