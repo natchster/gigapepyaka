@@ -61,6 +61,18 @@ Use stable Hugging Face `tokenizers` and MiniJinja-compatible chat rendering. Ru
 
 Also audit `../motionbricks-mlx/model-rs` for direct-Metal weight mapping, graph execution, kernel calibration, numerical parity, and testing patterns.
 
+### model-rs audit conclusions
+
+`model-rs` combines an op-for-op `mlx-rs` implementation with a fixed-model direct-Metal backend. The most reusable direct-Metal patterns are its small `objc2` runtime, typed shared `MTLBuffer` ownership, `#[repr(C)]` parameter ABI, cached Metal function-constant specializations, construction-time scratch allocation, serial command recording with early commits, and explicit GPU-error/timestamp reporting. Its `gemm_mma` demonstrates MLX-compatible Q8 packing, tiled staging, split-K reduction, and fused epilogues.
+
+Its Q8 implementation is not drop-in: it uses FP32 activations/scales/biases, while GigaChat uses BF16 activations/scales/biases and FP32 accumulation. Its smallest GEMM tiles still target many rows, so ordinary GigaChat decode requires a new M=1 Q8 GEMV/small-M family. Its attention and model-specific transformer kernels are not reusable for MoE, DeltaNet, or MLA/DSA.
+
+The current model-rs loader copies through MLX/host vectors and is not an mmap or zero-copy implementation. GigaChat needs a new strict multi-shard SafeTensors loader that validates keys, shapes, dtypes, ranges, duplicates, and Q8 triplet relationships; retains mappings for buffer lifetimes; exposes packed Q8/BF16 bytes without FP32 conversion; and repacks only when measurements justify it.
+
+Copy its testing discipline: all tile/split variants against CPU references, teacher-forced stage inputs, fused/unfused comparisons, chunked-command invariance, bitwise repeated-run checks, malformed input tests, and no post-warmup pipeline compilation. Require fixtures in CI instead of allowing missing-fixture tests to pass silently. Use interleaved/ABBA median benchmark comparisons rather than copying its hardware-specific tuning table or best-of timings.
+
+The code is Apache-2.0 with NOTICE obligations and MLX-derived tiling material. Preserve applicable license/notice headers. The model weights have separate terms.
+
 ## Performance contract
 
 Qualify ordinary, non-speculative decode before speculative modes.
