@@ -1,11 +1,12 @@
 use std::{
-    collections::BTreeSet,
     fs, io,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::weights::{WeightRepository, WeightRepositoryError};
 
 const EXPECTED_MODEL_TYPE: &str = "gigachat4";
 const EXPECTED_ARCHITECTURE: &str = "GigaChat4ForCausalLM";
@@ -28,6 +29,7 @@ const TOKENIZER_FILES: [&str; 3] = [
 #[derive(Debug)]
 pub struct ModelPackage {
     summary: ModelSummary,
+    weights: WeightRepository,
 }
 
 impl ModelPackage {
@@ -46,18 +48,21 @@ impl ModelPackage {
         let config: ModelConfig = read_json(&root.join("config.json"))?;
         config.validate()?;
 
-        let index: ShardIndex = read_json(&root.join("model.safetensors.index.json"))?;
-        let shards = validate_shards(&root, &index)?;
+        let weights = WeightRepository::load(&root)?;
+        let shards = weights
+            .shards()
+            .map(|shard| ShardSummary {
+                path: shard.path.clone(),
+                size_bytes: shard.size_bytes,
+            })
+            .collect::<Vec<_>>();
 
         for file in TOKENIZER_FILES {
             require_regular_file(&root.join(file))?;
         }
 
-        let total_shard_bytes = shards.iter().try_fold(0_u64, |total, shard| {
-            total
-                .checked_add(shard.size_bytes)
-                .ok_or(ModelPackageError::ShardSizeOverflow)
-        })?;
+        let total_shard_bytes = weights.mapped_bytes();
+        let q8_weight_count = weights.q8_triplets().len();
 
         Ok(Self {
             summary: ModelSummary {
@@ -78,14 +83,22 @@ impl ModelPackage {
                 },
                 shard_count: shards.len(),
                 total_shard_bytes,
+                tensor_count: weights.tensor_count(),
+                mapped_bytes: weights.mapped_bytes(),
+                q8_weight_count,
                 shards,
                 tokenizer_files: TOKENIZER_FILES.map(str::to_owned).to_vec(),
             },
+            weights,
         })
     }
 
     pub fn summary(&self) -> &ModelSummary {
         &self.summary
+    }
+
+    pub fn weights(&self) -> &WeightRepository {
+        &self.weights
     }
 }
 
@@ -104,6 +117,9 @@ pub struct ModelSummary {
     pub quantization: QuantizationSummary,
     pub shard_count: usize,
     pub total_shard_bytes: u64,
+    pub tensor_count: usize,
+    pub mapped_bytes: u64,
+    pub q8_weight_count: usize,
     pub shards: Vec<ShardSummary>,
     pub tokenizer_files: Vec<String>,
 }
@@ -192,11 +208,6 @@ struct QuantizationConfig {
     mode: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ShardIndex {
-    weight_map: serde_json::Map<String, serde_json::Value>,
-}
-
 fn validate_dimension(
     field: &'static str,
     actual: usize,
@@ -221,67 +232,6 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, ModelPackag
         path: path.to_owned(),
         source,
     })
-}
-
-fn validate_shards(
-    root: &Path,
-    index: &ShardIndex,
-) -> Result<Vec<ShardSummary>, ModelPackageError> {
-    if index.weight_map.is_empty() {
-        return Err(ModelPackageError::EmptyWeightMap);
-    }
-
-    let mut paths = BTreeSet::new();
-    for value in index.weight_map.values() {
-        let shard = value.as_str().ok_or(ModelPackageError::InvalidShardPath {
-            path: value.to_string(),
-        })?;
-        if !is_safe_relative_path(shard) {
-            return Err(ModelPackageError::InvalidShardPath {
-                path: shard.to_owned(),
-            });
-        }
-        paths.insert(shard.to_owned());
-    }
-
-    paths
-        .into_iter()
-        .map(|relative| {
-            let path = root.join(&relative);
-            if !path.exists() {
-                return Err(ModelPackageError::MissingShard(path));
-            }
-            let canonical =
-                fs::canonicalize(&path).map_err(|source| ModelPackageError::Access {
-                    path: path.clone(),
-                    source,
-                })?;
-            if !canonical.starts_with(root) {
-                return Err(ModelPackageError::EscapingShard { path: relative });
-            }
-            let metadata =
-                fs::metadata(&canonical).map_err(|source| ModelPackageError::Access {
-                    path: canonical.clone(),
-                    source,
-                })?;
-            if !metadata.is_file() {
-                return Err(ModelPackageError::NotRegularFile(canonical));
-            }
-            Ok(ShardSummary {
-                path: relative,
-                size_bytes: metadata.len(),
-            })
-        })
-        .collect()
-}
-
-fn is_safe_relative_path(path: &str) -> bool {
-    let path = Path::new(path);
-    !path.as_os_str().is_empty()
-        && path.is_relative()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
 }
 
 fn require_regular_file(path: &Path) -> Result<(), ModelPackageError> {
@@ -340,20 +290,12 @@ pub enum ModelPackageError {
         group_size: usize,
         mode: String,
     },
-    #[error("model.safetensors.index.json has an empty weight_map")]
-    EmptyWeightMap,
-    #[error("invalid shard path '{path}': expected a non-traversing relative path")]
-    InvalidShardPath { path: String },
-    #[error("shard escapes the model directory: {path}")]
-    EscapingShard { path: String },
-    #[error("model shard does not exist: {0}")]
-    MissingShard(PathBuf),
     #[error("required model path is not a regular file: {0}")]
     NotRegularFile(PathBuf),
     #[error("required model file does not exist: {0}")]
     MissingRequiredFile(PathBuf),
-    #[error("total shard size exceeds u64")]
-    ShardSizeOverflow,
+    #[error(transparent)]
+    Weights(#[from] WeightRepositoryError),
 }
 
 #[cfg(test)]
@@ -406,22 +348,38 @@ mod tests {
         }
     }
 
+    fn write_bf16_shard(path: &Path, tensor_names: &[String]) {
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for name in tensor_names {
+            let start = data.len();
+            data.extend_from_slice(&[0, 0]);
+            header.insert(
+                name.clone(),
+                json!({
+                    "dtype": "BF16",
+                    "shape": [1],
+                    "data_offsets": [start, data.len()]
+                }),
+            );
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+        shard.extend_from_slice(&header);
+        shard.extend_from_slice(&data);
+        fs::write(path, shard).unwrap();
+    }
+
     fn valid_model() -> TempDir {
         let temp = tempfile::tempdir().unwrap();
-        write_model(
-            temp.path(),
-            &valid_config(),
-            &[
-                "model-00001-of-00002.safetensors",
-                "model-00002-of-00002.safetensors",
-            ],
-        );
-        fs::write(temp.path().join("model-00001-of-00002.safetensors"), b"abc").unwrap();
-        fs::write(
-            temp.path().join("model-00002-of-00002.safetensors"),
-            b"defgh",
-        )
-        .unwrap();
+        let shard_paths = [
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+        ];
+        write_model(temp.path(), &valid_config(), &shard_paths);
+        for (index, shard) in shard_paths.iter().enumerate() {
+            write_bf16_shard(&temp.path().join(shard), &[format!("weight.{index}")]);
+        }
         temp
     }
 
@@ -441,7 +399,18 @@ mod tests {
         assert_eq!(summary.num_experts_per_tok, 8);
         assert_eq!(summary.num_shared_experts, 1);
         assert_eq!(summary.shard_count, 2);
-        assert_eq!(summary.total_shard_bytes, 8);
+        let expected_bytes: u64 = [
+            "model-00001-of-00002.safetensors",
+            "model-00002-of-00002.safetensors",
+        ]
+        .iter()
+        .map(|path| fs::metadata(model.path().join(path)).unwrap().len())
+        .sum();
+        assert_eq!(summary.total_shard_bytes, expected_bytes);
+        assert_eq!(summary.mapped_bytes, expected_bytes);
+        assert_eq!(summary.tensor_count, 2);
+        assert_eq!(summary.q8_weight_count, 0);
+        assert_eq!(package.weights().tensor("weight.0").unwrap().data, [0, 0]);
     }
 
     #[test]
@@ -481,7 +450,8 @@ mod tests {
 
         assert!(matches!(
             error,
-            ModelPackageError::InvalidShardPath { path } if path == "../outside.safetensors"
+            ModelPackageError::Weights(WeightRepositoryError::InvalidShardPath { path })
+                if path == "../outside.safetensors"
         ));
     }
 
@@ -492,6 +462,9 @@ mod tests {
 
         let error = ModelPackage::load(temp.path()).unwrap_err();
 
-        assert!(matches!(error, ModelPackageError::MissingShard(_)));
+        assert!(matches!(
+            error,
+            ModelPackageError::Weights(WeightRepositoryError::MissingShard(_))
+        ));
     }
 }
