@@ -218,6 +218,115 @@ impl GatedDeltaNet {
         state.recurrent_state = recurrent_state;
         Ok(output)
     }
+
+    pub fn prefill_chunk(&self, x: &Array, state: &mut GatedDeltaNetState) -> Result<Array> {
+        assert_eq!(x.ndim(), 2);
+        assert_eq!(x.shape()[1], self.shape.hidden_size);
+        assert_eq!(x.dtype(), Dtype::Bfloat16);
+        assert_eq!(
+            state.convolution_history.shape(),
+            [GDN_CONV_KERNEL_SIZE - 1, self.shape.mixed_size()]
+        );
+        assert_eq!(state.convolution_history.dtype(), Dtype::Bfloat16);
+        assert_eq!(
+            state.recurrent_state.shape(),
+            [
+                self.shape.num_value_heads,
+                self.shape.head_dim,
+                self.shape.head_dim
+            ]
+        );
+        assert_eq!(state.recurrent_state.dtype(), Dtype::Float32);
+
+        let tokens = x.shape()[0];
+        assert!(tokens > 0, "prefill_chunk requires at least one token");
+        let qkvz = self.weights.in_proj_qkvz.forward(x)?.reshape(&[
+            tokens,
+            self.shape.num_key_heads,
+            2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
+        ])?;
+        let mut qkvz = qkvz.split_at_indices(
+            &[
+                self.shape.head_dim,
+                2 * self.shape.head_dim,
+                self.shape.head_dim * (2 + self.shape.head_repeat()),
+            ],
+            -1,
+        )?;
+        let q = qkvz
+            .remove(0)
+            .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
+        let k = qkvz
+            .remove(0)
+            .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
+        let v = qkvz.remove(0).reshape(&[tokens, self.shape.value_size()])?;
+        let z = qkvz.remove(0);
+
+        let mixed = ops::concatenate(&[&q, &k, &v], 1)?;
+        let (conv, convolution_history) = convolution_chunk(
+            &state.convolution_history,
+            &mixed,
+            &self.weights.conv1d_weight,
+        )?;
+        let mut conv = conv.split_at_indices(
+            &[
+                self.shape.num_key_heads * self.shape.head_dim,
+                2 * self.shape.num_key_heads * self.shape.head_dim,
+            ],
+            1,
+        )?;
+        let q = normalize_and_repeat(&conv.remove(0), &self.shape)?;
+        let k = normalize_and_repeat(&conv.remove(0), &self.shape)?;
+        let v = conv.remove(0);
+
+        let ba = self.weights.in_proj_ba.forward(x)?.reshape(&[
+            tokens,
+            self.shape.num_key_heads,
+            2 * self.shape.head_repeat(),
+        ])?;
+        let mut ba = ba.split_equal(2, -1)?;
+        let b = ba
+            .remove(0)
+            .reshape(&[tokens, self.shape.num_value_heads])?;
+        let a = ba
+            .remove(0)
+            .reshape(&[tokens, self.shape.num_value_heads])?;
+        let decay = decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
+
+        let mut recurrent_state = state.recurrent_state.clone();
+        let mut outputs = Vec::with_capacity(tokens as usize);
+        for token in 0..tokens {
+            let (next_state, out) = recurrent_step(
+                &recurrent_state,
+                &q.try_index(token)?,
+                &k.try_index(token)?,
+                &v.try_index(token)?,
+                &b.try_index(token)?,
+                &decay.try_index(token)?,
+                &self.shape,
+            )?;
+            recurrent_state = next_state;
+            outputs.push(out);
+        }
+
+        let out = ops::stack(&outputs, 0)?
+            .as_dtype(Dtype::Bfloat16)?
+            .as_dtype(Dtype::Float32)?;
+        let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
+        let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
+        let z = z
+            .reshape(&[tokens, self.shape.num_value_heads, self.shape.head_dim])?
+            .as_dtype(Dtype::Float32)?;
+        let gated = (out * 2.0)
+            .multiply(nn::sigmoid(z)?)?
+            .as_dtype(Dtype::Bfloat16)?
+            .reshape(&[tokens, self.shape.value_size()])?;
+        let output = self.weights.out_proj.forward(&gated)?;
+
+        state.convolution_history = convolution_history;
+        state.recurrent_state = recurrent_state;
+        Ok(output)
+    }
 }
 
 fn assert_array_shape(name: &str, array: &Array, expected: &[i32]) {
@@ -250,13 +359,40 @@ fn convolution_step(
     Ok((conv, history))
 }
 
+fn convolution_chunk(
+    history: &Array,
+    mixed: &Array,
+    conv1d_weight: &Array,
+) -> Result<(Array, Array)> {
+    let tokens = mixed.shape()[0];
+    let mixed_size = mixed.shape()[1];
+    let buffer = ops::concatenate(&[history, mixed], 0)?;
+    let taps = conv1d_weight
+        .reshape(&[mixed_size, GDN_CONV_KERNEL_SIZE])?
+        .t();
+    let windows = (0..tokens)
+        .map(|token| buffer.try_index((token..token + GDN_CONV_KERNEL_SIZE, ..)))
+        .collect::<Result<Vec<_>>>()?;
+    let conv = nn::silu(
+        ops::stack(&windows, 0)?
+            .multiply(taps)?
+            .sum_axis(1, false)?,
+    )?;
+    let history = buffer.try_index(tokens..)?;
+    Ok((conv, history))
+}
+
 fn normalize_and_repeat(x: &Array, shape: &GatedDeltaNetShape) -> Result<Array> {
-    let x = x
-        .reshape(&[shape.num_key_heads, shape.head_dim])?
-        .as_dtype(Dtype::Float32)?;
+    assert!(x.ndim() == 1 || x.ndim() == 2);
+    let tokens = (x.ndim() == 2).then(|| x.shape()[0]);
+    let x = x.reshape(&[-1, shape.head_dim])?.as_dtype(Dtype::Float32)?;
     let scale = (x.square()?.sum_axis(-1, true)? + RMS_EPSILON).rsqrt()?;
     let normalized = x.multiply(scale)?;
-    ops::repeat_axis::<f32>(normalized, shape.head_repeat(), 0)
+    let normalized = ops::repeat_axis::<f32>(normalized, shape.head_repeat(), 0)?;
+    match tokens {
+        Some(tokens) => normalized.reshape(&[tokens, shape.num_value_heads, shape.head_dim]),
+        None => Ok(normalized),
+    }
 }
 
 fn decay_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
@@ -658,6 +794,189 @@ mod tests {
             );
             reference_history = expected_history;
             reference_state = expected_state;
+        }
+    }
+
+    fn assert_prefill_matches_decode(
+        layer: &GatedDeltaNet,
+        prefix_state: &GatedDeltaNetState,
+        tokens: &[Vec<f32>],
+        chunk_len: usize,
+    ) {
+        let shape = layer.shape;
+        let mut expected_state = prefix_state.clone();
+        let expected_outputs = tokens[..chunk_len]
+            .iter()
+            .map(|x| {
+                layer
+                    .decode(&bf16_array(x, &[shape.hidden_size]), &mut expected_state)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let expected_output = ops::stack(&expected_outputs, 0).unwrap();
+
+        let mut actual_state = prefix_state.clone();
+        let input = bf16_array(
+            &tokens[..chunk_len].concat(),
+            &[chunk_len as i32, shape.hidden_size],
+        );
+        let actual_output = layer.prefill_chunk(&input, &mut actual_state).unwrap();
+
+        assert_eq!(actual_output.dtype(), Dtype::Bfloat16);
+        assert_eq!(actual_output.shape(), [chunk_len as i32, shape.hidden_size]);
+        assert_eq!(
+            actual_output.to_vec_cast::<f32>().unwrap(),
+            expected_output.to_vec_cast::<f32>().unwrap(),
+            "output mismatch for chunk length {chunk_len}"
+        );
+        assert_eq!(actual_state.convolution_history.dtype(), Dtype::Bfloat16);
+        assert_eq!(
+            actual_state.convolution_history.shape(),
+            [GDN_CONV_KERNEL_SIZE - 1, shape.mixed_size()]
+        );
+        assert_eq!(
+            actual_state
+                .convolution_history
+                .to_vec_cast::<f32>()
+                .unwrap(),
+            expected_state
+                .convolution_history
+                .to_vec_cast::<f32>()
+                .unwrap(),
+            "history mismatch for chunk length {chunk_len}"
+        );
+        assert_eq!(actual_state.recurrent_state.dtype(), Dtype::Float32);
+        assert_eq!(
+            actual_state.recurrent_state.shape(),
+            [shape.num_value_heads, shape.head_dim, shape.head_dim]
+        );
+        assert_eq!(
+            actual_state.recurrent_state.to_vec_exact::<f32>().unwrap(),
+            expected_state
+                .recurrent_state
+                .to_vec_exact::<f32>()
+                .unwrap(),
+            "recurrent state mismatch for chunk length {chunk_len}"
+        );
+        assert!(
+            actual_output
+                .to_vec_cast::<f32>()
+                .unwrap()
+                .iter()
+                .all(|x| x.is_finite())
+        );
+        assert!(
+            actual_state
+                .convolution_history
+                .to_vec_cast::<f32>()
+                .unwrap()
+                .iter()
+                .all(|x| x.is_finite())
+        );
+        assert!(
+            actual_state
+                .recurrent_state
+                .to_vec_exact::<f32>()
+                .unwrap()
+                .iter()
+                .all(|x| x.is_finite())
+        );
+    }
+
+    #[test]
+    fn prefill_chunk_matches_repeated_decode_for_all_lengths_from_nonzero_state() {
+        let fixture = Fixture::new();
+        let layer = GatedDeltaNet::new(fixture.weights(), fixture.shape);
+        let mut prefix_state = layer.initial_state().unwrap();
+        for token in 0..3 {
+            let x = values(
+                fixture.shape.hidden_size as usize,
+                token + 1,
+                token + 2,
+                0.1875,
+            );
+            layer
+                .decode(
+                    &bf16_array(&x, &[fixture.shape.hidden_size]),
+                    &mut prefix_state,
+                )
+                .unwrap();
+        }
+        assert!(
+            prefix_state
+                .convolution_history
+                .to_vec_cast::<f32>()
+                .unwrap()
+                .iter()
+                .any(|&x| x != 0.0)
+        );
+        assert!(
+            prefix_state
+                .recurrent_state
+                .to_vec_exact::<f32>()
+                .unwrap()
+                .iter()
+                .any(|&x| x != 0.0)
+        );
+
+        let tokens = (0..5)
+            .map(|token| {
+                values(
+                    fixture.shape.hidden_size as usize,
+                    token + 2,
+                    2 * token + 1,
+                    0.125,
+                )
+            })
+            .collect::<Vec<_>>();
+        for chunk_len in 1..=5 {
+            assert_prefill_matches_decode(&layer, &prefix_state, &tokens, chunk_len);
+        }
+    }
+
+    #[test]
+    fn prefill_chunk_matches_decode_with_gigachat4_dimensions() {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let layer = GatedDeltaNet::new(
+            GatedDeltaNetWeights {
+                in_proj_qkvz: Linear::Dense {
+                    weight: Array::zeros::<bf16>(&[shape.qkvz_size(), shape.hidden_size]).unwrap(),
+                },
+                in_proj_ba: Linear::Dense {
+                    weight: Array::zeros::<bf16>(&[shape.ba_size(), shape.hidden_size]).unwrap(),
+                },
+                conv1d_weight: Array::zeros::<bf16>(&[shape.mixed_size(), 1, GDN_CONV_KERNEL_SIZE])
+                    .unwrap(),
+                a_log: Array::zeros::<bf16>(&[shape.num_value_heads]).unwrap(),
+                dt_bias: Array::zeros::<bf16>(&[shape.num_value_heads]).unwrap(),
+                norm_weight: Array::zeros::<bf16>(&[shape.head_dim]).unwrap(),
+                out_proj: Linear::Dense {
+                    weight: Array::zeros::<bf16>(&[shape.hidden_size, shape.value_size()]).unwrap(),
+                },
+            },
+            shape,
+        );
+        let prefix_state = GatedDeltaNetState {
+            convolution_history: bf16_array(
+                &values(3 * shape.mixed_size() as usize, 7, 1, 0.125),
+                &[GDN_CONV_KERNEL_SIZE - 1, shape.mixed_size()],
+            ),
+            recurrent_state: Array::from_slice(
+                &values(
+                    (shape.num_value_heads * shape.head_dim * shape.head_dim) as usize,
+                    11,
+                    3,
+                    0.001,
+                ),
+                &[shape.num_value_heads, shape.head_dim, shape.head_dim],
+            ),
+        };
+        let tokens = (0..5)
+            .map(|token| values(shape.hidden_size as usize, token + 2, 2 * token + 1, 0.125))
+            .collect::<Vec<_>>();
+
+        for chunk_len in 1..=5 {
+            assert_prefill_matches_decode(&layer, &prefix_state, &tokens, chunk_len);
         }
     }
 

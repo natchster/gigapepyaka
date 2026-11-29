@@ -311,6 +311,137 @@ impl Mla {
         Ok(output)
     }
 
+    /// Prefills a contiguous token chunk and returns one output per input row.
+    pub fn prefill_chunk(&self, x: &Array, state: &mut MlaState) -> Result<Array> {
+        if x.ndim() != 2 || x.shape()[1] != self.config.hidden_size {
+            return Err(Exception::custom(format!(
+                "x must have shape [tokens, {}], got {:?}",
+                self.config.hidden_size,
+                x.shape()
+            )));
+        }
+        state.validate(&self.config)?;
+        let tokens = x.shape()[0];
+        if tokens == 0 {
+            return ops::zeros_dtype(&[0, self.config.hidden_size], Dtype::Bfloat16);
+        }
+        let position = state.next_position();
+        let heads = self.config.num_heads;
+        let nope = self.config.qk_nope_head_dim;
+        let rope = self.config.qk_rope_head_dim;
+
+        let latent = self
+            .weights
+            .q_a_layernorm
+            .forward(&self.weights.q_a_proj.forward(x)?)?
+            .multiply(
+                array!(rank_scale(self.config.hidden_size, self.config.q_lora_rank,))
+                    .as_dtype(Dtype::Bfloat16)?,
+            )?;
+        let q = self.weights.q_b_proj.forward(&latent)?.reshape(&[
+            tokens,
+            heads,
+            self.config.qk_head_dim(),
+        ])?;
+        let q_nope = q.try_index((.., .., 0..nope))?;
+        let q_rope = q.try_index((.., .., nope..))?;
+        let q_rope = self.rotary_chunk(&q_rope, position, true)?;
+        let q = ops::concatenate(&[&q_nope, &q_rope], -1)?;
+
+        let kv = self.weights.kv_a_proj_with_mqa.forward(x)?;
+        let kv_latent = kv.try_index((.., 0..self.config.kv_lora_rank))?;
+        let k_rope = kv.try_index((.., self.config.kv_lora_rank..))?;
+        let kv_latent = self.weights.kv_a_layernorm.forward(&kv_latent)?.multiply(
+            array!(rank_scale(
+                self.config.hidden_size,
+                self.config.kv_lora_rank,
+            ))
+            .as_dtype(Dtype::Bfloat16)?,
+        )?;
+        let kv = self.weights.kv_b_proj.forward(&kv_latent)?.reshape(&[
+            tokens,
+            heads,
+            nope + self.config.v_head_dim,
+        ])?;
+        let k_nope = kv.try_index((.., .., 0..nope))?;
+        let v = kv.try_index((.., .., nope..))?;
+        let k_rope = self
+            .rotary_chunk(&k_rope, position, true)?
+            .reshape(&[tokens, 1, rope])?;
+        let k_rope = ops::broadcast_to(k_rope, &[tokens, heads, rope])?;
+        let k = ops::concatenate(&[&k_nope, &k_rope], -1)?;
+
+        let index_key = fast::rms_norm(
+            self.weights.indexer.wk.forward(x)?,
+            Some(&self.weights.indexer.k_norm),
+            RMS_EPSILON,
+        )?;
+        let index_key = self.rotary_prefix_chunk(&index_key, position)?;
+
+        let keys = ops::concatenate(&[&state.keys, &k], 0)?;
+        let values = ops::concatenate(&[&state.values, &v], 0)?;
+        let index_keys = ops::concatenate(&[&state.index_keys, &index_key], 0)?;
+        let history_len = keys.shape()[0];
+
+        let dense_tokens = tokens.min((self.config.index_topk - position).max(0));
+        let scale = attention_scale(heads, self.config.qk_head_dim());
+        let dense = if dense_tokens > 0 {
+            Some(
+                causal_attention(
+                    &keys,
+                    &values,
+                    &q.try_index(0..dense_tokens)?,
+                    position,
+                    scale,
+                )?
+                .reshape(&[dense_tokens, self.config.attention_size()])?,
+            )
+        } else {
+            None
+        };
+        let mut attended = Vec::with_capacity(tokens as usize);
+        let mut last_mode = AttentionMode::Dense;
+        let mut last_selected = None;
+        for token in 0..tokens {
+            let inclusive_history = position + token + 1;
+            if inclusive_history > self.config.index_topk {
+                let prefix_keys = keys.try_index(0..inclusive_history)?;
+                let prefix_values = values.try_index(0..inclusive_history)?;
+                let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
+                let (selected_keys, selected_values, selected_indices) = self.sparse_history(
+                    &x.try_index(token)?,
+                    &latent.try_index(token)?,
+                    &prefix_keys,
+                    &prefix_values,
+                    &prefix_index_keys,
+                    position + token,
+                )?;
+                attended.push(attention(
+                    &selected_keys,
+                    &selected_values,
+                    &q.try_index(token)?,
+                    scale,
+                )?);
+                last_mode = AttentionMode::Sparse;
+                last_selected = Some(selected_indices);
+            } else {
+                attended.push(dense.as_ref().unwrap().try_index(token)?);
+                last_mode = AttentionMode::Dense;
+                last_selected = None;
+            }
+        }
+        let attended = ops::stack(&attended, 0)?;
+        let output = self.gated_output(x, &attended)?;
+
+        debug_assert_eq!(history_len, position + tokens);
+        state.keys = keys;
+        state.values = values;
+        state.index_keys = index_keys;
+        state.last_attention_mode = Some(last_mode);
+        state.last_selected_indices = last_selected;
+        Ok(output)
+    }
+
     fn rotary(&self, x: &Array, position: i32, interleaved: bool) -> Result<Array> {
         rotary(x, &self.frequencies, position, interleaved)
     }
@@ -323,6 +454,61 @@ impl Mla {
         let matrix = x.reshape(&[-1, width])?;
         let prefix = matrix.try_index((.., 0..self.config.index_rope_head_dim))?;
         let rotated = self.rotary(&prefix, position, false)?;
+        let suffix = matrix.try_index((.., self.config.index_rope_head_dim..))?;
+        ops::concatenate(&[&rotated, &suffix], -1)?.reshape(&shape)
+    }
+
+    fn rotary_chunk(&self, x: &Array, position: i32, interleaved: bool) -> Result<Array> {
+        let shape = x.shape().to_vec();
+        let width = *shape
+            .last()
+            .ok_or_else(|| Exception::custom("rotary input must have a feature axis"))?;
+        if width == 0 || width % 2 != 0 {
+            return Err(Exception::custom(
+                "rotary feature width must be positive and even",
+            ));
+        }
+        if self.frequencies.shape() != [32] {
+            return Err(Exception::custom("expected the 32 legacy YaRN frequencies"));
+        }
+        let tokens = shape[0];
+        let half = width / 2;
+        let matrix = x.reshape(&[-1, width])?;
+        let rows = matrix.shape()[0];
+        let rows_per_token = rows / tokens;
+        let positions = ops::arange::<_, f32>(None, tokens, None)?
+            .add(array!(position as f32))?
+            .reshape(&[tokens, 1])?;
+        let positions =
+            ops::broadcast_to(positions, &[tokens, rows_per_token])?.reshape(&[rows, 1])?;
+        let (first, second) = if interleaved {
+            (
+                matrix.try_index((.., (0..width).stride_by(2)))?,
+                matrix.try_index((.., (1..width).stride_by(2)))?,
+            )
+        } else {
+            (
+                matrix.try_index((.., 0..half))?,
+                matrix.try_index((.., half..))?,
+            )
+        };
+        let frequencies = self.frequencies.try_index(0..half)?.reshape(&[1, half])?;
+        let angle = positions.multiply(frequencies)?;
+        let cosine = ops::cos(&angle)?.as_dtype(Dtype::Bfloat16)?;
+        let sine = ops::sin(angle)?.as_dtype(Dtype::Bfloat16)?;
+        let rotated_first = first.multiply(&cosine)?.subtract(second.multiply(&sine)?)?;
+        let rotated_second = second.multiply(cosine)?.add(first.multiply(sine)?)?;
+        ops::concatenate(&[&rotated_first, &rotated_second], -1)?.reshape(&shape)
+    }
+
+    fn rotary_prefix_chunk(&self, x: &Array, position: i32) -> Result<Array> {
+        let shape = x.shape().to_vec();
+        let width = *shape
+            .last()
+            .ok_or_else(|| Exception::custom("rotary input must have a feature axis"))?;
+        let matrix = x.reshape(&[-1, width])?;
+        let prefix = matrix.try_index((.., 0..self.config.index_rope_head_dim))?;
+        let rotated = self.rotary_chunk(&prefix, position, false)?;
         let suffix = matrix.try_index((.., self.config.index_rope_head_dim..))?;
         ops::concatenate(&[&rotated, &suffix], -1)?.reshape(&shape)
     }
@@ -438,6 +624,32 @@ fn attention(keys: &Array, values: &Array, query: &Array, scale: f32) -> Result<
         .multiply(values)?
         .sum_axis(0, false)?
         .reshape(&[-1])
+}
+
+fn causal_attention(
+    keys: &Array,
+    values: &Array,
+    queries: &Array,
+    position: i32,
+    scale: f32,
+) -> Result<Array> {
+    let tokens = queries.shape()[0];
+    let history_len = keys.shape()[0];
+    let queries = queries
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?;
+    let keys = keys.as_dtype(Dtype::Float32)?.transpose_axes(&[1, 2, 0])?;
+    let scores = queries.matmul(keys)?.multiply(array!(scale))?;
+    let mask = ops::tril(
+        ops::ones_dtype(&[tokens, history_len], Dtype::Float32)?,
+        position,
+    )?;
+    let scores = ops::select(mask.expand_dims(0)?, scores, array!(f32::NEG_INFINITY))?;
+    let probabilities = ops::softmax_axis(scores, -1, None)?;
+    let values = values
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?;
+    probabilities.matmul(values)?.transpose_axes(&[1, 0, 2])
 }
 
 fn rank_scale(hidden_size: i32, rank: i32) -> f32 {
@@ -1204,6 +1416,215 @@ mod tests {
                 assert!(selected.into_iter().all(|index| index < step as u32));
             }
         }
+    }
+
+    fn test_tokens(count: usize) -> Vec<[f32; 4]> {
+        (0..count)
+            .map(|token| {
+                std::array::from_fn(|dimension| {
+                    round_bf16(((token * 5 + dimension * 3 + 2) % 17) as f32 * 0.125 - 0.75)
+                })
+            })
+            .collect()
+    }
+
+    fn token_batch(tokens: &[[f32; 4]]) -> Array {
+        let values = tokens
+            .iter()
+            .flat_map(|token| token.iter().copied())
+            .collect::<Vec<_>>();
+        bf16_array(&values, &[tokens.len() as i32, 4])
+    }
+
+    fn repeated_decode(mla: &Mla, tokens: &[[f32; 4]], state: &mut MlaState) -> Vec<Array> {
+        tokens
+            .iter()
+            .map(|token| mla.decode_token(&bf16_array(token, &[4]), state).unwrap())
+            .collect()
+    }
+
+    fn selected_indices(state: &MlaState) -> Option<BTreeSet<u32>> {
+        state
+            .last_selected_indices
+            .as_ref()
+            .map(|indices| indices.to_vec_exact::<u32>().unwrap().into_iter().collect())
+    }
+
+    fn assert_history_matches(actual: &MlaState, expected: &MlaState) {
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.keys.shape(), expected.keys.shape());
+        assert_eq!(actual.values.shape(), expected.values.shape());
+        assert_eq!(actual.index_keys.shape(), expected.index_keys.shape());
+        assert_close(&values(&actual.keys), &values(&expected.keys), 0.03125);
+        assert_close(&values(&actual.values), &values(&expected.values), 0.0);
+        assert_close(
+            &values(&actual.index_keys),
+            &values(&expected.index_keys),
+            0.03125,
+        );
+        assert_eq!(actual.last_attention_mode, expected.last_attention_mode);
+        assert_eq!(selected_indices(actual), selected_indices(expected));
+    }
+
+    fn assert_prefill_partitions_match_decode(
+        mla: &Mla,
+        prefix: &[[f32; 4]],
+        tokens: &[[f32; 4]],
+        partitions: &[&[usize]],
+    ) {
+        let mut initial = MlaState::new(&mla.config).unwrap();
+        repeated_decode(mla, prefix, &mut initial);
+        let mut expected_state = initial.clone();
+        let expected = ops::stack(&repeated_decode(mla, tokens, &mut expected_state), 0).unwrap();
+
+        for &partition in partitions {
+            assert_eq!(partition.iter().sum::<usize>(), tokens.len());
+            assert!(partition.iter().all(|&length| length > 0));
+            let mut actual_state = initial.clone();
+            let mut chunks = Vec::new();
+            let mut offset = 0;
+            for &length in partition {
+                let chunk = mla
+                    .prefill_chunk(
+                        &token_batch(&tokens[offset..offset + length]),
+                        &mut actual_state,
+                    )
+                    .unwrap();
+                assert_eq!(chunk.shape(), [length as i32, 4]);
+                assert_eq!(chunk.dtype(), Dtype::Bfloat16);
+                chunks.push(chunk);
+                offset += length;
+            }
+            let actual = ops::concatenate(&chunks, 0).unwrap();
+            assert_close(&values(&actual), &values(&expected), 0.0625);
+            assert_history_matches(&actual_state, &expected_state);
+        }
+    }
+
+    #[test]
+    fn dense_prefill_matches_every_decode_row_and_final_history() {
+        let mut config = mini_config();
+        config.index_topk = 16;
+        let mla = Mla::new(config, mini_weights(&config, true)).unwrap();
+        let tokens = test_tokens(6);
+
+        assert_prefill_partitions_match_decode(&mla, &[], &tokens, &[&[6]]);
+
+        let mut state = MlaState::new(&mla.config).unwrap();
+        mla.prefill_chunk(&token_batch(&tokens), &mut state)
+            .unwrap();
+        assert_eq!(state.last_attention_mode, Some(AttentionMode::Dense));
+        assert!(state.last_selected_indices.is_none());
+    }
+
+    #[test]
+    fn mixed_dense_sparse_prefill_matches_decode_with_miniature_top_k() {
+        let mla = mini_mla(true);
+        let tokens = test_tokens(7);
+
+        assert_prefill_partitions_match_decode(&mla, &[], &tokens, &[&[7]]);
+
+        let mut state = MlaState::new(&mla.config).unwrap();
+        mla.prefill_chunk(&token_batch(&tokens), &mut state)
+            .unwrap();
+        assert_eq!(state.last_attention_mode, Some(AttentionMode::Sparse));
+        assert_eq!(selected_indices(&state).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn prefill_from_nonzero_prefix_matches_decode_rope_and_histories() {
+        let mut config = mini_config();
+        config.index_topk = 3;
+        let mla = Mla::new(config, mini_weights(&config, true)).unwrap();
+        let tokens = test_tokens(8);
+
+        assert_prefill_partitions_match_decode(&mla, &tokens[..3], &tokens[3..], &[&[5]]);
+    }
+
+    #[test]
+    fn prefill_chunk_partitions_have_identical_outputs_and_final_state() {
+        let mut config = mini_config();
+        config.index_topk = 3;
+        let mla = Mla::new(config, mini_weights(&config, true)).unwrap();
+        let tokens = test_tokens(8);
+
+        assert_prefill_partitions_match_decode(
+            &mla,
+            &tokens[..1],
+            &tokens[1..],
+            &[&[7], &[1, 1, 1, 1, 1, 1, 1], &[2, 1, 3, 1]],
+        );
+    }
+
+    #[test]
+    fn prefill_outputs_and_histories_are_invariant_to_chunk_suffixes() {
+        let mla = mini_mla(true);
+        let shared = test_tokens(4);
+        let mut first = shared.clone();
+        first.extend(test_tokens(2).into_iter().map(|mut token| {
+            token[0] += 1.0;
+            token
+        }));
+        let mut second = shared.clone();
+        second.extend([[-2.0, 1.5, -1.25, 0.875], [1.75, -1.5, 0.625, -2.0]]);
+
+        let mut first_state = MlaState::new(&mla.config).unwrap();
+        let mut second_state = MlaState::new(&mla.config).unwrap();
+        let first_output = mla
+            .prefill_chunk(&token_batch(&first), &mut first_state)
+            .unwrap();
+        let second_output = mla
+            .prefill_chunk(&token_batch(&second), &mut second_state)
+            .unwrap();
+
+        assert_close(
+            &values(&first_output.try_index(0..4).unwrap()),
+            &values(&second_output.try_index(0..4).unwrap()),
+            0.0,
+        );
+        for (first, second) in [
+            (&first_state.keys, &second_state.keys),
+            (&first_state.values, &second_state.values),
+            (&first_state.index_keys, &second_state.index_keys),
+        ] {
+            assert_close(
+                &values(&first.try_index(0..4).unwrap()),
+                &values(&second.try_index(0..4).unwrap()),
+                0.0,
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_prefill_reselects_for_each_query() {
+        let mla = mini_mla(true);
+        let tokens = test_tokens(8);
+        let mut prefill_state = MlaState::new(&mla.config).unwrap();
+        let mut decode_state = MlaState::new(&mla.config).unwrap();
+        let mut prefill_selections = BTreeSet::new();
+        let mut decode_selections = BTreeSet::new();
+
+        for token in tokens {
+            let actual = mla
+                .prefill_chunk(&token_batch(&[token]), &mut prefill_state)
+                .unwrap();
+            let expected = mla
+                .decode_token(&bf16_array(&token, &[4]), &mut decode_state)
+                .unwrap();
+            assert_close(
+                &values(&actual),
+                &values(&expected.reshape(&[1, 4]).unwrap()),
+                0.0625,
+            );
+            assert_history_matches(&prefill_state, &decode_state);
+            if prefill_state.last_attention_mode == Some(AttentionMode::Sparse) {
+                prefill_selections.insert(selected_indices(&prefill_state).unwrap());
+                decode_selections.insert(selected_indices(&decode_state).unwrap());
+            }
+        }
+
+        assert!(prefill_selections.len() > 1);
+        assert_eq!(prefill_selections, decode_selections);
     }
 
     #[test]

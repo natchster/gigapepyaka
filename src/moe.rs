@@ -75,6 +75,38 @@ impl Router {
             weights,
         })
     }
+
+    /// Routes a `[tokens, hidden]` chunk without mixing expert axes across tokens.
+    pub fn route_chunk(&self, x: &Array) -> Result<Routing> {
+        if x.ndim() != 2 {
+            return Err(Exception::custom(
+                "router chunk input must have shape [tokens, hidden]",
+            ));
+        }
+        let logits = x
+            .as_dtype(Dtype::Float32)?
+            .matmul(self.weight.as_dtype(Dtype::Float32)?.t())?;
+        let scores = nn::sigmoid(logits)?;
+        let scores_for_choice =
+            scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;
+        let partitioned =
+            ops::argpartition_axis(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32, -1)?;
+        let ids = partitioned.try_index((.., ..EXPERTS_PER_TOKEN as i32))?;
+        let selected_scores = ops::indexing::take_along_axis(&scores, &ids, 1)?;
+        let denominator = selected_scores.sum_axis(-1, true)?;
+        let weights = match self.epsilon {
+            RouterEpsilon::Legacy => (selected_scores * ROUTED_SCALING_FACTOR) / denominator,
+            RouterEpsilon::Official => {
+                (selected_scores / (denominator + OFFICIAL_ROUTER_EPSILON)) * ROUTED_SCALING_FACTOR
+            }
+        };
+
+        Ok(Routing {
+            scores,
+            ids,
+            weights,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +242,36 @@ impl GroupedExperts {
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
+    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<Array> {
+        let tokens = x.shape()[0];
+        let slots = tokens * EXPERTS_PER_TOKEN as i32;
+        let input = x.reshape(&[tokens, 1, -1])?;
+        let ids = ids.reshape(&[slots])?;
+        let token_indices = Array::arange::<_, u32>(None, tokens, None)?;
+        let lhs_indices = Array::repeat::<u32>(&token_indices, EXPERTS_PER_TOKEN as i32)?;
+        let gate = self
+            .gate_proj
+            .gather(&input, &ids, Some(&lhs_indices))?
+            .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?;
+        let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
+        let up = self
+            .up_proj
+            .gather(&input, &ids, Some(&lhs_indices))?
+            .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?;
+        let up = ops::clip(
+            up,
+            (
+                array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+            ),
+        )?;
+        let hidden = nn::silu(gate)?.multiply(up)?;
+        let hidden = hidden.reshape(&[slots, 1, -1])?;
+        self.down_proj
+            .gather(&hidden, &ids, None)?
+            .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])
+    }
+
     fn forward_selected(&self, x: &Array, host_ids: &[i32]) -> Result<Array> {
         let outputs = host_ids
             .iter()
@@ -284,6 +346,15 @@ impl RoutedExperts {
             ExpertStorage::Grouped(experts) => experts.forward_gather(x, ids),
         }
     }
+
+    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "gather-qmm dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.forward_gather_chunk(x, ids),
+        }
+    }
 }
 
 /// Eight selected routed experts plus GigaChat4's always-active shared expert.
@@ -332,6 +403,38 @@ impl Moe {
         let routed = experts
             .multiply(routing.weights.try_index((.., NewAxis))?)?
             .sum_axis(0, false)?
+            .as_dtype(Dtype::Bfloat16)?;
+        routed.add(self.shared_expert.forward(x)?)
+    }
+
+    /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
+    pub fn forward_chunk(&self, x: &Array) -> Result<Array> {
+        let routing = self.router.route_chunk(x)?;
+        let tokens = x.shape()[0];
+        let experts = match self.backend {
+            MoeBackend::Legacy => {
+                let host_ids = routing
+                    .ids
+                    .contiguous()?
+                    .to_vec_cast::<i32>()
+                    .map_err(|error| Exception::from(error.to_string().as_str()))?;
+                let outputs = (0..tokens)
+                    .map(|token| {
+                        let start = token as usize * EXPERTS_PER_TOKEN;
+                        self.experts.forward_selected(
+                            &x.try_index(token)?,
+                            &host_ids[start..start + EXPERTS_PER_TOKEN],
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ops::stack(&outputs, 0)?
+            }
+            MoeBackend::GatherQmm => self.experts.forward_gather_chunk(x, &routing.ids)?,
+        }
+        .as_dtype(Dtype::Float32)?;
+        let routed = experts
+            .multiply(routing.weights.try_index((.., .., NewAxis))?)?
+            .sum_axis(1, false)?
             .as_dtype(Dtype::Bfloat16)?;
         routed.add(self.shared_expert.forward(x)?)
     }
@@ -426,6 +529,66 @@ mod tests {
             actual.to_vec_cast::<bf16>().unwrap(),
             expected.to_vec_cast::<bf16>().unwrap()
         );
+    }
+
+    fn assert_same_output(actual: &Array, expected: &Array) {
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.dtype(), Dtype::Bfloat16);
+        assert_eq!(expected.dtype(), Dtype::Bfloat16);
+        let actual = actual.to_vec_cast::<f32>().unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                actual == expected || (actual.is_nan() && expected.is_nan()),
+                "element {index}: got {actual}, expected {expected}"
+            );
+        }
+    }
+
+    fn assert_same_f32(actual: &Array, expected: &Array) {
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.dtype(), Dtype::Float32);
+        assert_eq!(expected.dtype(), Dtype::Float32);
+        let actual = actual.to_vec_cast::<f32>().unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (actual - expected).abs() <= 2e-6 || (actual.is_nan() && expected.is_nan()),
+                "element {index}: got {actual}, expected {expected}"
+            );
+        }
+    }
+
+    fn assert_chunk_route_matches_single(router: &Router, x: &Array) {
+        let tokens = x.shape()[0];
+        let actual = router.route_chunk(x).unwrap();
+        assert_eq!(actual.scores.shape(), [tokens, 10]);
+        assert_eq!(actual.ids.shape(), [tokens, EXPERTS_PER_TOKEN as i32]);
+        assert_eq!(actual.weights.shape(), [tokens, EXPERTS_PER_TOKEN as i32]);
+        for token in 0..tokens {
+            let expected = router.route(&x.try_index(token).unwrap()).unwrap();
+            assert_eq!(
+                actual
+                    .ids
+                    .try_index(token)
+                    .unwrap()
+                    .to_vec_cast::<i32>()
+                    .unwrap(),
+                expected.ids.to_vec_cast::<i32>().unwrap()
+            );
+            assert_same_f32(&actual.scores.try_index(token).unwrap(), &expected.scores);
+            assert_same_f32(&actual.weights.try_index(token).unwrap(), &expected.weights);
+        }
+    }
+
+    fn assert_chunk_forward_matches_single(moe: &Moe, x: &Array) {
+        let actual = moe.forward_chunk(x).unwrap();
+        assert_eq!(actual.shape(), x.shape());
+        let expected = (0..x.shape()[0])
+            .map(|token| moe.forward(&x.try_index(token).unwrap()))
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_same_output(&actual, &ops::stack(&expected, 0).unwrap());
     }
 
     fn router_with_bias(bias: f32) -> Router {
@@ -619,6 +782,96 @@ mod tests {
                 assert!(actual.iter().all(|value| value.is_nan()));
             } else {
                 assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_routing_matches_single_token_rows_for_t1_and_t3() {
+        let router_weight = (0..10 * 64)
+            .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
+            .collect::<Vec<_>>();
+        let (_, grouped, x) =
+            q8_fixture(bf16_array(&router_weight, &[10, 64]), RouterEpsilon::Legacy);
+        assert_chunk_route_matches_single(&grouped.router, &x.reshape(&[1, 64]).unwrap());
+
+        let values = (0..3 * 64)
+            .map(|index| {
+                let token = index / 64;
+                ((index * 11 + token * 23) % 29) as f32 * 0.0625 - 0.875
+            })
+            .collect::<Vec<_>>();
+        let chunk = bf16_array(&values, &[3, 64]);
+        assert_chunk_route_matches_single(&grouped.router, &chunk);
+    }
+
+    #[test]
+    fn chunk_forward_matches_single_token_rows_for_both_backends() {
+        let router_weight = (0..10 * 64)
+            .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
+            .collect::<Vec<_>>();
+        let (legacy, grouped, x) =
+            q8_fixture(bf16_array(&router_weight, &[10, 64]), RouterEpsilon::Legacy);
+        let other = (0..64)
+            .map(|index| ((index * 11 + 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let third = (0..64)
+            .map(|index| ((index * 5 + 7) % 31) as f32 * 0.125 - 1.75)
+            .collect::<Vec<_>>();
+        let rows = [
+            x.clone(),
+            bf16_array(&other, &[64]),
+            x.clone(),
+            bf16_array(&third, &[64]),
+        ];
+        let chunk = ops::stack(&rows, 0).unwrap();
+        let routing = grouped.router.route_chunk(&chunk).unwrap();
+        assert_eq!(
+            routing
+                .ids
+                .try_index(0)
+                .unwrap()
+                .to_vec_cast::<i32>()
+                .unwrap(),
+            routing
+                .ids
+                .try_index(2)
+                .unwrap()
+                .to_vec_cast::<i32>()
+                .unwrap()
+        );
+
+        for moe in [&legacy, &grouped] {
+            assert_chunk_forward_matches_single(moe, &x.reshape(&[1, 64]).unwrap());
+            assert_chunk_forward_matches_single(moe, &chunk);
+        }
+    }
+
+    #[test]
+    fn chunk_forward_preserves_extreme_policies_for_both_backends() {
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            let (legacy, grouped, _) =
+                q8_fixture(bf16_array(&[1000.0; 10 * 64], &[10, 64]), epsilon);
+            let chunk = bf16_array(
+                &[-1000.0, 1000.0, -1000.0]
+                    .into_iter()
+                    .flat_map(|value| [value; 64])
+                    .collect::<Vec<_>>(),
+                &[3, 64],
+            );
+            assert_chunk_route_matches_single(&grouped.router, &chunk);
+            for moe in [&legacy, &grouped] {
+                assert_chunk_forward_matches_single(moe, &chunk);
+            }
+
+            let output = grouped.forward_chunk(&chunk).unwrap();
+            let output = output.to_vec_cast::<f32>().unwrap();
+            for (row, values) in output.chunks_exact(64).enumerate() {
+                if epsilon == RouterEpsilon::Legacy && row != 1 {
+                    assert!(values.iter().all(|value| value.is_nan()));
+                } else {
+                    assert!(values.iter().all(|value| value.is_finite()));
+                }
             }
         }
     }
