@@ -1,7 +1,8 @@
 use mlx_rs::{
     Array, Dtype,
     error::Result,
-    fast, nn,
+    fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
+    nn,
     ops::{self, indexing::TryIndexOp},
 };
 
@@ -186,8 +187,8 @@ impl GatedDeltaNet {
             ],
             0,
         )?;
-        let q = normalize_and_repeat(&conv.remove(0), &self.shape)?;
-        let k = normalize_and_repeat(&conv.remove(0), &self.shape)?;
+        let q = conv.remove(0);
+        let k = conv.remove(0);
         let v = conv.remove(0);
 
         let ba = self
@@ -198,9 +199,17 @@ impl GatedDeltaNet {
         let mut ba = ba.split_equal(2, -1)?;
         let b = ba.remove(0).reshape(&[self.shape.num_value_heads])?;
         let a = ba.remove(0).reshape(&[self.shape.num_value_heads])?;
-        let decay = decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
-        let (recurrent_state, out) =
-            recurrent_step(&state.recurrent_state, &q, &k, &v, &b, &decay, &self.shape)?;
+        let (recurrent_state, out) = recurrent_step_decode(
+            &state.recurrent_state,
+            &q,
+            &k,
+            &v,
+            &b,
+            &a,
+            &self.weights.a_log,
+            &self.weights.dt_bias,
+            &self.shape,
+        )?;
 
         let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
         let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
@@ -401,6 +410,148 @@ fn decay_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     let dt_bias = dt_bias.as_dtype(Dtype::Float32)?;
     let decay = -rate.multiply(nn::softplus(a.add(dt_bias)?)?)?;
     decay.exp()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recurrent_step_decode(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    b: &Array,
+    a: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FUSED.get_or_init(|| std::env::var("GIGA_GDN_RECURRENT").as_deref() == Ok("fused")) {
+        fused_recurrent_step(state, q, k, v, b, a, a_log, dt_bias, shape)
+    } else {
+        let q = normalize_and_repeat(q, shape)?;
+        let k = normalize_and_repeat(k, shape)?;
+        let decay = decay_factor(a, a_log, dt_bias)?;
+        recurrent_step(state, &q, &k, v, b, &decay, shape)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fused_recurrent_step(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    b: &Array,
+    a: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    let heads = shape.num_value_heads;
+    let dim = shape.head_dim;
+    assert_eq!(state.shape(), [heads, dim, dim]);
+    assert_eq!(state.dtype(), Dtype::Float32);
+    assert_eq!(q.shape(), [shape.num_key_heads * dim]);
+    assert_eq!(q.dtype(), Dtype::Bfloat16);
+    assert_eq!(k.shape(), [shape.num_key_heads * dim]);
+    assert_eq!(k.dtype(), Dtype::Bfloat16);
+    assert_eq!(v.shape(), [heads * dim]);
+    assert_eq!(v.dtype(), Dtype::Bfloat16);
+    for input in [b, a, a_log, dt_bias] {
+        assert_eq!(input.shape(), [heads]);
+        assert_eq!(input.dtype(), Dtype::Bfloat16);
+    }
+    let q = normalize_and_repeat(q, shape)?;
+    let k = normalize_and_repeat(k, shape)?;
+    let decay = decay_factor(a, a_log, dt_bias)?;
+    fused_recurrent_step_prepared(state, &q, &k, v, b, &decay, shape)
+}
+
+fn fused_recurrent_step_prepared(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    b: &Array,
+    decay: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    let heads = shape.num_value_heads;
+    let dim = shape.head_dim;
+    let kernel = MetalKernel::new(
+        "giga_gdn_recurrent_step",
+        &["state_in", "q", "k", "v", "b", "decay"],
+        &["state_out", "out"],
+        r#"
+constexpr int values_per_lane = (Dk + 31) / 32;
+uint lane = thread_position_in_grid.x;
+int value_dim = thread_position_in_grid.y;
+int head = thread_position_in_grid.z;
+float values[values_per_lane];
+float prediction = 0.0f;
+for (int i = 0; i < values_per_lane; ++i) {
+    int key_dim = values_per_lane * lane + i;
+    if (key_dim < Dk) {
+        int index = (head * Dk + key_dim) * Dv + value_dim;
+        values[i] = state_in[index] * decay[head];
+        prediction += values[i] * k[head * Dk + key_dim];
+    } else {
+        values[i] = 0.0f;
+    }
+}
+prediction = simd_sum(prediction);
+bfloat x = b[head];
+bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+bfloat beta = x < 0 ? y : bfloat(1.0f) - y;
+float delta = (float(v[head * Dv + value_dim]) - prediction) * float(beta);
+float result = 0.0f;
+for (int i = 0; i < values_per_lane; ++i) {
+    int key_dim = values_per_lane * lane + i;
+    if (key_dim < Dk) {
+        int index = (head * Dk + key_dim) * Dv + value_dim;
+        values[i] += k[head * Dk + key_dim] * delta;
+        state_out[index] = values[i];
+        result += values[i] * q[head * Dk + key_dim];
+    }
+}
+result = simd_sum(result);
+if (lane == 0) {
+    out[head * Dv + value_dim] = result / metal::sqrt(float(Dk));
+}
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: SIMD lanes write disjoint state fragments and lane zero writes each output.
+        kernel.apply(
+            &[state, q, k, v, b, decay],
+            &[
+                MetalKernelOutput {
+                    shape: vec![heads, dim, dim],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![heads, dim],
+                    dtype: Dtype::Float32,
+                },
+            ],
+            (32, dim, heads),
+            (32, dim.min(4), 1),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![
+                    ("Dk".into(), TemplateArg::Int(dim)),
+                    ("Dv".into(), TemplateArg::Int(dim)),
+                ],
+                ..Default::default()
+            },
+        )?
+    };
+    let out = outputs.remove(1);
+    let state = outputs.remove(0);
+    Ok((state, out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -797,6 +948,106 @@ mod tests {
         }
     }
 
+    fn assert_fused_recurrent_matches_legacy(shape: GatedDeltaNetShape, steps: usize) {
+        let heads = shape.num_value_heads as usize;
+        let key_heads = shape.num_key_heads as usize;
+        let dim = shape.head_dim as usize;
+        let a_log = bf16_array(
+            &(0..heads)
+                .map(|head| head as f32 / 16.0 - 0.5)
+                .collect::<Vec<_>>(),
+            &[heads as i32],
+        );
+        let dt_bias = bf16_array(
+            &(0..heads)
+                .map(|head| 0.5 - head as f32 / 32.0)
+                .collect::<Vec<_>>(),
+            &[heads as i32],
+        );
+        let initial = (0..heads * dim * dim)
+            .map(|index| ((index * 13 % 257) as f32 - 128.0) / 512.0)
+            .collect::<Vec<_>>();
+        let mut expected_state =
+            Array::from_slice(&initial, &[heads as i32, dim as i32, dim as i32]);
+        let mut actual_state = expected_state.clone();
+
+        for step in 0..steps {
+            let mut q = (0..key_heads * dim)
+                .map(|index| ((index * (step + 3) + 1) % 31) as f32 / 16.0 - 1.0)
+                .collect::<Vec<_>>();
+            let mut k = (0..key_heads * dim)
+                .map(|index| ((index * (step + 5) + 7) % 37) as f32 / 20.0 - 0.9)
+                .collect::<Vec<_>>();
+            let zero_head = step % key_heads;
+            q[zero_head * dim..(zero_head + 1) * dim].fill(0.0);
+            k[zero_head * dim..(zero_head + 1) * dim].fill(0.0);
+            let q = bf16_array(&q, &[(key_heads * dim) as i32]);
+            let k = bf16_array(&k, &[(key_heads * dim) as i32]);
+            let v = bf16_array(
+                &(0..heads * dim)
+                    .map(|index| ((index * 11 + step * 3) % 43) as f32 / 32.0 - 0.5)
+                    .collect::<Vec<_>>(),
+                &[(heads * dim) as i32],
+            );
+            let b = bf16_array(
+                &(0..heads)
+                    .map(|head| (head + step) as f32 / 4.0 - 1.0)
+                    .collect::<Vec<_>>(),
+                &[heads as i32],
+            );
+            let a = bf16_array(
+                &(0..heads)
+                    .map(|head| (head + 2 * step) as f32 / 8.0 - 1.5)
+                    .collect::<Vec<_>>(),
+                &[heads as i32],
+            );
+            let expected_q = normalize_and_repeat(&q, &shape).unwrap();
+            let expected_k = normalize_and_repeat(&k, &shape).unwrap();
+            let decay = decay_factor(&a, &a_log, &dt_bias).unwrap();
+
+            let (next_expected, expected_out) = recurrent_step(
+                &expected_state,
+                &expected_q,
+                &expected_k,
+                &v,
+                &b,
+                &decay,
+                &shape,
+            )
+            .unwrap();
+            let (next_actual, actual_out) =
+                fused_recurrent_step(&actual_state, &q, &k, &v, &b, &a, &a_log, &dt_bias, &shape)
+                    .unwrap();
+
+            assert_eq!(next_actual.shape(), [heads as i32, dim as i32, dim as i32]);
+            assert_eq!(next_actual.dtype(), Dtype::Float32);
+            assert_eq!(actual_out.shape(), [heads as i32, dim as i32]);
+            assert_eq!(actual_out.dtype(), Dtype::Float32);
+            assert_close(
+                &next_actual.to_vec_exact::<f32>().unwrap(),
+                &next_expected.to_vec_exact::<f32>().unwrap(),
+                2e-5,
+            );
+            assert_close(
+                &actual_out.to_vec_exact::<f32>().unwrap(),
+                &expected_out.to_vec_exact::<f32>().unwrap(),
+                2e-5,
+            );
+            expected_state = next_expected;
+            actual_state = next_actual;
+        }
+    }
+
+    #[test]
+    fn fused_recurrent_matches_legacy_from_nonzero_state_with_zero_norms_over_multiple_steps() {
+        assert_fused_recurrent_matches_legacy(GatedDeltaNetShape::new(3, 2, 4, 4), 4);
+    }
+
+    #[test]
+    fn fused_recurrent_matches_legacy_with_gigachat4_dimensions() {
+        assert_fused_recurrent_matches_legacy(GatedDeltaNetShape::GIGACHAT4, 2);
+    }
+
     fn assert_prefill_matches_decode(
         layer: &GatedDeltaNet,
         prefix_state: &GatedDeltaNetState,
@@ -850,13 +1101,13 @@ mod tests {
             actual_state.recurrent_state.shape(),
             [shape.num_value_heads, shape.head_dim, shape.head_dim]
         );
-        assert_eq!(
-            actual_state.recurrent_state.to_vec_exact::<f32>().unwrap(),
-            expected_state
+        assert_close(
+            &actual_state.recurrent_state.to_vec_exact::<f32>().unwrap(),
+            &expected_state
                 .recurrent_state
                 .to_vec_exact::<f32>()
                 .unwrap(),
-            "recurrent state mismatch for chunk length {chunk_len}"
+            2e-6,
         );
         assert!(
             actual_output
