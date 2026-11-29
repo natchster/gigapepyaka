@@ -334,6 +334,23 @@ impl GigaChat4 {
         eos_token_id: u32,
         prefill_chunk_size: usize,
     ) -> Result<GenerationResult> {
+        self.generate_with_callback(
+            prompt_ids,
+            max_tokens,
+            eos_token_id,
+            prefill_chunk_size,
+            |_| Ok(()),
+        )
+    }
+
+    pub fn generate_with_callback(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        eos_token_id: u32,
+        prefill_chunk_size: usize,
+        mut on_token: impl FnMut(u32) -> Result<()>,
+    ) -> Result<GenerationResult> {
         let mut state = self.initial_state()?;
         let prefill_start = Instant::now();
         let mut logits =
@@ -350,6 +367,7 @@ impl GigaChat4 {
                 break;
             }
             output_ids.push(next);
+            on_token(next)?;
             if output_ids.len() == max_tokens {
                 break;
             }

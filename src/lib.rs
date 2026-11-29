@@ -6,5 +6,6 @@ pub mod mla;
 pub mod model;
 pub mod moe;
 pub mod ops;
+pub mod serve;
 pub mod tokenizer;
 pub mod weights;

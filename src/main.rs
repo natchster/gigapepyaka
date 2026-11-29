@@ -6,6 +6,7 @@ use giga_engine::{
     engine::{DEFAULT_EOS_TOKEN_ID, DEFAULT_PREFILL_CHUNK_SIZE, GigaChat4},
     model::ModelPackage,
     moe::MoeBackend,
+    serve::{self, ServeConfig},
     tokenizer::{DEFAULT_REASONING, LocalTokenizer},
 };
 
@@ -39,6 +40,21 @@ enum Command {
         /// Existing local model directory.
         #[arg(long, alias = "model-dir", value_name = "PATH")]
         model: PathBuf,
+    },
+    /// Serve an OpenAI-compatible local HTTP API without Hub access.
+    Serve {
+        /// Logical model ID exposed by the API.
+        #[arg(long, value_name = "ID")]
+        model: String,
+        /// Existing local model directory; required and never downloaded.
+        #[arg(long, value_name = "PATH", required = true)]
+        model_dir: PathBuf,
+        /// Local interface to bind.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
+        /// TCP port to bind.
+        #[arg(long, default_value_t = 8000, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
     },
     /// Run ordinary greedy generation from a local Q8 model.
     #[command(group(
@@ -92,6 +108,17 @@ fn main() -> Result<()> {
                 .with_context(|| format!("could not inspect model at {}", model.display()))?;
             println!("{}", serde_json::to_string_pretty(package.summary())?);
         }
+        Command::Serve {
+            model,
+            model_dir,
+            host,
+            port,
+        } => serve::run(ServeConfig {
+            model,
+            model_dir,
+            host,
+            port,
+        })?,
         Command::Generate {
             model_dir,
             prompt,
@@ -214,6 +241,62 @@ mod tests {
             unreachable!()
         };
         assert!(matches!(moe_backend, MoeBackendArg::Legacy));
+    }
+
+    #[test]
+    fn serve_requires_logical_model_and_explicit_local_directory() {
+        assert!(
+            Cli::try_parse_from(["giga", "serve", "--model", "local/gigachat"]).is_err(),
+            "model-dir must be required"
+        );
+        assert!(
+            Cli::try_parse_from(["giga", "serve", "--model-dir", "model"]).is_err(),
+            "logical model ID must be required"
+        );
+        let cli = Cli::try_parse_from([
+            "giga",
+            "serve",
+            "--model",
+            "local/gigachat",
+            "--model-dir",
+            "model",
+        ])
+        .unwrap();
+        let Command::Serve {
+            model, host, port, ..
+        } = cli.command
+        else {
+            unreachable!()
+        };
+        assert_eq!(model, "local/gigachat");
+        assert_eq!(host, "127.0.0.1".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(port, 8000);
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "serve",
+                "--model",
+                "local/gigachat",
+                "--model-dir",
+                "model",
+                "--host",
+                "not-an-ip",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "serve",
+                "--model",
+                "local/gigachat",
+                "--model-dir",
+                "model",
+                "--port",
+                "0",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

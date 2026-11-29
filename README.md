@@ -80,7 +80,7 @@ target/release/giga serve \
   --port 8000
 ```
 
-`--model` is the logical API-visible name. `--model-dir` selects the local checkpoint. Missing, moved, unsupported, or incompatible local files fail instead of triggering a download.
+`--model` is the logical API-visible name. `--model-dir` selects the local checkpoint. Both are required. Missing, moved, unsupported, or incompatible local files fail instead of triggering a download. One dedicated OS thread owns the non-Send MLX model and tokenizer and executes requests serially; Axum/Tokio are confined to the HTTP boundary.
 
 The server binds to localhost by default. Its initial API surface includes health/readiness, model discovery, and OpenAI-compatible chat completions:
 
@@ -103,6 +103,10 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "stream": false
   }'
 ```
+
+Text multi-turn history and tool definitions/results are rendered by the model's local chat template. `max_tokens` and `max_completion_tokens` are equivalent, `stream: true` emits incremental `chat.completion.chunk` SSE records followed by `[DONE]`, and responses include token usage and `stop`, `length`, or `tool_calls` finish reasons. `chat_template_kwargs.reasoning`, `chat_template_kwargs.enable_thinking`, and `reasoning_effort: "none"` control reasoning; generated think text is returned separately as `reasoning_content`.
+
+Generation is greedy. Explicit nonzero sampling settings (for example, `temperature` other than zero) are rejected rather than ignored. GCML function calls are converted to OpenAI `tool_calls`, including JSON-typed parameters. Streaming tool calls are buffered until their complete GCML block is available; ordinary content and reasoning stream incrementally. Malformed or incomplete GCML is returned as raw content rather than crashing the server. Only text content is supported, and requests are processed one at a time by the model worker.
 
 ## Tests
 

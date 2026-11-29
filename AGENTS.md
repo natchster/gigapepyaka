@@ -18,6 +18,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/moe.rs`: legacy and grouped-Q8 routing/expert execution.
 - `src/engine.rs`: full 32-layer model, state, prefill, greedy generation.
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
+- `src/serve.rs`: local HTTP API, dedicated generation worker, and output parsing.
 - `src/main.rs`: CLI and server entry points.
 - `PLAN.md`: performance targets, architecture roadmap, and validation contract.
 - `README.md`: user requirements, local usage, current limitations, and current benchmark evidence.
