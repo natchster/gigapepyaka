@@ -209,6 +209,16 @@ impl GigaChat4 {
     }
 
     pub fn forward_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
+        let hidden = self.forward_hidden_token(token, state)?;
+        self.output_logits(&hidden)
+    }
+
+    fn output_logits(&self, hidden: &Array) -> Result<Array> {
+        let logits = self.lm_head.forward(&self.final_norm.forward(hidden)?)?;
+        Ok(soft_cap_logits(&logits)?)
+    }
+
+    fn forward_hidden_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
         if token >= VOCAB_SIZE {
             bail!("token ID {token} is outside vocabulary size {VOCAB_SIZE}");
         }
@@ -243,8 +253,7 @@ impl GigaChat4 {
             x = layer.forward(&x, layer_state)?;
         }
         state.position += 1;
-        let logits = self.lm_head.forward(&self.final_norm.forward(&x)?)?;
-        Ok(soft_cap_logits(&logits)?)
+        Ok(x)
     }
 
     pub fn prefill(&self, prompt_ids: &[u32], state: &mut GenerationState) -> Result<Array> {
@@ -255,10 +264,13 @@ impl GigaChat4 {
             bail!("prefill requires a fresh generation state");
         }
         let mut logits = None;
-        for &token in prompt_ids {
-            let next = self.forward_token(token, state)?;
-            next.eval()?;
-            logits = Some(next);
+        for (index, &token) in prompt_ids.iter().enumerate() {
+            let hidden = self.forward_hidden_token(token, state)?;
+            if index + 1 == prompt_ids.len() {
+                logits = Some(self.output_logits(&hidden)?);
+            } else {
+                hidden.eval()?;
+            }
         }
         Ok(logits.expect("nonempty prompt"))
     }
