@@ -173,9 +173,7 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         sorted: bool,
     ) -> Result<Array> {
-        static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let tiled = *TILED.get_or_init(|| std::env::var("GIGA_MOE_Q8").as_deref() != Ok("mlx"));
-        if sorted && tiled && ids.shape()[0] >= self.weight.shape()[0] * 8 {
+        if sorted && tiled_q8_enabled() && ids.shape()[0] >= self.weight.shape()[0] * 8 {
             self.gather_tiled(x, ids, lhs_indices)
         } else {
             self.gather_mlx(x, ids, lhs_indices, sorted)
@@ -207,10 +205,28 @@ impl GroupedLinear {
     }
 
     fn gather_tiled(&self, x: &Array, ids: &Array, lhs_indices: Option<&Array>) -> Result<Array> {
+        let tile_rows = tiled_tile_rows(ids.shape()[0], self.weight.shape()[0]);
+        self.gather_tiled_with_rows(x, ids, lhs_indices, tile_rows)
+    }
+
+    fn gather_tiled_pair(
+        &self,
+        other: &GroupedLinear,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+    ) -> Result<Option<(Array, Array)>> {
+        static PAIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pair =
+            *PAIR.get_or_init(|| std::env::var("GIGA_MOE_Q8_PAIR").as_deref() != Ok("separate"));
         let rows = ids.shape()[0];
         let experts = self.weight.shape()[0];
-        let tile_rows = if rows >= experts * 32 { 64 } else { 32 };
-        self.gather_tiled_with_rows(x, ids, lhs_indices, tile_rows)
+        if !pair || !tiled_q8_enabled() || rows < experts * 8 || rows >= experts * 32 {
+            return Ok(None);
+        }
+        let tile_rows = tiled_tile_rows(ids.shape()[0], self.weight.shape()[0]);
+        self.gather_tiled_pair_with_rows(other, x, ids, lhs_indices, tile_rows)
+            .map(Some)
     }
 
     fn gather_tiled_with_rows(
@@ -220,6 +236,32 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         tile_rows: i32,
     ) -> Result<Array> {
+        let mut outputs = self.gather_tiled_impl(x, ids, lhs_indices, tile_rows, None)?;
+        Ok(outputs.remove(0))
+    }
+
+    fn gather_tiled_pair_with_rows(
+        &self,
+        other: &GroupedLinear,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        tile_rows: i32,
+    ) -> Result<(Array, Array)> {
+        let mut outputs = self.gather_tiled_impl(x, ids, lhs_indices, tile_rows, Some(other))?;
+        let second = outputs.pop().expect("paired Q8 kernel returns two outputs");
+        let first = outputs.pop().expect("paired Q8 kernel returns two outputs");
+        Ok((first, second))
+    }
+
+    fn gather_tiled_impl(
+        &self,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        tile_rows: i32,
+        other: Option<&GroupedLinear>,
+    ) -> Result<Vec<Array>> {
         const BN: i32 = 64;
         const THREADS: i32 = 256;
         let experts = self.weight.shape()[0];
@@ -228,10 +270,22 @@ impl GroupedLinear {
         let rows = ids.shape()[0];
         let gather_rows = lhs_indices.is_some();
         let lhs_indices = lhs_indices.unwrap_or(ids);
+        let pair = other.is_some();
+        let other = other.unwrap_or(self);
         let kernel = MetalKernel::new(
             "giga_moe_sorted_q8_bn64",
-            &["x", "w", "scales", "biases", "ids", "lhs_indices"],
-            &["out"],
+            &[
+                "x",
+                "w0",
+                "scales0",
+                "biases0",
+                "w1",
+                "scales1",
+                "biases1",
+                "ids",
+                "lhs_indices",
+            ],
+            &["out0", "out1"],
             r#"
 // Tile structure adapted from motionbricks-mlx/model-rs gemm_mma (Apache-2.0).
 // Modifications Copyright 2026 The motionbricks-mlx Authors (see its NOTICE).
@@ -251,6 +305,9 @@ threadgroup bfloat Bs[BN * LDS];
 threadgroup int bounds[2];
 const uint tid = thread_index_in_threadgroup;
 const int expert = threadgroup_position_in_grid.y;
+const int projection = PAIR ? threadgroup_position_in_grid.z : 0;
+device const uint* w = projection == 0 ? w0 : w1;
+device bfloat* out = projection == 0 ? out0 : out1;
 if (tid == 0) {
     int low = 0;
     int high = M;
@@ -336,8 +393,8 @@ for (int begin_row = begin; begin_row < end; begin_row += BM) {
             if (b_valid[s]) {
                 uint q = bq_src[s][k0 / 4];
                 size_t scale_index = weight_rows[s] * (K / 64) + group;
-                float scale = float(scales[scale_index]);
-                float bias = float(biases[scale_index]);
+                float scale = float(projection == 0 ? scales0[scale_index] : scales1[scale_index]);
+                float bias = float(projection == 0 ? biases0[scale_index] : biases1[scale_index]);
                 float4 dequantized = float4(
                     float(q & 0xff),
                     float((q >> 8) & 0xff),
@@ -398,23 +455,35 @@ for (int begin_row = begin; begin_row < end; begin_row += BM) {
                 ..Default::default()
             },
         )?;
-        let mut outputs = unsafe {
-            // SAFETY: each active expert/column tile writes only its sorted rows and reads
-            // clamped, in-bounds Q8 weights and activation rows; invalid rows/columns are zeroed.
+        let mut output_specs = vec![MetalKernelOutput {
+            shape: vec![rows, outputs],
+            dtype: Dtype::Bfloat16,
+        }];
+        output_specs.push(MetalKernelOutput {
+            shape: if pair { vec![rows, outputs] } else { vec![1] },
+            dtype: Dtype::Bfloat16,
+        });
+        let mut kernel_outputs = unsafe {
+            // SAFETY: each active expert/projection/column tile writes only its sorted rows and
+            // reads clamped, in-bounds Q8 weights and activation rows; invalid lanes are zeroed.
             kernel.apply(
                 &[
                     x,
                     &self.weight,
                     &self.scales,
                     &self.biases,
+                    &other.weight,
+                    &other.scales,
+                    &other.biases,
                     ids,
                     lhs_indices,
                 ],
-                &[MetalKernelOutput {
-                    shape: vec![rows, outputs],
-                    dtype: Dtype::Bfloat16,
-                }],
-                ((outputs + BN - 1) / BN * THREADS, experts, 1),
+                &output_specs,
+                (
+                    (outputs + BN - 1) / BN * THREADS,
+                    experts,
+                    if pair { 2 } else { 1 },
+                ),
                 (THREADS, 1, 1),
                 fast::MetalKernelApplyOptions {
                     template_args: vec![
@@ -423,12 +492,14 @@ for (int begin_row = begin; begin_row < end; begin_row += BM) {
                         ("N".into(), TemplateArg::Int(outputs)),
                         ("M".into(), TemplateArg::Int(rows)),
                         ("GATHER".into(), TemplateArg::Bool(gather_rows)),
+                        ("PAIR".into(), TemplateArg::Bool(pair)),
                     ],
                     ..Default::default()
                 },
             )?
         };
-        Ok(outputs.remove(0))
+        kernel_outputs.truncate(if pair { 2 } else { 1 });
+        Ok(kernel_outputs)
     }
 
     fn forward_one(&self, x: &Array, id: i32) -> Result<Array> {
@@ -445,6 +516,15 @@ for (int begin_row = begin; begin_row < end; begin_row += BM) {
             },
         )?)
     }
+}
+
+fn tiled_q8_enabled() -> bool {
+    static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TILED.get_or_init(|| std::env::var("GIGA_MOE_Q8").as_deref() != Ok("mlx"))
+}
+
+fn tiled_tile_rows(rows: i32, experts: i32) -> i32 {
+    if rows >= experts * 32 { 64 } else { 32 }
 }
 
 #[derive(Debug, Clone)]
@@ -511,14 +591,23 @@ impl GroupedExperts {
         } else {
             (ids, token_indices, None)
         };
-        let gate = self
-            .gate_proj
-            .gather(&input, &ids, Some(&lhs_indices), sorted)?
-            .reshape(&[slots, -1])?;
-        let up = self
-            .up_proj
-            .gather(&input, &ids, Some(&lhs_indices), sorted)?
-            .reshape(&[slots, -1])?;
+        let paired = if sorted {
+            self.gate_proj
+                .gather_tiled_pair(&self.up_proj, &input, &ids, Some(&lhs_indices))?
+        } else {
+            None
+        };
+        let (gate, up) = match paired {
+            Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
+            None => (
+                self.gate_proj
+                    .gather(&input, &ids, Some(&lhs_indices), sorted)?
+                    .reshape(&[slots, -1])?,
+                self.up_proj
+                    .gather(&input, &ids, Some(&lhs_indices), sorted)?
+                    .reshape(&[slots, -1])?,
+            ),
+        };
         let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[slots, 1, -1])?;
         let output = self.down_proj.gather(&hidden, &ids, None, sorted)?;
@@ -850,18 +939,28 @@ mod tests {
     }
 
     fn grouped_q8_linear(experts: usize, rows: usize, inputs: usize) -> GroupedLinear {
+        grouped_q8_linear_with_seed(experts, rows, inputs, 0)
+    }
+
+    fn grouped_q8_linear_with_seed(
+        experts: usize,
+        rows: usize,
+        inputs: usize,
+        seed: usize,
+    ) -> GroupedLinear {
         let elements = experts * rows * inputs;
         let quantized = (0..elements)
             .map(|index| {
-                ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61) % 256) as u8
+                ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61 + seed * 43)
+                    % 256) as u8
             })
             .collect::<Vec<_>>();
         let groups = inputs / 64;
         let scales = (0..experts * rows * groups)
-            .map(|index| 0.03125 * (1 + index % 5) as f32)
+            .map(|index| 0.03125 * (1 + (index + seed) % 5) as f32)
             .collect::<Vec<_>>();
         let biases = (0..experts * rows * groups)
-            .map(|index| (index % 7) as f32 * 0.0625 - 0.1875)
+            .map(|index| ((index + seed) % 7) as f32 * 0.0625 - 0.1875)
             .collect::<Vec<_>>();
         GroupedLinear {
             weight: Array::from_slice(
@@ -1161,6 +1260,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paired_tiled_gate_up_matches_independent_custom_projections_bitwise() {
+        let gate = grouped_q8_linear(7, 65, 128);
+        let up = grouped_q8_linear_with_seed(7, 65, 128, 1);
+        let mut ids = (0..130)
+            .map(|row| ((row * 37 + row / 3) % 7) as u32)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let ids = Array::from_slice(&ids, &[130]);
+        let values = (0..130 * 128)
+            .map(|index| ((index * 11 + index / 128 * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[130, 1, 128]);
+        let lhs = (0..130_u32).rev().collect::<Vec<_>>();
+        let lhs = Array::from_slice(&lhs, &[130]);
+        for tile_rows in [32, 64] {
+            let (actual_gate, actual_up) = gate
+                .gather_tiled_pair_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
+                .unwrap();
+            let expected_gate = gate
+                .gather_tiled_with_rows(&x, &ids, Some(&lhs), tile_rows)
+                .unwrap();
+            let expected_up = up
+                .gather_tiled_with_rows(&x, &ids, Some(&lhs), tile_rows)
+                .unwrap();
+            assert_same_bf16(&actual_gate, &expected_gate);
+            assert_same_bf16(&actual_up, &expected_up);
+        }
+    }
+
+    #[test]
+    fn paired_tiled_gate_up_matches_independent_projections_at_gigachat_shape() {
+        let gate = grouped_q8_linear(192, 768, 2560);
+        let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
+        let mut ids = (0..4096).map(|row| row % 192).collect::<Vec<u32>>();
+        ids.sort_unstable();
+        let ids = Array::from_slice(&ids, &[4096]);
+        let values = (0..4096 * 2560)
+            .map(|index| ((index * 11 + index / 2560 * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[4096, 1, 2560]);
+        let lhs = (0..4096_u32).rev().collect::<Vec<_>>();
+        let lhs = Array::from_slice(&lhs, &[4096]);
+
+        let (actual_gate, actual_up) = gate
+            .gather_tiled_pair_with_rows(&up, &x, &ids, Some(&lhs), 32)
+            .unwrap();
+        let expected_gate = gate
+            .gather_tiled_with_rows(&x, &ids, Some(&lhs), 32)
+            .unwrap();
+        let expected_up = up.gather_tiled_with_rows(&x, &ids, Some(&lhs), 32).unwrap();
+        assert_same_bf16(&actual_gate, &expected_gate);
+        assert_same_bf16(&actual_up, &expected_up);
     }
 
     #[test]
