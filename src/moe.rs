@@ -1,6 +1,7 @@
 use mlx_rs::{
     Array, Dtype,
     error::{Exception, Result},
+    fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
     nn,
     ops::{
         self, GatherQmmOptions, QuantizationMode, QuantizedMatmulOptions,
@@ -240,14 +241,19 @@ impl GroupedExperts {
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
-    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<Array> {
+    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
         static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sorted =
             *SORTED.get_or_init(|| std::env::var("GIGA_MOE_PREFILL").as_deref() != Ok("unsorted"));
-        self.forward_gather_chunk_impl(x, ids, sorted)
+        self.forward_gather_chunk_ordered(x, ids, sorted)
     }
 
-    fn forward_gather_chunk_impl(&self, x: &Array, ids: &Array, sorted: bool) -> Result<Array> {
+    fn forward_gather_chunk_ordered(
+        &self,
+        x: &Array,
+        ids: &Array,
+        sorted: bool,
+    ) -> Result<(Array, Option<Array>)> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let input = x.reshape(&[tokens, 1, -1])?;
@@ -275,11 +281,26 @@ impl GroupedExperts {
         let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[slots, 1, -1])?;
         let output = self.down_proj.gather(&hidden, &ids, None, sorted)?;
-        let output = match restore {
-            Some(restore) => output.take_axis(&restore, 0)?,
-            None => output,
-        };
-        output.reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])
+        match restore {
+            Some(restore) => Ok((output.reshape(&[slots, -1])?, Some(restore))),
+            None => Ok((
+                output.reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?,
+                None,
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn forward_gather_chunk_impl(&self, x: &Array, ids: &Array, sorted: bool) -> Result<Array> {
+        let (output, restore) = self.forward_gather_chunk_ordered(x, ids, sorted)?;
+        match restore {
+            Some(restore) => output.take_axis(&restore, 0)?.reshape(&[
+                x.shape()[0],
+                EXPERTS_PER_TOKEN as i32,
+                -1,
+            ]),
+            None => Ok(output),
+        }
     }
 
     fn forward_selected(&self, x: &Array, host_ids: &[i32]) -> Result<Array> {
@@ -293,6 +314,67 @@ impl GroupedExperts {
             .collect::<Result<Vec<_>>>()?;
         ops::stack(&outputs, 0)
     }
+}
+
+fn reduce_sorted_experts(
+    experts: &Array,
+    restore: &Array,
+    weights: &Array,
+    tokens: i32,
+) -> Result<Array> {
+    let hidden = experts.shape()[1];
+    let kernel = MetalKernel::new(
+        "giga_moe_sorted_reduce",
+        &["experts", "restore", "weights"],
+        &["out"],
+        r#"
+#pragma METAL fp math_mode(safe)
+threadgroup uint sources[4 * 8];
+threadgroup float route_weights[4 * 8];
+int row = thread_position_in_threadgroup.y;
+int lane = thread_position_in_threadgroup.x;
+int token = thread_position_in_grid.y;
+if (lane < 8) {
+    int slot = token * 8 + lane;
+    sources[row * 8 + lane] = restore[slot];
+    route_weights[row * 8 + lane] = weights[slot];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+int column = thread_position_in_grid.x;
+int slot = row * 8;
+int source = sources[slot];
+volatile float product = float(experts[source * H + column]) * route_weights[slot];
+float total = product;
+for (int i = 1; i < 8; ++i) {
+    ++slot;
+    source = sources[slot];
+    volatile float next = float(experts[source * H + column]) * route_weights[slot];
+    total = next + total;
+}
+out[token * H + column] = bfloat(total);
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: each thread writes one output and only reads the selected expert rows.
+        kernel.apply(
+            &[experts, restore, weights],
+            &[MetalKernelOutput {
+                shape: vec![tokens, hidden],
+                dtype: Dtype::Bfloat16,
+            }],
+            (hidden, tokens, 1),
+            (32, 4, 1),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![("H".into(), TemplateArg::Int(hidden))],
+                ..Default::default()
+            },
+        )?
+    };
+    Ok(outputs.remove(0))
 }
 
 #[derive(Debug, Clone)]
@@ -349,7 +431,7 @@ impl RoutedExperts {
         }
     }
 
-    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<Array> {
+    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
         match &self.storage {
             ExpertStorage::Separate(_) => Err(Exception::custom(
                 "gather-qmm dispatch requires grouped routed experts",
@@ -413,7 +495,7 @@ impl Moe {
     pub fn forward_chunk(&self, x: &Array) -> Result<Array> {
         let routing = self.router.route_chunk(x)?;
         let tokens = x.shape()[0];
-        let experts = match self.backend {
+        let (experts, restore) = match self.backend {
             MoeBackend::Legacy => {
                 let host_ids = routing
                     .ids
@@ -429,15 +511,18 @@ impl Moe {
                         )
                     })
                     .collect::<Result<Vec<_>>>()?;
-                ops::stack(&outputs, 0)?
+                (ops::stack(&outputs, 0)?, None)
             }
             MoeBackend::GatherQmm => self.experts.forward_gather_chunk(x, &routing.ids)?,
-        }
-        .as_dtype(Dtype::Float32)?;
-        let routed = experts
-            .multiply(routing.weights.try_index((.., .., NewAxis))?)?
-            .sum_axis(1, false)?
-            .as_dtype(Dtype::Bfloat16)?;
+        };
+        let routed = match restore {
+            Some(restore) => reduce_sorted_experts(&experts, &restore, &routing.weights, tokens)?,
+            None => experts
+                .as_dtype(Dtype::Float32)?
+                .multiply(routing.weights.try_index((.., .., NewAxis))?)?
+                .sum_axis(1, false)?
+                .as_dtype(Dtype::Bfloat16)?,
+        };
         routed.add(self.shared_expert.forward(x)?)
     }
 }

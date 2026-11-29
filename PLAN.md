@@ -37,7 +37,7 @@ Parity therefore requires 18.62 ms/token. Approximately 3.64 GB of active linear
 
 The repeated 64-token instant-prompt round-trip harness (one warmup, three samples) at `f7b2a41` measured 43.503 decode tok/s mean, 22.987 ms TPOT, 0.176838 s TTFT, and 39.321 round-trip output tok/s on the M4 Pro/64 GB, with one unique golden output hash. Clean `6ca3b41` measured 35.460 tok/s and 1.960381 s round trip under the same settings, so that series improved decode by 22.7%. The >=54 tok/s target remains unmet. This exact-prompt result supplements rather than replaces the stable real-chat baseline or controlled cross-implementation comparisons.
 
-The current prefill working tree adds a GPU-resident fused DeltaNet chunk loop, sorted grouped-Q8 prefill, and a measured 1024-token default chunk. On identical SplitMix64 seed-zero IDs, warm mean throughput at 128/512/1024 tokens improved from 111.309/101.322/87.707 tok/s to 312.549/337.619/365.029 tok/s. Warm 1K TTFT is 2.805264 s, still above the 1.35 s target. Separate-process cold 1K TTFT improved from 16.994307 to 5.285039 s. The original lesa80 Python token-by-token decoder achieved warm means of 27.047/23.251/7.356 tok/s and produced exactly the same first-token hashes at all three lengths. Full conditions, ranges, load times, cold rows, and the chunk sweep are in `README.md`.
+The current prefill working tree adds a GPU-resident fused DeltaNet chunk loop, sorted grouped-Q8 prefill with fused routed reduction, and a measured 1024-token default chunk. On identical SplitMix64 seed-zero IDs, warm mean throughput at 128/512/1024 tokens improved from 111.309/101.322/87.707 tok/s to 329.203/347.732/371.605 tok/s. Warm 1K TTFT is 2.755616 s, still above the 1.35 s target. Separate-process cold 1K TTFT improved from 16.994307 to 5.189895 s. The original lesa80 Python token-by-token decoder achieved warm means of 27.047/23.251/7.356 tok/s and produced exactly the same first-token hashes at all three lengths. Full conditions, ranges, load times, cold rows, memory footprints, rejected experiments, and the chunk sweep are in `README.md`.
 
 ### Current bottlenecks
 
@@ -52,7 +52,9 @@ The current prefill working tree adds a GPU-resident fused DeltaNet chunk loop, 
 - Local output comparisons establish self-agreement, not official-model correctness. Router epsilon, indexer normalization, tie ordering, and reduction order need reference tests.
 - Existing long-prompt benchmarks were affected by heavy unrelated system load and must not be used as clean optimization targets.
 - Per-layer synchronized profiling at 256 tokens attributed 0.760 s to GDN attention, 2.377 s to feedforward/MoE including adjacent norms, 0.047 s to MLA attention, and 0.017 s to output norms in a 3.210 s profile. At 1024 tokens with the retained optimizations, the corresponding values were 0.619/2.862/0.227/0.021 s in a 3.738 s profile. Forced phase evaluation inflated the latter by about 0.99 s relative to uninstrumented runs and is not enabled in production. Grouped MoE remains the dominant bottleneck; MLA attention is smaller at these lengths.
-- Sorting flat expert IDs on device, supplying sorted token/weight indices to `gather_qmm`, and restoring original slot order before route-weight reduction is exact in synthetic chunk tests and substantially improved 1K throughput. The final bitwise-state-preserving DeltaNet variant reaches 351.063 tok/s at 256 chunks and 365.029 at 1024. `GIGA_MOE_PREFILL=unsorted` retains the fallback.
+- Sorting flat expert IDs on device and supplying sorted token/weight indices to `gather_qmm` substantially improved 1K throughput. A custom Metal routed reduction now consumes expert-sorted outputs directly through the inverse permutation, with threadgroup-cached indices/weights, sequential non-fused FP32 product/add rounding, and direct BF16 output. It removes the full hidden-state restore and separate FP32 multiply/sum temporaries, matches the original path bitwise in synthetic and extreme-routing tests, and reaches 371.605 tok/s at 1024. `GIGA_MOE_PREFILL=unsorted` retains the original fallback; decode is unchanged.
+- MLX's sorted grouped QMM is fixed at BM=16, BN=32, BK=32 on this build. At approximately 42 rows/expert for 1024 tokens, this normally requires three row tiles per expert. A custom whole-expert kernel must reproduce Q8 accumulation exactly and beat that path before adoption.
+- Packing gate/up into one N=1536 grouped QMM preserved outputs but slowed 1K to 360.405 tok/s. Shared-expert addition in the routed-reduction kernel was exact but not a repeatable win. An isolated Metal-4/NAX build (BM=32, BN=64 at this shape) preserved the hash but was unstable and its best sample reached only 368.012 tok/s. These experiments were removed; normal build and deployment settings are unchanged.
 - Temporary per-projection Q8-to-BF16 dequantization for M>=64, including grouped `gather_mm`, preserved the tested 1K token hash but slowed 1K to 264.441 tok/s and raised peak footprint from about 43.40 to 46.40 GB. It was removed; no BF16 model duplicate is retained.
 
 ### Official inference optimizations to adapt
@@ -89,11 +91,11 @@ Qualify ordinary, non-speculative decode before speculative modes.
 |---|---:|---:|---:|
 | Ordinary decode | 43.50 tok/s, 64-token instant prompt | 53.7 tok/s at 1K | >=54 tok/s |
 | TPOT | 22.99 ms, same prompt | 18.62 ms | <=18.6 ms |
-| 1K prefill | 365.03 tok/s warm; 193.75 cold | 779.2 tok/s | >=780 tok/s |
-| 1K TTFT | 2.805 s warm; 5.285 s cold | ~1.3 s implied by PP | <=1.35 s |
+| 1K prefill | 371.61 tok/s warm; 197.31 cold | 779.2 tok/s | >=780 tok/s |
+| 1K TTFT | 2.756 s warm; 5.190 s cold | ~1.3 s implied by PP | <=1.35 s |
 | 4K decode | No clean measurement | 45.3 tok/s | >=45 tok/s |
 | 8K decode | No clean measurement | 37.9 tok/s | >=38 tok/s |
-| Warm-run variability | Final 1K range 2.801–2.810 s; 128 set retains one outlier | — | <=5% CV |
+| Warm-run variability | Final 1K range 2.751–2.761 s; all 128/512/1024 sets below 5% CV | — | <=5% CV |
 | Correctness | Local self-agreement | — | Official per-op oracle and greedy agreement |
 
 Public Qwen results are targets, not a controlled local comparison. If Qwen is available locally later, run both models with identical token IDs, output lengths, warmups, and synchronization. Do not download it automatically.
@@ -165,7 +167,7 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 - Compute only the final main LM head and omit cache-only NextN heads.
 - Implement causal multi-query MLA prefill.
 - GPU-resident DeltaNet prefill preserving the legacy state layout and cast boundaries is implemented and default, with synthetic output/state tests, real golden-output agreement, and a legacy fallback. Chunked WY/parallel recurrence remains optional future work.
-- The 64/128/256/512/1024 sweep selected 1024 for the current M4 Pro; record temporary-memory peaks for larger future chunks. The 1024 default does not certify every model/hardware combination.
+- The 64/128/256/512/1024 sweep selected 1024 for the current M4 Pro; record temporary-memory peaks for larger future chunks. Sorted routed reduction is fused without changing reduction order, and the unsorted fallback remains available. The 1024 default does not certify every model/hardware combination.
 - Implement dense-prefill/sparse-decode handoff and fused DSA scoring/top-K for longer contexts.
 - Exit: >=780 prefill tok/s and <=1.35 s TTFT at 1K, 4K/8K targets, chunk-invariant output, and no unbounded logits/attention allocations.
 

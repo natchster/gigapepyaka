@@ -70,7 +70,7 @@ Useful options:
 
 - `--prefill-chunk-size 1024` controls prompt chunking; 1024 is the measured default on the verified M4 Pro.
 - `--moe-backend gather-qmm` selects the default grouped Q8 implementation; `legacy` retains the original host-dispatch fallback.
-- Prefill uses the fused GPU-resident DeltaNet recurrence and sorted grouped Q8 experts by default. `GIGA_GDN_PREFILL=legacy` and `GIGA_MOE_PREFILL=unsorted` select the original prefill fallbacks.
+- Prefill uses the fused GPU-resident DeltaNet recurrence, sorted grouped Q8 experts, and a fused sorted routed reduction by default. `GIGA_GDN_PREFILL=legacy` and `GIGA_MOE_PREFILL=unsorted` select the original prefill fallbacks.
 - `--eos-token-id 2` controls normal EOS handling. Benchmarks can use an out-of-vocabulary value such as `4294967295` to force a fixed output length.
 
 ## Check hardware compatibility
@@ -201,25 +201,27 @@ The clean `f7b2a41` baseline and current working tree were measured on the same 
 
 | Prompt tokens | Baseline warm TTFT, s | Final warm TTFT, s | Baseline warm tok/s | Final warm tok/s | Final cold TTFT, s | Final cold tok/s |
 |---|---:|---:|---:|---:|---:|---:|
-| 128 | 1.150454 | 0.411247 | 111.309 | 312.549 | 4.021769 | 31.827 |
-| 512 | 5.088346 | 1.516953 | 101.322 | 337.619 | 4.717195 | 108.539 |
-| 1024 | 12.711365 | 2.805264 | 87.707 | 365.029 | 5.285039 | 193.754 |
+| 128 | 1.150454 | 0.388838 | 111.309 | 329.203 | 4.151309 | 30.834 |
+| 512 | 5.088346 | 1.472665 | 101.322 | 347.732 | 4.525983 | 113.125 |
+| 1024 | 12.711365 | 2.755616 | 87.707 | 371.605 | 5.189895 | 197.306 |
 
-Baseline cold TTFT was 5.419026/12.112550/16.994307 s at 128/512/1024 (23.620/42.270/60.255 tok/s). Final warm TTFT ranges were 0.391560–0.449620, 1.480472–1.539396, and 2.800588–2.810454 s. The 128-token set's 0.449620 s outlier is included; the final 1K set was stable within 0.4%, but universal <=5% CV across prompt lengths is not claimed.
+Baseline cold TTFT was 5.419026/12.112550/16.994307 s at 128/512/1024 (23.620/42.270/60.255 tok/s). Final warm TTFT ranges were 0.386801–0.392847, 1.446735–1.494981, and 2.750832–2.760597 s. All samples are included and each final set has below 5% CV, but that does not certify stability on other machines or under load.
 
-Final model loads took 8.288279/8.303143/8.299125 s for the warm 128/512/1024 processes, versus 8.277708/8.320739/8.260668 s at baseline. Cold final peak memory footprints were 41.67/42.55/43.41 GB respectively. Model loading and first-touch/JIT are distinct from warm steady-state execution.
+Final model loads took 8.274629/8.325062/8.294166 s for the warm 128/512/1024 processes, versus 8.277708/8.320739/8.260668 s at baseline. Cold final peak memory footprints were 41.63/42.39/43.21 GB respectively, down from 41.67/42.55/43.41 GB before the fused routed reduction. Model loading and first-touch/JIT are distinct from warm steady-state execution.
 
 The original lesa80 `Decoder` (`generate.py` SHA-256 `5f4769a22ebc3d5756e613af313f1e855674ad027c8da87b5261777ebaf80ebe`), using Python 3.12.11 and MLX 0.32.4, processed the same IDs token by token. Its warm mean TTFT was 4.734515/22.060637/139.275982 s (27.047/23.251/7.356 tok/s). Separate-process Python cold TTFT was 8.961881/23.735982/88.517949 s (14.283/21.571/11.568 tok/s), with lazy initialization around 0.094–0.096 s. That initialization is not comparable to Rust's eager grouped-weight packing; first-touch is in Python's cold prefill. Rust and Python produced the same first token and hash at every length: `5653b365…e61` (128), `b3e0adaf…1fe` (512), and `cec7aba2…78b` (1024).
 
-The 1K chunk sweep, using fused DeltaNet and sorted Q8 with two warmups and three samples, selected 1024:
+The 1K chunk sweep, using fused DeltaNet and sorted Q8 before the routed-reduction fusion, selected 1024 with two warmups and three samples:
 
 | Chunk | 64 | 128 | 256 | 512 | 1024 |
 |---|---:|---:|---:|---:|---:|
 | Warm prefill tok/s | 260.262 | 325.610 | 351.063 | 333.630 | 365.029 |
 
-Every chunk produced the same 1K output hash. The fused GigaChat-sized synthetic test matches legacy output and final recurrent state bitwise from a nonzero prefix, and the real 64-token output retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. A separate large-M experiment temporarily dequantized each active projection to BF16, including grouped experts, without retaining a BF16 model. It was memory-safe but slower: 264.441 tok/s and 3.872321 s at 1K, with a 46.40 GB peak footprint versus 43.41 GB for final Q8. Its output hash matched, but the losing path was removed.
+Every chunk produced the same 1K output hash. The fused GigaChat-sized synthetic test matches legacy output and final recurrent state bitwise from a nonzero prefix, and the real 64-token output retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. The sorted MoE path now uses a custom Metal reduction that reads expert-sorted rows through the inverse permutation, caches eight indices/weights per token in threadgroup memory, preserves sequential FP32 product/sum rounding, and writes BF16 directly. Synthetic tests match the original restore/multiply/sum path bitwise, including extreme routing policies; decode, legacy routing, and unsorted prefill retain their existing paths.
 
-The ~779 tok/s public Qwen reference and <=1.35 s 1K TTFT targets are not reached. The remaining first-order cost is grouped MoE; instrumented runs also show smaller fused DeltaNet and MLA attention components. Forced per-phase evaluation added about 0.99 s to a 1K profile and was removed from production. See `PLAN.md` for the profile breakdown and remaining limitations.
+A separate large-M experiment temporarily dequantized each active projection to BF16, including grouped experts, without retaining a BF16 model. It was memory-safe but slower: 264.441 tok/s and 3.872321 s at 1K, with a 46.40 GB peak footprint versus 43.41 GB for pre-reduction Q8. Packing gate/up into one grouped QMM was exact but slower at 360.405 tok/s; fusing the shared-expert add was exact but showed no repeatable gain. An isolated Metal-4/NAX build also preserved the hash but was unstable and no faster at best (368.012 tok/s). These losing paths were removed, and normal build/deployment settings are unchanged. No BF16 model duplicate is retained.
+
+The ~779 tok/s public Qwen reference and <=1.35 s 1K TTFT targets are not reached. The remaining first-order cost is grouped MoE; MLX's sorted QMM uses 16-row tiles at approximately 42 rows/expert, so each expert's weights are typically read for three row tiles. Instrumented runs also show smaller fused DeltaNet and MLA attention components. Forced per-phase evaluation added about 0.99 s to a 1K profile and was removed from production. See `PLAN.md` for the profile breakdown and remaining limitations.
 
 ## Project status and performance
 
