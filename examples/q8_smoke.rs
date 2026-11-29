@@ -17,9 +17,8 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let index: serde_json::Value = serde_json::from_slice(
-        &fs::read(args.model.join("model.safetensors.index.json"))?,
-    )?;
+    let index: serde_json::Value =
+        serde_json::from_slice(&fs::read(args.model.join("model.safetensors.index.json"))?)?;
     let shard = index["weight_map"][&args.weight]
         .as_str()
         .context("weight is absent from the shard index")?;

@@ -1,0 +1,544 @@
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use mlx_rs::{Array, Dtype, ops};
+use serde::Serialize;
+
+use crate::{
+    gdn::{GatedDeltaNet, GatedDeltaNetState, GatedDeltaNetWeights},
+    mla::{IndexerWeights, Mla, MlaConfig, MlaState, MlaWeights},
+    model::ModelPackage,
+    moe::{Moe, Router},
+    ops::{GatedNorm, Linear, Mlp, soft_cap_logits},
+};
+
+pub const NUM_LAYERS: usize = 32;
+pub const HIDDEN_SIZE: i32 = 2560;
+pub const VOCAB_SIZE: u32 = 128_256;
+pub const DEFAULT_EOS_TOKEN_ID: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionKind {
+    GatedDeltaNet,
+    Mla,
+}
+
+pub const fn attention_kind(layer: usize) -> AttentionKind {
+    if layer % 4 == 3 {
+        AttentionKind::Mla
+    } else {
+        AttentionKind::GatedDeltaNet
+    }
+}
+
+pub const fn has_dense_feedforward(layer: usize) -> bool {
+    layer == 0
+}
+
+#[derive(Debug, Clone)]
+enum FeedForward {
+    Dense(Mlp),
+    MoE(Moe),
+}
+
+#[derive(Debug, Clone)]
+enum Attention {
+    GatedDeltaNet(GatedDeltaNet),
+    Mla(Mla),
+}
+
+#[derive(Debug, Clone)]
+struct DecoderLayer {
+    input_layernorm: GatedNorm,
+    attention: Attention,
+    post_self_attn_layernorm: GatedNorm,
+    post_attention_layernorm: GatedNorm,
+    feedforward: FeedForward,
+    post_feedforward_layernorm: GatedNorm,
+}
+
+impl DecoderLayer {
+    fn forward(&self, x: &Array, state: &mut LayerState) -> Result<Array> {
+        let normalized = self.input_layernorm.forward(x)?;
+        let attention = match (&self.attention, state) {
+            (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
+                attention.decode(&normalized, state)?
+            }
+            (Attention::Mla(attention), LayerState::Mla(state)) => {
+                attention.decode_token(&normalized, state)?
+            }
+            _ => bail!("layer attention and generation state types do not match"),
+        };
+        let x = x.add(self.post_self_attn_layernorm.forward(&attention)?)?;
+        let normalized = self.post_attention_layernorm.forward(&x)?;
+        let feedforward = match &self.feedforward {
+            FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
+            FeedForward::MoE(moe) => moe.forward(&normalized)?,
+        };
+        Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LayerState {
+    GatedDeltaNet(GatedDeltaNetState),
+    Mla(MlaState),
+}
+
+impl LayerState {
+    pub fn kind(&self) -> AttentionKind {
+        match self {
+            Self::GatedDeltaNet(_) => AttentionKind::GatedDeltaNet,
+            Self::Mla(_) => AttentionKind::Mla,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GenerationState {
+    layers: Vec<LayerState>,
+    position: usize,
+}
+
+impl GenerationState {
+    pub fn new(layers: Vec<LayerState>) -> Self {
+        Self {
+            layers,
+            position: 0,
+        }
+    }
+
+    pub fn layers(&self) -> &[LayerState] {
+        &self.layers
+    }
+
+    pub fn position(&self) -> usize {
+        self.position
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct GenerationResult {
+    pub output_ids: Vec<u32>,
+    pub stopped_on_eos: bool,
+    pub prefill_seconds: f64,
+    pub decode_seconds: f64,
+    pub prefill_tokens_per_second: f64,
+    pub decode_tokens_per_second: f64,
+}
+
+#[derive(Debug)]
+pub struct GigaChat4 {
+    package: ModelPackage,
+    embeddings: Array,
+    layers: Vec<DecoderLayer>,
+    final_norm: GatedNorm,
+    lm_head: Linear,
+}
+
+impl GigaChat4 {
+    pub fn load(model_dir: &Path) -> Result<Self> {
+        let package = ModelPackage::load(model_dir)
+            .with_context(|| format!("could not load model at {}", model_dir.display()))?;
+        let root = PathBuf::from(&package.summary().model_path);
+        let mut arrays = BTreeMap::new();
+        for shard in &package.summary().shards {
+            let path = root.join(&shard.path);
+            let loaded = Array::load_safetensors(&path)
+                .with_context(|| format!("could not load MLX arrays from {}", path.display()))?;
+            for (name, array) in loaded {
+                if arrays.insert(name.clone(), array).is_some() {
+                    bail!("duplicate MLX tensor '{name}'");
+                }
+            }
+        }
+        if arrays.len() != package.weights().tensor_count() {
+            bail!(
+                "MLX loaded {} tensors, but the strict index contains {}",
+                arrays.len(),
+                package.weights().tensor_count()
+            );
+        }
+        let weights = WeightMap { arrays };
+        let embeddings = weights.array("model.embed_tokens.weight")?;
+        let final_norm = weights.gated_norm("model.norm")?;
+        let lm_head = weights.linear("lm_head")?;
+        let mut layers = Vec::with_capacity(NUM_LAYERS);
+        for index in 0..NUM_LAYERS {
+            layers.push(
+                weights
+                    .decoder_layer(index)
+                    .with_context(|| format!("layer {index}"))?,
+            );
+        }
+        Ok(Self {
+            package,
+            embeddings,
+            layers,
+            final_norm,
+            lm_head,
+        })
+    }
+
+    pub fn package(&self) -> &ModelPackage {
+        &self.package
+    }
+
+    pub fn initial_state(&self) -> Result<GenerationState> {
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| match &layer.attention {
+                Attention::GatedDeltaNet(attention) => {
+                    Ok(LayerState::GatedDeltaNet(attention.initial_state()?))
+                }
+                Attention::Mla(attention) => Ok(LayerState::Mla(MlaState::new(&attention.config)?)),
+            })
+            .collect::<mlx_rs::error::Result<Vec<_>>>()?;
+        Ok(GenerationState::new(layers))
+    }
+
+    pub fn forward_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
+        if token >= VOCAB_SIZE {
+            bail!("token ID {token} is outside vocabulary size {VOCAB_SIZE}");
+        }
+        if state.layers.len() != self.layers.len() {
+            bail!(
+                "generation state has {} layers; expected {}",
+                state.layers.len(),
+                self.layers.len()
+            );
+        }
+        let position = state.position;
+        for (layer, layer_state) in self.layers.iter().zip(&state.layers) {
+            match (&layer.attention, layer_state) {
+                (Attention::Mla(_), LayerState::Mla(state)) if state.len() as usize != position => {
+                    bail!("MLA history length does not match generation position")
+                }
+                (attention, layer_state)
+                    if attention_kind_from(attention) != layer_state.kind() =>
+                {
+                    bail!("layer attention and generation state types do not match")
+                }
+                _ => {}
+            }
+        }
+
+        let index = Array::from_slice(&[token], &[1]);
+        let mut x = self
+            .embeddings
+            .take_axis(&index, 0)?
+            .reshape(&[HIDDEN_SIZE])?;
+        for (layer, layer_state) in self.layers.iter().zip(&mut state.layers) {
+            x = layer.forward(&x, layer_state)?;
+        }
+        state.position += 1;
+        let logits = self.lm_head.forward(&self.final_norm.forward(&x)?)?;
+        Ok(soft_cap_logits(&logits)?)
+    }
+
+    pub fn prefill(&self, prompt_ids: &[u32], state: &mut GenerationState) -> Result<Array> {
+        if prompt_ids.is_empty() {
+            bail!("prompt must contain at least one token ID");
+        }
+        if state.position != 0 {
+            bail!("prefill requires a fresh generation state");
+        }
+        let mut logits = None;
+        for &token in prompt_ids {
+            let next = self.forward_token(token, state)?;
+            next.eval()?;
+            logits = Some(next);
+        }
+        Ok(logits.expect("nonempty prompt"))
+    }
+
+    pub fn generate(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        eos_token_id: u32,
+    ) -> Result<GenerationResult> {
+        let mut state = self.initial_state()?;
+        let prefill_start = Instant::now();
+        let mut logits = self.prefill(prompt_ids, &mut state)?;
+        let mut next = greedy(&logits)?;
+        let prefill_elapsed = prefill_start.elapsed();
+
+        let decode_start = Instant::now();
+        let mut output_ids = Vec::with_capacity(max_tokens);
+        let mut stopped_on_eos = false;
+        while output_ids.len() < max_tokens {
+            if next == eos_token_id {
+                stopped_on_eos = true;
+                break;
+            }
+            output_ids.push(next);
+            if output_ids.len() == max_tokens {
+                break;
+            }
+            logits = self.forward_token(next, &mut state)?;
+            logits.eval()?;
+            next = greedy(&logits)?;
+        }
+        let decode_elapsed = decode_start.elapsed();
+        let output_len = output_ids.len();
+        Ok(GenerationResult {
+            output_ids,
+            stopped_on_eos,
+            prefill_seconds: seconds(prefill_elapsed),
+            decode_seconds: seconds(decode_elapsed),
+            prefill_tokens_per_second: prompt_ids.len() as f64 / seconds(prefill_elapsed),
+            decode_tokens_per_second: output_len.saturating_sub(1) as f64 / seconds(decode_elapsed),
+        })
+    }
+}
+
+fn attention_kind_from(attention: &Attention) -> AttentionKind {
+    match attention {
+        Attention::GatedDeltaNet(_) => AttentionKind::GatedDeltaNet,
+        Attention::Mla(_) => AttentionKind::Mla,
+    }
+}
+
+fn seconds(duration: Duration) -> f64 {
+    duration.as_secs_f64().max(f64::EPSILON)
+}
+
+fn greedy(logits: &Array) -> Result<u32> {
+    if !ops::all(logits.is_finite()?, None)?.item_exact::<bool>() {
+        bail!("non-finite logits");
+    }
+    Ok(ops::indexing::argmax(logits, None)?.item_exact::<u32>())
+}
+
+#[derive(Debug)]
+struct WeightMap {
+    arrays: BTreeMap<String, Array>,
+}
+
+impl WeightMap {
+    fn array(&self, name: &str) -> Result<Array> {
+        self.arrays
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("missing tensor '{name}'"))
+    }
+
+    fn linear(&self, prefix: &str) -> Result<Linear> {
+        let weight = self.array(&format!("{prefix}.weight"))?;
+        match weight.dtype() {
+            Dtype::Bfloat16 => Ok(Linear::Dense { weight }),
+            Dtype::Uint32 => Ok(Linear::AffineQ8 {
+                weight,
+                scales: self.array(&format!("{prefix}.scales"))?,
+                biases: self.array(&format!("{prefix}.biases"))?,
+            }),
+            dtype => bail!("tensor '{prefix}.weight' has unsupported dtype {dtype:?}"),
+        }
+    }
+
+    fn gated_norm(&self, prefix: &str) -> Result<GatedNorm> {
+        Ok(GatedNorm {
+            weight: self.array(&format!("{prefix}.weight"))?,
+            gate_up_projection: self.linear(&format!("{prefix}.gate_up_projection"))?,
+            gate_down_projection: self.linear(&format!("{prefix}.gate_down_projection"))?,
+        })
+    }
+
+    fn mlp(&self, prefix: &str) -> Result<Mlp> {
+        Ok(Mlp {
+            gate_proj: self.linear(&format!("{prefix}.gate_proj"))?,
+            up_proj: self.linear(&format!("{prefix}.up_proj"))?,
+            down_proj: self.linear(&format!("{prefix}.down_proj"))?,
+        })
+    }
+
+    fn decoder_layer(&self, index: usize) -> Result<DecoderLayer> {
+        let prefix = format!("model.layers.{index}");
+        let attention_prefix = format!("{prefix}.self_attn");
+        let attention = match attention_kind(index) {
+            AttentionKind::GatedDeltaNet => {
+                Attention::GatedDeltaNet(GatedDeltaNet::new_gigachat4(GatedDeltaNetWeights {
+                    in_proj_qkvz: self.linear(&format!("{attention_prefix}.in_proj_qkvz"))?,
+                    in_proj_ba: self.linear(&format!("{attention_prefix}.in_proj_ba"))?,
+                    conv1d_weight: self.array(&format!("{attention_prefix}.conv1d.weight"))?,
+                    a_log: self.array(&format!("{attention_prefix}.A_log"))?,
+                    dt_bias: self.array(&format!("{attention_prefix}.dt_bias"))?,
+                    norm_weight: self.array(&format!("{attention_prefix}.norm.weight"))?,
+                    out_proj: self.linear(&format!("{attention_prefix}.out_proj"))?,
+                }))
+            }
+            AttentionKind::Mla => Attention::Mla(Mla::new(
+                MlaConfig::gigachat4(),
+                MlaWeights {
+                    q_a_proj: self.linear(&format!("{attention_prefix}.q_a_proj"))?,
+                    q_a_layernorm: self.gated_norm(&format!("{attention_prefix}.q_a_layernorm"))?,
+                    q_b_proj: self.linear(&format!("{attention_prefix}.q_b_proj"))?,
+                    kv_a_proj_with_mqa: self
+                        .linear(&format!("{attention_prefix}.kv_a_proj_with_mqa"))?,
+                    kv_a_layernorm: self
+                        .gated_norm(&format!("{attention_prefix}.kv_a_layernorm"))?,
+                    kv_b_proj: self.linear(&format!("{attention_prefix}.kv_b_proj"))?,
+                    indexer: IndexerWeights {
+                        wk: self.linear(&format!("{attention_prefix}.indexer.wk"))?,
+                        k_norm: self.array(&format!("{attention_prefix}.indexer.k_norm.weight"))?,
+                        wq_b: self.linear(&format!("{attention_prefix}.indexer.wq_b"))?,
+                        weights_proj: self
+                            .linear(&format!("{attention_prefix}.indexer.weights_proj"))?,
+                    },
+                    gate_proj: self.linear(&format!("{attention_prefix}.gate_proj"))?,
+                    o_proj: self.linear(&format!("{attention_prefix}.o_proj"))?,
+                },
+            )?),
+        };
+        let mlp_prefix = format!("{prefix}.mlp");
+        let feedforward = if has_dense_feedforward(index) {
+            FeedForward::Dense(self.mlp(&mlp_prefix)?)
+        } else {
+            let experts = (0..192)
+                .map(|expert| self.mlp(&format!("{mlp_prefix}.experts.{expert}")))
+                .collect::<Result<Vec<_>>>()?;
+            FeedForward::MoE(Moe::new(
+                Router::new(
+                    self.array(&format!("{mlp_prefix}.gate.weight"))?,
+                    self.array(&format!("{mlp_prefix}.gate.e_score_correction_bias"))?,
+                ),
+                experts,
+                self.mlp(&format!("{mlp_prefix}.shared_experts"))?,
+            ))
+        };
+        Ok(DecoderLayer {
+            input_layernorm: self.gated_norm(&format!("{prefix}.input_layernorm"))?,
+            attention,
+            post_self_attn_layernorm: self
+                .gated_norm(&format!("{prefix}.post_self_attn_layernorm"))?,
+            post_attention_layernorm: self
+                .gated_norm(&format!("{prefix}.post_attention_layernorm"))?,
+            feedforward,
+            post_feedforward_layernorm: self
+                .gated_norm(&format!("{prefix}.post_feedforward_layernorm"))?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use half::bf16;
+
+    use super::*;
+    use crate::{gdn::GatedDeltaNetShape, mla::MlaConfig};
+
+    fn bf16_array(values: &[f32], shape: &[i32]) -> Array {
+        let values = values
+            .iter()
+            .copied()
+            .map(bf16::from_f32)
+            .collect::<Vec<_>>();
+        Array::from_slice(&values, shape)
+    }
+
+    #[test]
+    fn weight_mapping_distinguishes_dense_q8_and_norm_projections() {
+        let mut arrays = BTreeMap::new();
+        arrays.insert(
+            "dense.weight".to_owned(),
+            bf16_array(&[1.0, 2.0, 3.0, 4.0], &[2, 2]),
+        );
+        arrays.insert(
+            "q8.weight".to_owned(),
+            Array::from_slice(&[0_u32; 4], &[2, 2]),
+        );
+        arrays.insert("q8.scales".to_owned(), bf16_array(&[1.0; 4], &[2, 2]));
+        arrays.insert("q8.biases".to_owned(), bf16_array(&[0.0; 4], &[2, 2]));
+        arrays.insert("norm.weight".to_owned(), bf16_array(&[1.0; 2], &[2]));
+        for (prefix, suffix) in [
+            ("norm.gate_up_projection", "weight"),
+            ("norm.gate_down_projection", "weight"),
+        ] {
+            arrays.insert(format!("{prefix}.{suffix}"), bf16_array(&[0.0; 4], &[2, 2]));
+        }
+        let weights = WeightMap { arrays };
+
+        assert!(matches!(
+            weights.linear("dense").unwrap(),
+            Linear::Dense { .. }
+        ));
+        assert!(matches!(
+            weights.linear("q8").unwrap(),
+            Linear::AffineQ8 { .. }
+        ));
+        let norm = weights.gated_norm("norm").unwrap();
+        assert_eq!(norm.weight.shape(), [2]);
+        assert!(weights.linear("missing").is_err());
+    }
+
+    #[test]
+    fn layer_schedule_has_three_gdn_layers_per_mla_layer() {
+        let kinds = (0..NUM_LAYERS).map(attention_kind).collect::<Vec<_>>();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|&&kind| kind == AttentionKind::GatedDeltaNet)
+                .count(),
+            24
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &kind)| (kind == AttentionKind::Mla).then_some(index))
+                .collect::<Vec<_>>(),
+            [3, 7, 11, 15, 19, 23, 27, 31]
+        );
+        assert!((0..NUM_LAYERS).any(|layer| has_dense_feedforward(layer)));
+        assert_eq!(
+            (0..NUM_LAYERS)
+                .filter(|&layer| has_dense_feedforward(layer))
+                .collect::<Vec<_>>(),
+            [0]
+        );
+    }
+
+    #[test]
+    fn generation_state_preserves_layer_types_and_position() {
+        let gdn = GatedDeltaNetShape::new(2, 1, 2, 2);
+        let mla = MlaConfig {
+            hidden_size: 2,
+            q_lora_rank: 2,
+            kv_lora_rank: 2,
+            num_heads: 1,
+            qk_nope_head_dim: 2,
+            qk_rope_head_dim: 2,
+            v_head_dim: 2,
+            index_num_heads: 1,
+            index_head_dim: 2,
+            index_rope_head_dim: 2,
+            index_topk: 2,
+        };
+        let layers = (0..NUM_LAYERS)
+            .map(|index| match attention_kind(index) {
+                AttentionKind::GatedDeltaNet => {
+                    LayerState::GatedDeltaNet(GatedDeltaNetState::zeros(&gdn).unwrap())
+                }
+                AttentionKind::Mla => LayerState::Mla(MlaState::new(&mla).unwrap()),
+            })
+            .collect::<Vec<_>>();
+        let mut state = GenerationState::new(layers);
+
+        assert_eq!(state.position(), 0);
+        assert_eq!(state.layers().len(), NUM_LAYERS);
+        for (index, layer) in state.layers().iter().enumerate() {
+            assert_eq!(layer.kind(), attention_kind(index));
+            if let LayerState::Mla(mla) = layer {
+                assert_eq!(mla.len(), 0);
+            }
+        }
+        state.position = 7;
+        assert_eq!(state.position(), 7);
+    }
+}

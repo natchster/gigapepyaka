@@ -1,5 +1,6 @@
 use mlx_rs as _;
 
+pub mod engine;
 pub mod gdn;
 pub mod mla;
 pub mod model;
