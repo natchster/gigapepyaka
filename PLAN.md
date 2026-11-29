@@ -199,6 +199,16 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 - Report draft/verify/rollback/host-sync time, acceptance by depth, bonus/correction tokens, and target positions evaluated.
 - Keep quality evaluation separate from speed and test quantized kernels for numerical drift.
 
+### Oracle implementation details
+
+Use three fixture classes: tiny official PyTorch fallback modules pinned to official source revision `f39b9385f2cf78446d88ef035edf2481231c92c9`; legacy local MLX Q8 fixtures; and small end-to-end prompt/token-ID goldens. Store tensors as Safetensors rather than decimal JSON and always reject unexpected NaN/Inf. Compare IDs/masks exactly, router/DSA selections as sets where order is not semantic, and floating-point outputs with documented ULP or absolute/relative budgets.
+
+Include packed-byte Q8 cases covering every byte value, nonzero scales/biases, multiple groups, M=1/2/4/8, and selected real K=2560 rows. Add miniature GatedNorm, clipped SwiGLU, router zero-denominator, DeltaNet recurrence, MLA, DSA, RoPE, and NextN fixtures. Use a four-layer miniature hybrid model for wiring tests. End-to-end fixtures should use healthy logit margins, teacher forcing, top-k diagnostics, and short greedy token sequences; label old outputs as legacy rather than official goldens.
+
+Pin the local chat template and tokenizer by SHA-256. Cover instant/reasoning defaults, Cyrillic/Unicode, multi-turn history, tool definitions/calls/results, and rendered-text versus tokenized-ID equality. At DSA lengths 2048/2049/2050, verify selection boundaries, persistent full history, and reselection of a previously dropped key. Generate long prompt IDs from seeded recipes rather than storing large arrays.
+
+Known old-code differences to resolve deliberately are the missing router epsilon, DeltaNet normalization/gate rounding points, eager MLA BF16 rounding, omitted DSA normalization constants, and arbitrary router/DSA reduction order. Correcting these may legitimately change legacy token outputs and must be recorded as a numerical-policy decision.
+
 ## Risks and non-goals
 
 - Rust translation alone is not an optimization.
