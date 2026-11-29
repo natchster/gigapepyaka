@@ -173,6 +173,22 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         sorted: bool,
     ) -> Result<Array> {
+        static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tiled = *TILED.get_or_init(|| std::env::var("GIGA_MOE_Q8").as_deref() != Ok("mlx"));
+        if sorted && tiled && ids.shape()[0] >= self.weight.shape()[0] * 8 {
+            self.gather_tiled(x, ids, lhs_indices)
+        } else {
+            self.gather_mlx(x, ids, lhs_indices, sorted)
+        }
+    }
+
+    fn gather_mlx(
+        &self,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        sorted: bool,
+    ) -> Result<Array> {
         Ok(ops::gather_qmm(
             x,
             &self.weight,
@@ -188,6 +204,231 @@ impl GroupedLinear {
                 sorted_indices: sorted,
             },
         )?)
+    }
+
+    fn gather_tiled(&self, x: &Array, ids: &Array, lhs_indices: Option<&Array>) -> Result<Array> {
+        let rows = ids.shape()[0];
+        let experts = self.weight.shape()[0];
+        let tile_rows = if rows >= experts * 32 { 64 } else { 32 };
+        self.gather_tiled_with_rows(x, ids, lhs_indices, tile_rows)
+    }
+
+    fn gather_tiled_with_rows(
+        &self,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        tile_rows: i32,
+    ) -> Result<Array> {
+        const BN: i32 = 64;
+        const THREADS: i32 = 256;
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        let rows = ids.shape()[0];
+        let gather_rows = lhs_indices.is_some();
+        let lhs_indices = lhs_indices.unwrap_or(ids);
+        let kernel = MetalKernel::new(
+            "giga_moe_sorted_q8_bn64",
+            &["x", "w", "scales", "biases", "ids", "lhs_indices"],
+            &["out"],
+            r#"
+// Tile structure adapted from motionbricks-mlx/model-rs gemm_mma (Apache-2.0).
+// Modifications Copyright 2026 The motionbricks-mlx Authors (see its NOTICE).
+// Original model Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, Apache-2.0.
+constexpr int BN = 64;
+constexpr int BK = 32;
+constexpr int WM = 2;
+constexpr int WN = 4;
+constexpr int NT = WM * WN * 32;
+constexpr int TM = BM / (8 * WM);
+constexpr int TN = BN / (8 * WN);
+constexpr int LDS = BK + 8;
+constexpr int SA = BM * BK / 4 / NT;
+constexpr int SB = BN * BK / 4 / NT;
+threadgroup bfloat As[BM * LDS];
+threadgroup bfloat Bs[BN * LDS];
+threadgroup int bounds[2];
+const uint tid = thread_index_in_threadgroup;
+const int expert = threadgroup_position_in_grid.y;
+if (tid == 0) {
+    int low = 0;
+    int high = M;
+    while (low < high) {
+        int middle = (low + high) / 2;
+        if (int(ids[middle]) < expert) low = middle + 1;
+        else high = middle;
+    }
+    bounds[0] = low;
+    high = M;
+    while (low < high) {
+        int middle = (low + high) / 2;
+        if (int(ids[middle]) <= expert) low = middle + 1;
+        else high = middle;
+    }
+    bounds[1] = low;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int begin = bounds[0];
+const int end = bounds[1];
+if (begin == end) return;
+const int n0 = threadgroup_position_in_grid.x * BN;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const short qid = short(lane) / 4;
+const short fm = (qid & 4) + ((short(lane) / 2) % 4);
+const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
+const short tm = 8 * (short(sg) / WN);
+const short tn = 8 * (short(sg) % WN);
+int a_r[SA], a_c[SA], b_r[SB], b_c[SB];
+device const uint* bq_src[SB];
+size_t weight_rows[SB];
+bool b_valid[SB];
+#pragma clang loop unroll(full)
+for (int s = 0; s < SA; ++s) {
+    int i = tid + s * NT;
+    a_r[s] = i / (BK / 4);
+    a_c[s] = (i % (BK / 4)) * 4;
+}
+#pragma clang loop unroll(full)
+for (int s = 0; s < SB; ++s) {
+    int i = tid + s * NT;
+    b_r[s] = i / (BK / 4);
+    b_c[s] = (i % (BK / 4)) * 4;
+    b_valid[s] = n0 + b_r[s] < N;
+    int row = min(n0 + b_r[s], N - 1);
+    size_t weight_row = size_t(expert) * N + row;
+    weight_rows[s] = weight_row;
+    bq_src[s] = w + weight_row * (K / 4) + b_c[s] / 4;
+}
+const threadgroup bfloat* a_base = As + (tm + fm) * LDS + fn;
+const threadgroup bfloat* b_base = Bs + (tn + fn) * LDS + fm;
+for (int begin_row = begin; begin_row < end; begin_row += BM) {
+    device const bfloat* a_src[SA];
+    bool a_valid[SA];
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SA; ++s) {
+        int row = begin_row + a_r[s];
+        a_valid[s] = row < end;
+        row = min(row, end - 1);
+        int source = GATHER ? int(lhs_indices[row]) : row;
+        a_src[s] = x + size_t(source) * K + a_c[s];
+    }
+    simdgroup_float8x8 acc[TM][TN];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < TM; ++i)
+#pragma clang loop unroll(full)
+        for (int j = 0; j < TN; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int s = 0; s < SA; ++s) {
+            bfloat4 value = bfloat4(0);
+            if (a_valid[s])
+                value = *(device const bfloat4*)(a_src[s] + k0);
+            *(threadgroup bfloat4*)(As + a_r[s] * LDS + a_c[s]) = value;
+        }
+        const int group = k0 / 64;
+#pragma clang loop unroll(full)
+        for (int s = 0; s < SB; ++s) {
+            bfloat4 value = bfloat4(0);
+            if (b_valid[s]) {
+                uint q = bq_src[s][k0 / 4];
+                size_t scale_index = weight_rows[s] * (K / 64) + group;
+                float scale = float(scales[scale_index]);
+                float bias = float(biases[scale_index]);
+                float4 dequantized = float4(
+                    float(q & 0xff),
+                    float((q >> 8) & 0xff),
+                    float((q >> 16) & 0xff),
+                    float(q >> 24)) * scale + bias;
+                value = bfloat4(dequantized);
+            }
+            *(threadgroup bfloat4*)(Bs + b_r[s] * LDS + b_c[s]) = value;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[TM], b[TN];
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (int i = 0; i < TM; ++i) {
+                const threadgroup bfloat* ap = a_base + (i * 8 * WM) * LDS + kk;
+                reinterpret_cast<thread float2&>(a[i].thread_elements()) =
+                    float2(float(ap[0]), float(ap[1]));
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (int j = 0; j < TN; ++j) {
+                const threadgroup bfloat* bp = b_base + (j * 8 * WN) * LDS + kk;
+                reinterpret_cast<thread float2&>(b[j].thread_elements()) =
+                    float2(float(bp[0]), float(bp[LDS]));
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+                for (int jj = 0; jj < TN; ++jj) {
+                    const int j = (i % 2) ? (TN - 1 - jj) : jj;
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                }
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+        for (int j = 0; j < TN; ++j) {
+            auto elements = acc[i][j].thread_elements();
+            const int row = begin_row + tm + i * 8 * WM + fm;
+            const int column = n0 + tn + j * 8 * WN + fn;
+            if (row >= end) continue;
+#pragma clang loop unroll(full)
+            for (int c = 0; c < 2; ++c) {
+                int n = column + c;
+                if (n < N) out[size_t(row) * N + n] = bfloat(elements[c]);
+            }
+        }
+    }
+}
+"#,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let mut outputs = unsafe {
+            // SAFETY: each active expert/column tile writes only its sorted rows and reads
+            // clamped, in-bounds Q8 weights and activation rows; invalid rows/columns are zeroed.
+            kernel.apply(
+                &[
+                    x,
+                    &self.weight,
+                    &self.scales,
+                    &self.biases,
+                    ids,
+                    lhs_indices,
+                ],
+                &[MetalKernelOutput {
+                    shape: vec![rows, outputs],
+                    dtype: Dtype::Bfloat16,
+                }],
+                ((outputs + BN - 1) / BN * THREADS, experts, 1),
+                (THREADS, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("BM".into(), TemplateArg::Int(tile_rows)),
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("N".into(), TemplateArg::Int(outputs)),
+                        ("M".into(), TemplateArg::Int(rows)),
+                        ("GATHER".into(), TemplateArg::Bool(gather_rows)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
     }
 
     fn forward_one(&self, x: &Array, id: i32) -> Result<Array> {
@@ -608,6 +849,67 @@ mod tests {
         (legacy, grouped, bf16_array(&x, &[64]))
     }
 
+    fn grouped_q8_linear(experts: usize, rows: usize, inputs: usize) -> GroupedLinear {
+        let elements = experts * rows * inputs;
+        let quantized = (0..elements)
+            .map(|index| {
+                ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61) % 256) as u8
+            })
+            .collect::<Vec<_>>();
+        let groups = inputs / 64;
+        let scales = (0..experts * rows * groups)
+            .map(|index| 0.03125 * (1 + index % 5) as f32)
+            .collect::<Vec<_>>();
+        let biases = (0..experts * rows * groups)
+            .map(|index| (index % 7) as f32 * 0.0625 - 0.1875)
+            .collect::<Vec<_>>();
+        GroupedLinear {
+            weight: Array::from_slice(
+                &pack_q8(&quantized),
+                &[experts as i32, rows as i32, (inputs / 4) as i32],
+            ),
+            scales: bf16_array(&scales, &[experts as i32, rows as i32, groups as i32]),
+            biases: bf16_array(&biases, &[experts as i32, rows as i32, groups as i32]),
+        }
+    }
+
+    fn assert_tiled_matches_mlx(linear: &GroupedLinear, ids: &[u32], gather: bool, max_abs: f32) {
+        let rows = ids.len() as i32;
+        let inputs = linear.weight.shape()[2] * 4;
+        let values = (0..rows as usize * inputs as usize)
+            .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[rows, 1, inputs]);
+        let ids = Array::from_slice(ids, &[rows]);
+        let lhs = (0..rows as u32).rev().collect::<Vec<_>>();
+        let lhs = Array::from_slice(&lhs, &[rows]);
+        let lhs = gather.then_some(&lhs);
+        let expected = linear
+            .gather_mlx(&x, &ids, lhs, true)
+            .unwrap()
+            .reshape(&[rows, linear.weight.shape()[1]])
+            .unwrap();
+        let expected_values = expected.to_vec_cast::<f32>().unwrap();
+        for tile_rows in [32, 64] {
+            let actual = linear
+                .gather_tiled_with_rows(&x, &ids, lhs, tile_rows)
+                .unwrap();
+            assert_eq!(actual.shape(), expected.shape());
+            let actual_values = actual.to_vec_cast::<f32>().unwrap();
+            for (index, (&actual, &expected)) in
+                actual_values.iter().zip(&expected_values).enumerate()
+            {
+                let difference = (actual - expected).abs();
+                assert!(
+                    actual.is_finite()
+                        && expected.is_finite()
+                        && difference <= max_abs + 0.05 * expected.abs(),
+                    "BM={tile_rows}, rows={rows}, gather={gather}, element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
+                );
+            }
+        }
+    }
+
     fn assert_same_bf16(actual: &Array, expected: &Array) {
         assert_eq!(actual.shape(), expected.shape());
         assert_eq!(actual.dtype(), Dtype::Bfloat16);
@@ -830,6 +1132,45 @@ mod tests {
         let unselected = reference_mlp(0.25 + 2.0 * 0.125);
         assert!(!ids.contains(&2));
         assert!(unselected[0] > 0.0);
+    }
+
+    #[test]
+    fn tiled_gather_q8_matches_mlx_for_exhaustive_small_rows_and_tile_boundaries() {
+        let linear = grouped_q8_linear(7, 65, 128);
+        for rows in 1..=130_usize {
+            let mut ids = (0..rows)
+                .map(|row| ((row * 37 + row / 3) % 7) as u32)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            for gather in [false, true] {
+                assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
+            }
+        }
+        for rows in [64, 65, 127, 128, 129, 130] {
+            let ids = vec![0_u32; rows];
+            for gather in [false, true] {
+                assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
+            }
+        }
+        for outputs in [1, 7, 31, 32, 33, 63, 64, 65] {
+            for inputs in [64, 128, 192] {
+                let linear = grouped_q8_linear(3, outputs, inputs);
+                let ids = [0, 0, 1, 1, 1, 2, 2, 2, 2];
+                for gather in [false, true] {
+                    assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_gather_q8_matches_mlx_at_gigachat_projection_shapes() {
+        let mut ids = (0..8192).map(|row| row % 192).collect::<Vec<u32>>();
+        ids.sort_unstable();
+        for (outputs, inputs, gather) in [(768, 2560, true), (2560, 768, false)] {
+            let linear = grouped_q8_linear(192, outputs, inputs);
+            assert_tiled_matches_mlx(&linear, &ids, gather, 4.0);
+        }
     }
 
     #[test]
