@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use mlx_rs::{Array, Dtype, ops};
+use mlx_rs::{Array, Dtype, ops, ops::indexing::TryIndexOp, transforms};
 use serde::Serialize;
 
 use crate::{
@@ -20,6 +20,7 @@ pub const NUM_LAYERS: usize = 32;
 pub const HIDDEN_SIZE: i32 = 2560;
 pub const VOCAB_SIZE: u32 = 128_256;
 pub const DEFAULT_EOS_TOKEN_ID: u32 = 2;
+pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
@@ -78,6 +79,26 @@ impl DecoderLayer {
         let feedforward = match &self.feedforward {
             FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
             FeedForward::MoE(moe) => moe.forward(&normalized)?,
+        };
+        Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
+    }
+
+    fn forward_chunk(&self, x: &Array, state: &mut LayerState) -> Result<Array> {
+        let normalized = self.input_layernorm.forward(x)?;
+        let attention = match (&self.attention, state) {
+            (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
+                attention.prefill_chunk(&normalized, state)?
+            }
+            (Attention::Mla(attention), LayerState::Mla(state)) => {
+                attention.prefill_chunk(&normalized, state)?
+            }
+            _ => bail!("layer attention and generation state types do not match"),
+        };
+        let x = x.add(self.post_self_attn_layernorm.forward(&attention)?)?;
+        let normalized = self.post_attention_layernorm.forward(&x)?;
+        let feedforward = match &self.feedforward {
+            FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
+            FeedForward::MoE(moe) => moe.forward_chunk(&normalized)?,
         };
         Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
     }
@@ -219,30 +240,8 @@ impl GigaChat4 {
     }
 
     fn forward_hidden_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
-        if token >= VOCAB_SIZE {
-            bail!("token ID {token} is outside vocabulary size {VOCAB_SIZE}");
-        }
-        if state.layers.len() != self.layers.len() {
-            bail!(
-                "generation state has {} layers; expected {}",
-                state.layers.len(),
-                self.layers.len()
-            );
-        }
-        let position = state.position;
-        for (layer, layer_state) in self.layers.iter().zip(&state.layers) {
-            match (&layer.attention, layer_state) {
-                (Attention::Mla(_), LayerState::Mla(state)) if state.len() as usize != position => {
-                    bail!("MLA history length does not match generation position")
-                }
-                (attention, layer_state)
-                    if attention_kind_from(attention) != layer_state.kind() =>
-                {
-                    bail!("layer attention and generation state types do not match")
-                }
-                _ => {}
-            }
-        }
+        validate_token(token)?;
+        self.validate_state(state)?;
 
         let index = Array::from_slice(&[token], &[1]);
         let mut x = self
@@ -256,23 +255,62 @@ impl GigaChat4 {
         Ok(x)
     }
 
+    fn forward_hidden_chunk(&self, tokens: &[u32], state: &mut GenerationState) -> Result<Array> {
+        if tokens.is_empty() {
+            bail!("token chunk must contain at least one token ID");
+        }
+        for &token in tokens {
+            validate_token(token)?;
+        }
+        self.validate_state(state)?;
+        let token_count = i32::try_from(tokens.len()).context("token chunk is too large")?;
+
+        let index = Array::from_slice(tokens, &[token_count]);
+        let mut x = self.embeddings.take_axis(&index, 0)?;
+        for (layer, layer_state) in self.layers.iter().zip(&mut state.layers) {
+            x = layer.forward_chunk(&x, layer_state)?;
+        }
+        state.position = state
+            .position
+            .checked_add(tokens.len())
+            .context("generation position overflow")?;
+        Ok(x)
+    }
+
+    fn validate_state(&self, state: &GenerationState) -> Result<()> {
+        validate_state_layout(
+            self.layers
+                .iter()
+                .map(|layer| attention_kind_from(&layer.attention)),
+            state,
+        )
+    }
+
     pub fn prefill(&self, prompt_ids: &[u32], state: &mut GenerationState) -> Result<Array> {
+        self.prefill_with_chunk_size(prompt_ids, state, DEFAULT_PREFILL_CHUNK_SIZE)
+    }
+
+    pub fn prefill_with_chunk_size(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut GenerationState,
+        chunk_size: usize,
+    ) -> Result<Array> {
         if prompt_ids.is_empty() {
             bail!("prompt must contain at least one token ID");
         }
         if state.position != 0 {
             bail!("prefill requires a fresh generation state");
         }
-        let mut logits = None;
-        for (index, &token) in prompt_ids.iter().enumerate() {
-            let hidden = self.forward_hidden_token(token, state)?;
-            if index + 1 == prompt_ids.len() {
-                logits = Some(self.output_logits(&hidden)?);
-            } else {
-                hidden.eval()?;
+        let mut final_hidden = None;
+        for range in chunk_ranges(prompt_ids.len(), chunk_size)? {
+            let hidden = self.forward_hidden_chunk(&prompt_ids[range.clone()], state)?;
+            evaluate_prefill_boundary(&hidden, state)?;
+            if range.end == prompt_ids.len() {
+                final_hidden = Some(hidden.try_index(hidden.shape()[0] - 1)?);
             }
         }
-        Ok(logits.expect("nonempty prompt"))
+        self.output_logits(&final_hidden.expect("nonempty prompt"))
     }
 
     pub fn generate(
@@ -281,9 +319,25 @@ impl GigaChat4 {
         max_tokens: usize,
         eos_token_id: u32,
     ) -> Result<GenerationResult> {
+        self.generate_with_prefill_chunk_size(
+            prompt_ids,
+            max_tokens,
+            eos_token_id,
+            DEFAULT_PREFILL_CHUNK_SIZE,
+        )
+    }
+
+    pub fn generate_with_prefill_chunk_size(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        eos_token_id: u32,
+        prefill_chunk_size: usize,
+    ) -> Result<GenerationResult> {
         let mut state = self.initial_state()?;
         let prefill_start = Instant::now();
-        let mut logits = self.prefill(prompt_ids, &mut state)?;
+        let mut logits =
+            self.prefill_with_chunk_size(prompt_ids, &mut state, prefill_chunk_size)?;
         let mut next = greedy(&logits)?;
         let prefill_elapsed = prefill_start.elapsed();
 
@@ -315,6 +369,72 @@ impl GigaChat4 {
             decode_tokens_per_second: output_len.saturating_sub(1) as f64 / seconds(decode_elapsed),
         })
     }
+}
+
+fn validate_token(token: u32) -> Result<()> {
+    if token >= VOCAB_SIZE {
+        bail!("token ID {token} is outside vocabulary size {VOCAB_SIZE}");
+    }
+    Ok(())
+}
+
+fn validate_state_layout(
+    layer_kinds: impl ExactSizeIterator<Item = AttentionKind>,
+    state: &GenerationState,
+) -> Result<()> {
+    if state.layers.len() != layer_kinds.len() {
+        bail!(
+            "generation state has {} layers; expected {}",
+            state.layers.len(),
+            layer_kinds.len()
+        );
+    }
+    let position = state.position;
+    for (kind, layer_state) in layer_kinds.zip(&state.layers) {
+        if kind != layer_state.kind() {
+            bail!("layer attention and generation state types do not match");
+        }
+        if let LayerState::Mla(state) = layer_state {
+            if state.len() as usize != position {
+                bail!("MLA history length does not match generation position");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn chunk_ranges(
+    token_count: usize,
+    chunk_size: usize,
+) -> Result<impl Iterator<Item = std::ops::Range<usize>>> {
+    if chunk_size == 0 {
+        bail!("prefill chunk size must be greater than zero");
+    }
+    Ok((0..token_count)
+        .step_by(chunk_size)
+        .map(move |start| start..start.saturating_add(chunk_size).min(token_count)))
+}
+
+fn evaluate_prefill_boundary(hidden: &Array, state: &GenerationState) -> Result<()> {
+    let mut arrays = vec![hidden];
+    for layer in &state.layers {
+        match layer {
+            LayerState::GatedDeltaNet(state) => {
+                arrays.push(&state.convolution_history);
+                arrays.push(&state.recurrent_state);
+            }
+            LayerState::Mla(state) => {
+                arrays.push(&state.keys);
+                arrays.push(&state.values);
+                arrays.push(&state.index_keys);
+                if let Some(indices) = &state.last_selected_indices {
+                    arrays.push(indices);
+                }
+            }
+        }
+    }
+    transforms::eval(arrays)?;
+    Ok(())
 }
 
 fn attention_kind_from(attention: &Attention) -> AttentionKind {
@@ -524,8 +644,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn generation_state_preserves_layer_types_and_position() {
+    fn test_generation_state() -> GenerationState {
         let gdn = GatedDeltaNetShape::new(2, 1, 2, 2);
         let mla = MlaConfig {
             hidden_size: 2,
@@ -548,7 +667,12 @@ mod tests {
                 AttentionKind::Mla => LayerState::Mla(MlaState::new(&mla).unwrap()),
             })
             .collect::<Vec<_>>();
-        let mut state = GenerationState::new(layers);
+        GenerationState::new(layers)
+    }
+
+    #[test]
+    fn generation_state_preserves_layer_types_and_position() {
+        let mut state = test_generation_state();
 
         assert_eq!(state.position(), 0);
         assert_eq!(state.layers().len(), NUM_LAYERS);
@@ -560,5 +684,59 @@ mod tests {
         }
         state.position = 7;
         assert_eq!(state.position(), 7);
+    }
+
+    #[test]
+    fn prefill_chunk_ranges_cover_partitions_without_gaps_or_overlap() {
+        for (tokens, size, expected) in [
+            (1, 1, vec![0..1]),
+            (7, 3, vec![0..3, 3..6, 6..7]),
+            (8, 4, vec![0..4, 4..8]),
+            (8, 256, vec![0..8]),
+            (0, 32, vec![]),
+        ] {
+            let ranges = chunk_ranges(tokens, size).unwrap().collect::<Vec<_>>();
+            assert_eq!(ranges, expected, "tokens={tokens}, chunk_size={size}");
+        }
+        assert_eq!(
+            chunk_ranges(128, 1).unwrap().count(),
+            128,
+            "one-token chunks must cover the entire prompt"
+        );
+        assert_eq!(
+            chunk_ranges(128, 32).unwrap().collect::<Vec<_>>(),
+            vec![0..32, 32..64, 64..96, 96..128]
+        );
+        assert!(chunk_ranges(1, 0).is_err());
+    }
+
+    #[test]
+    fn state_layout_validation_rejects_missing_mismatched_and_misaligned_layers() {
+        let state = test_generation_state();
+        assert!(
+            validate_state_layout((0..NUM_LAYERS).map(attention_kind), &state).is_ok(),
+            "the standard layer layout must be accepted"
+        );
+
+        let mut missing = test_generation_state();
+        missing.layers.pop();
+        let error = validate_state_layout((0..NUM_LAYERS).map(attention_kind), &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("generation state has 31 layers"), "{error}");
+
+        let mut mismatched = test_generation_state();
+        mismatched.layers.swap(0, 3);
+        let error = validate_state_layout((0..NUM_LAYERS).map(attention_kind), &mismatched)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("state types do not match"), "{error}");
+
+        let mut misaligned = test_generation_state();
+        misaligned.position = 1;
+        let error = validate_state_layout((0..NUM_LAYERS).map(attention_kind), &misaligned)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("MLA history length"), "{error}");
     }
 }

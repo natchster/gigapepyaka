@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use giga_engine::{
-    engine::{DEFAULT_EOS_TOKEN_ID, GigaChat4},
+    engine::{DEFAULT_EOS_TOKEN_ID, DEFAULT_PREFILL_CHUNK_SIZE, GigaChat4},
     model::ModelPackage,
     moe::MoeBackend,
     tokenizer::{DEFAULT_REASONING, LocalTokenizer},
@@ -63,6 +63,9 @@ enum Command {
         /// Maximum number of greedy output tokens.
         #[arg(long, default_value_t = 24)]
         max_tokens: usize,
+        /// Number of prompt tokens evaluated per prefill chunk; must be positive.
+        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE, value_parser = parse_prefill_chunk_size)]
+        prefill_chunk_size: usize,
         /// End-of-sequence token ID. EOS itself is not included in output_ids.
         #[arg(long, default_value_t = DEFAULT_EOS_TOKEN_ID)]
         eos_token_id: u32,
@@ -70,6 +73,16 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         moe_backend: MoeBackendArg,
     },
+}
+
+fn parse_prefill_chunk_size(value: &str) -> std::result::Result<usize, String> {
+    let size = value
+        .parse::<usize>()
+        .map_err(|_| "prefill chunk size must be a positive integer".to_owned())?;
+    if size == 0 {
+        return Err("prefill chunk size must be greater than zero".to_owned());
+    }
+    Ok(size)
 }
 
 fn main() -> Result<()> {
@@ -85,6 +98,7 @@ fn main() -> Result<()> {
             prompt_ids,
             reasoning,
             max_tokens,
+            prefill_chunk_size,
             eos_token_id,
             moe_backend,
         } => {
@@ -102,7 +116,12 @@ fn main() -> Result<()> {
                 _ => unreachable!("clap requires exactly one prompt input"),
             };
             let mut result = model
-                .generate(&prompt_ids, max_tokens, eos_token_id)
+                .generate_with_prefill_chunk_size(
+                    &prompt_ids,
+                    max_tokens,
+                    eos_token_id,
+                    prefill_chunk_size,
+                )
                 .context("generation failed")?;
             result.output_text = Some(
                 tokenizer
@@ -195,6 +214,62 @@ mod tests {
             unreachable!()
         };
         assert!(matches!(moe_backend, MoeBackendArg::Legacy));
+    }
+
+    #[test]
+    fn prefill_chunk_size_defaults_to_256_and_rejects_zero() {
+        let default = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+        ])
+        .unwrap();
+        let Command::Generate {
+            prefill_chunk_size, ..
+        } = default.command
+        else {
+            unreachable!()
+        };
+        assert_eq!(prefill_chunk_size, DEFAULT_PREFILL_CHUNK_SIZE);
+
+        let custom = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+            "--prefill-chunk-size",
+            "1",
+        ])
+        .unwrap();
+        let Command::Generate {
+            prefill_chunk_size, ..
+        } = custom.command
+        else {
+            unreachable!()
+        };
+        assert_eq!(prefill_chunk_size, 1);
+
+        for invalid in ["0", "-1", "not-a-number"] {
+            assert!(
+                Cli::try_parse_from([
+                    "giga",
+                    "generate",
+                    "--model-dir",
+                    "model",
+                    "--prompt",
+                    "hello",
+                    "--prefill-chunk-size",
+                    invalid,
+                ])
+                .is_err(),
+                "invalid chunk size {invalid:?} must be rejected"
+            );
+        }
     }
 
     #[test]
