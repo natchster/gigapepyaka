@@ -181,9 +181,9 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 
 ### 6. Splash-like local product and release qualification
 
-- Explicit `--model /path/to/local/model` configuration and no automatic downloads.
-- Local streaming/non-streaming HTTP API with OpenAI-compatible chat primitives where practical.
-- Instant/reasoning selection and GCML tool-call parsing.
+- Explicit local-only launch compatible with current Splash syntax: `giga serve --model local/gigachat --model-dir /absolute/path/to/GigaChat4-37B-A4B-MLX-Q8 --host 127.0.0.1 --port 8000`. `--model` is only the logical API ID; `--model-dir` selects files and never contacts the Hub. `inspect`/`generate` may accept the same `--model-dir` option directly.
+- Local `GET /health`, `GET /ready`, `GET /v1/models`, `GET /v1/models/{id}`, and streaming/non-streaming `POST /v1/chat/completions` first; add `POST /v1/messages` for Anthropic compatibility after chat works.
+- Instant/reasoning selection and GCML tool-call parsing, with separate OpenAI `reasoning_content` and Anthropic `thinking` blocks. Invalid or undeclared tool calls fall back to text rather than failing the HTTP request.
 - Cancellation, OOM handling, observability, prefix-cache controls, and local benchmark commands.
 - Continuous batching only after single-stream parity.
 - Reproducible native packaging, sanitizers, numerical/performance CI, and published raw benchmark metadata.
