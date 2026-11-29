@@ -234,16 +234,37 @@ impl GigaChat4 {
         self.output_logits(&hidden)
     }
 
+    fn forward_token_for_greedy(
+        &self,
+        token: &Array,
+        state: &mut GenerationState,
+    ) -> Result<Array> {
+        let hidden = self.forward_hidden_token_array(token, state)?;
+        self.uncapped_output_logits(&hidden)
+    }
+
     fn output_logits(&self, hidden: &Array) -> Result<Array> {
-        let logits = self.lm_head.forward(&self.final_norm.forward(hidden)?)?;
+        let logits = self.uncapped_output_logits(hidden)?;
         Ok(soft_cap_logits(&logits)?)
+    }
+
+    fn uncapped_output_logits(&self, hidden: &Array) -> Result<Array> {
+        Ok(self.lm_head.forward(&self.final_norm.forward(hidden)?)?)
     }
 
     fn forward_hidden_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
         validate_token(token)?;
+        self.forward_hidden_token_array(&Array::from_slice(&[token], &[1]), state)
+    }
+
+    fn forward_hidden_token_array(
+        &self,
+        token: &Array,
+        state: &mut GenerationState,
+    ) -> Result<Array> {
         self.validate_state(state)?;
 
-        let index = Array::from_slice(&[token], &[1]);
+        let index = token.reshape(&[1])?;
         let mut x = self
             .embeddings
             .take_axis(&index, 0)?
@@ -353,27 +374,34 @@ impl GigaChat4 {
     ) -> Result<GenerationResult> {
         let mut state = self.initial_state()?;
         let prefill_start = Instant::now();
-        let mut logits =
-            self.prefill_with_chunk_size(prompt_ids, &mut state, prefill_chunk_size)?;
-        let mut next = greedy(&logits)?;
+        let logits = self.prefill_with_chunk_size(prompt_ids, &mut state, prefill_chunk_size)?;
+        let mut candidate = greedy_candidate(&logits, false)?;
+        candidate.evaluate()?;
         let prefill_elapsed = prefill_start.elapsed();
 
         let decode_start = Instant::now();
         let mut output_ids = Vec::with_capacity(max_tokens);
         let mut stopped_on_eos = false;
         while output_ids.len() < max_tokens {
+            let following = if output_ids.len() + 1 < max_tokens {
+                let logits = self.forward_token_for_greedy(&candidate.token, &mut state)?;
+                let following = greedy_candidate(&logits, true)?;
+                transforms::async_eval([&following.valid, &following.token])?;
+                Some(following)
+            } else {
+                None
+            };
+            let next = candidate.read()?;
             if next == eos_token_id {
                 stopped_on_eos = true;
                 break;
             }
             output_ids.push(next);
             on_token(next)?;
-            if output_ids.len() == max_tokens {
+            let Some(following) = following else {
                 break;
-            }
-            logits = self.forward_token(next, &mut state)?;
-            logits.eval()?;
-            next = greedy(&logits)?;
+            };
+            candidate = following;
         }
         let decode_elapsed = decode_start.elapsed();
         let output_len = output_ids.len();
@@ -466,11 +494,44 @@ fn seconds(duration: Duration) -> f64 {
     duration.as_secs_f64().max(f64::EPSILON)
 }
 
-fn greedy(logits: &Array) -> Result<u32> {
-    if !ops::all(logits.is_finite()?, None)?.item_exact::<bool>() {
-        bail!("non-finite logits");
+struct GreedyCandidate {
+    valid: Array,
+    token: Array,
+}
+
+impl GreedyCandidate {
+    fn evaluate(&self) -> Result<()> {
+        transforms::eval([&self.valid, &self.token])?;
+        Ok(())
     }
-    Ok(ops::indexing::argmax(logits, None)?.item_exact::<u32>())
+
+    fn read(&self) -> Result<u32> {
+        self.evaluate()?;
+        if !self.valid.item_exact::<bool>() {
+            bail!("non-finite logits");
+        }
+        Ok(self.token.item_exact::<u32>())
+    }
+}
+
+fn greedy_candidate(logits: &Array, uncapped: bool) -> Result<GreedyCandidate> {
+    let valid = if uncapped {
+        ops::all(logits.is_nan()?.logical_not()?, None)?
+    } else {
+        ops::all(logits.is_finite()?, None)?
+    };
+    let token = ops::indexing::argmax(logits, None)?;
+    Ok(GreedyCandidate { valid, token })
+}
+
+#[cfg(test)]
+fn greedy(logits: &Array) -> Result<u32> {
+    greedy_candidate(logits, false)?.read()
+}
+
+#[cfg(test)]
+fn greedy_uncapped(logits: &Array) -> Result<u32> {
+    greedy_candidate(logits, true)?.read()
 }
 
 #[derive(Debug)]
@@ -598,6 +659,31 @@ mod tests {
             .map(bf16::from_f32)
             .collect::<Vec<_>>();
         Array::from_slice(&values, shape)
+    }
+
+    #[test]
+    fn greedy_joint_evaluation_selects_argmax_and_rejects_nonfinite_logits() {
+        let logits = Array::from_slice(&[0.5_f32, 3.0, -1.0, 2.0], &[4]);
+        assert_eq!(greedy(&logits).unwrap(), 1);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let logits = Array::from_slice(&[0.5_f32, value, -1.0], &[3]);
+            assert!(greedy(&logits).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn uncapped_greedy_matches_monotonic_soft_cap_including_infinities_and_ties() {
+        for values in [
+            vec![-2.0, -2.0, 1.0, 0.0],
+            vec![f32::NEG_INFINITY, -1000.0, 30.0, f32::INFINITY],
+            vec![1000.0, 30.0, 1000.0, -30.0],
+        ] {
+            let logits = Array::from_slice(&values, &[values.len() as i32]);
+            let expected = greedy(&soft_cap_logits(&logits).unwrap()).unwrap();
+            assert_eq!(greedy_uncapped(&logits).unwrap(), expected);
+        }
+        let logits = Array::from_slice(&[0.0_f32, f32::NAN, 1.0], &[3]);
+        assert!(greedy_uncapped(&logits).is_err());
     }
 
     #[test]

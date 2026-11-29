@@ -31,11 +31,11 @@ Sources: <https://huggingface.co/ai-sage/GigaChat4-37B-A4B>, <https://giga.chat/
 
 ### Measured baseline
 
-Stable real-chat ordinary decode is 27.24 tok/s and 36.72 ms/token. The best matched public Qwen3-Coder-30B-A3B Q8 result on M4 Pro/64 GB is 53.7 decode tok/s and 779.2 prefill tok/s at 1K context: <https://omlx.ai/benchmarks/performance/jdinbjhr>.
+The historical stable real-chat ordinary decode measurement is 27.24 tok/s and 36.72 ms/token. The best matched public Qwen3-Coder-30B-A3B Q8 result on M4 Pro/64 GB is 53.7 decode tok/s and 779.2 prefill tok/s at 1K context: <https://omlx.ai/benchmarks/performance/jdinbjhr>.
 
 Parity therefore requires 18.62 ms/token. Approximately 3.64 GB of active linear weights per token implies 195 GB/s at that target before state/cache traffic, around 72% of the M4 Pro's theoretical 273 GB/s bandwidth. This is ambitious and requires measurement at every step.
 
-The repeated 64-token instant-prompt round-trip harness (one warmup, three samples) measured 34.263 decode tok/s mean, 29.190 ms TPOT, 0.189259 s TTFT, and 31.513 round-trip output tok/s on the M4 Pro/64 GB, with one unique golden output hash. This exact-prompt result supplements rather than replaces the stable real-chat baseline or controlled cross-implementation comparisons.
+The current repeated 64-token instant-prompt round-trip harness (one warmup, three samples) measured 43.503 decode tok/s mean, 22.987 ms TPOT, 0.176838 s TTFT, and 39.321 round-trip output tok/s on the M4 Pro/64 GB, with one unique golden output hash. Clean `6ca3b41` measured 35.460 tok/s and 1.960381 s round trip under the same settings, so the retained series improves decode by 22.7%. The >=54 tok/s target remains unmet. This exact-prompt result supplements rather than replaces the stable real-chat baseline or controlled cross-implementation comparisons.
 
 ### Current bottlenecks
 
@@ -43,7 +43,8 @@ The repeated 64-token instant-prompt round-trip harness (one warmup, three sampl
 - Each token invokes approximately 945 Q8 and 353 BF16 matrix operations. MoE alone accounts for 837 Q8 calls.
 - Prompt processing calls the one-token model path for every token, including the full LM head at each position.
 - MLA caches concatenate the full K/V/index history on every token, causing quadratic copying over a sequence.
-- DeltaNet performs multiple separate passes over FP32 recurrent state.
+- DeltaNet performs multiple separate passes over FP32 recurrent state. The existing experimental fused kernel is not default because it changes the golden output and has only a small measured benefit.
+- One-step-ahead asynchronous decode now overlaps graph construction/output handling, but 22.987 ms TPOT remains above the 18.52 ms parity budget. Grouped Q8 projection execution and recurrent/attention tensor evaluation are still first-order costs.
 - Current MLA storage uses about 165888 bytes/token across eight layers, approximately 174 GB at 1M tokens.
 - Existing NextN performs additional work and shows no demonstrated net speedup despite 75% acceptance on one prompt.
 - Local output comparisons establish self-agreement, not official-model correctness. Router epsilon, indexer normalization, tie ordering, and reduction order need reference tests.
@@ -81,8 +82,8 @@ Qualify ordinary, non-speculative decode before speculative modes.
 
 | Metric | Current | Public Qwen reference | Target |
 |---|---:|---:|---:|
-| Ordinary decode | 27.24 tok/s | 53.7 tok/s at 1K | >=54 tok/s |
-| TPOT | 36.72 ms | 18.62 ms | <=18.6 ms |
+| Ordinary decode | 43.50 tok/s, 64-token instant prompt | 53.7 tok/s at 1K | >=54 tok/s |
+| TPOT | 22.99 ms, same prompt | 18.62 ms | <=18.6 ms |
 | 1K prefill | No clean measurement | 779.2 tok/s | >=780 tok/s |
 | 1K TTFT | No clean measurement | ~1.3 s implied by PP | <=1.35 s |
 | 4K decode | No clean measurement | 45.3 tok/s | >=45 tok/s |
@@ -145,10 +146,10 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 ### 2. Ordinary decode optimization
 
 - Remove routing and token readbacks; keep IDs, weights, and greedy tokens on device.
-- Submit one decode step ahead with asynchronous evaluation.
+- One-step-ahead asynchronous evaluation is implemented; profile further overlap of independent MLA/indexer work.
 - Repack aligned expert-major arrays and benchmark `gather_qmm` against separate Q8 GEMV.
-- Fuse gate/up, clipped SwiGLU, down projection, route weighting, and reduction where profitable.
-- Add shape-specialized Q8 GEMV, fused GatedNorm/residual, and fused FP32 DeltaNet kernels.
+- Reusable compiled clipped SwiGLU is implemented; fuse down projection, route weighting, and reduction only where profitable.
+- Dense GatedNorm is compiled once per thread; custom whole-norm and residual fusion measured slower. Add shape-specialized Q8 GEMV and a numerically exact fused FP32 DeltaNet kernel.
 - Preallocate short-context MLA caches and eliminate history concatenation.
 - Escalate to direct Metal if MLX dispatch remains a first-order cost.
 - Exit: >=54 ordinary tok/s, no speculation, correct output, <=5% CV, and no per-layer routing readback.

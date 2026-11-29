@@ -1,5 +1,5 @@
 use mlx_rs::{
-    Array, Dtype, array,
+    Array, Dtype,
     error::{Exception, Result},
     nn,
     ops::{
@@ -9,7 +9,7 @@ use mlx_rs::{
     transforms,
 };
 
-use crate::ops::{Linear, MLP_CLIP, Mlp};
+use crate::ops::{Linear, Mlp, clipped_swiglu};
 
 pub const EXPERTS_PER_TOKEN: usize = 8;
 pub const ROUTED_SCALING_FACTOR: f32 = 2.5;
@@ -223,19 +223,11 @@ impl GroupedExperts {
             .gate_proj
             .gather(&input, ids, Some(&self.zero_index))?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
-        let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
         let up = self
             .up_proj
             .gather(&input, ids, Some(&self.zero_index))?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
-        let up = ops::clip(
-            up,
-            (
-                array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-            ),
-        )?;
-        let hidden = nn::silu(gate)?.multiply(up)?;
+        let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
         self.down_proj
             .gather(&hidden, ids, None)?
@@ -253,19 +245,11 @@ impl GroupedExperts {
             .gate_proj
             .gather(&input, &ids, Some(&lhs_indices))?
             .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?;
-        let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
         let up = self
             .up_proj
             .gather(&input, &ids, Some(&lhs_indices))?
             .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?;
-        let up = ops::clip(
-            up,
-            (
-                array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-            ),
-        )?;
-        let hidden = nn::silu(gate)?.multiply(up)?;
+        let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[slots, 1, -1])?;
         self.down_proj
             .gather(&hidden, &ids, None)?
@@ -277,16 +261,8 @@ impl GroupedExperts {
             .iter()
             .map(|&id| {
                 let gate = self.gate_proj.forward_one(x, id)?;
-                let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
-                let up = ops::clip(
-                    self.up_proj.forward_one(x, id)?,
-                    (
-                        array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                        array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                    ),
-                )?;
-                self.down_proj
-                    .forward_one(&nn::silu(gate)?.multiply(up)?, id)
+                let up = self.up_proj.forward_one(x, id)?;
+                self.down_proj.forward_one(&clipped_swiglu(&gate, &up)?, id)
             })
             .collect::<Result<Vec<_>>>()?;
         ops::stack(&outputs, 0)

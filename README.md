@@ -170,31 +170,27 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test --release --
 
 The suite covers local package validation, malformed SafeTensors, packed Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, Unicode tokenizer text round-trips, multi-turn chat templates, synthetic hardware compatibility profiles, benchmark aggregation/HTTP parsing, and end-to-end output comparisons. Some tokenizer/integration fixtures require the local model; set `GIGACHAT_MODEL_DIR` if it is stored elsewhere.
 
-## Current benchmark against the original Python implementation
+## Current local benchmark
 
-The new round-trip harness was run on the physically verified M4 Pro/64 GB, macOS 27.0, grouped Q8 backend, 256-token prefill chunks, the instant Russian prompt (19 tokens), 64 output tokens, and EOS disabled. Model load took 8.220872 s. After one warmup, three measured rounds produced these min/mean/max results:
+The current engine and its clean `6ca3b41` baseline were measured separately on the physically verified M4 Pro/64 GB, macOS 27.0, AC power, grouped Q8 backend, 256-token prefill chunks, the instant Russian prompt (19 tokens), 64 output tokens, and EOS disabled. Each process used one warmup and three samples. No thermal warnings were recorded; heavily contended exploratory runs were excluded rather than reported as performance results.
 
-| Metric | Min | Mean | Max |
-|---|---:|---:|---:|
-| TTFT / prefill, s | 0.186144 | 0.189259 | 0.191977 |
-| Decode, tok/s | 33.730363 | 34.263230 | 34.640001 |
-| Decode TPOT, ms | 28.868 | 29.190 | 29.647 |
-| Full local round-trip, s | 2.008048 | 2.031125 | 2.060344 |
-| Round-trip output, tok/s | 31.062780 | 31.513245 | 31.871743 |
+| Metric | Baseline mean | Current min | Current mean | Current max |
+|---|---:|---:|---:|---:|
+| TTFT / prefill, s | 0.181157 | 0.176635 | 0.176838 | 0.177242 |
+| Decode, tok/s | 35.460355 | 43.455437 | 43.502733 | 43.530299 |
+| Decode TPOT, ms | 28.201 | 22.973 | 22.987 | 23.012 |
+| Full local round-trip, s | 1.960381 | 1.626406 | 1.627642 | 1.629031 |
+| Round-trip output, tok/s | 32.646798 | 39.287151 | 39.320707 | 39.350570 |
 
-Mean template rendering, tokenization, and final detokenization were 0.000069 s, 0.000064 s, and 0.000030 s respectively. The warmup and all samples produced identical token IDs with SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. This establishes exact repeatability for this prompt, not universal numerical stability or a controlled cross-implementation comparison. Power, thermal, and detailed background-load state were not captured.
+Current model load took 8.373583 s. Mean template rendering, tokenization, and final detokenization were 0.000074 s, 0.000064 s, and 0.000042 s respectively. The warmup and all samples produced identical token IDs with little-endian-`u32` SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. Early-EOS generation separately returned `[9375,10383,2356,3712,783,21900,16]` with `stopped_on_eos: true`.
 
-Earlier local spot checks used the same Q8 model, prompt, output length, greedy decoding, and little-endian-`u32` hash. All implementations produced the same output IDs.
+This is a 22.7% decode improvement over `6ca3b41`, but the >=54 tok/s target is not achieved. The retained changes cache MLX-compiled SiLU, compile dense GatedNorm and Q8 MLP graphs once per inference thread, compile grouped clipped SwiGLU, jointly evaluate greedy validation/argmax, skip the monotonic soft cap during decode selection, and submit one decode step ahead asynchronously. Grouped MoE and chunked prefill behavior remain intact. Custom GatedNorm Metal fusion, extra residual/GDN fusion, fast MLA attention, shared RoPE tables, and router preconversion were not retained because they were slower or changed the golden output.
 
-| Implementation | Run conditions | Prefill, s | Decode tok/s |
-|---|---|---:|---:|
-| Original lesa80 Python | Cold/first run | 3.074 | 11.94 |
-| Original lesa80 Python | Warm/second run in the same process | 0.793 | 25.43 |
-| Gigapepyaka Rust, grouped Q8 | Latest fixed-length spot check | 8.167 | 34.82 |
+The local artifacts were pinned by SHA-256: config `2c1afd344313d1517a198ac92190270fc0314cf246f6cb4ed9268c9fef9fb774`, weight index `77afa5df0f6b0b9d8a04985e1ee466c4c93e6bf9aa6fa71d4c0b751fa927303d`, per-shard weight-hash manifest `dc5b9137689161af8f6a376fc235fae75c59a51af1598e8490cd6a663c9780c3`, tokenizer `359786e8a6ef4574d560d34c870ebb129120a0353b4ddd3960c36a50808d72f3`, and chat template `3446d26c36c28cc5af809c109d9764669c381c63ab5d84acafb55702ce65c5ef`.
 
-These are diagnostic spot checks, not a controlled performance certification. Rust prefill includes shape-dependent kernel setup/JIT effects, the implementations were not run in a fully quiet interleaved harness for this table, and substantial system contention has been observed. Do not claim Qwen parity or universal prefill speedups from these numbers. The grouped Rust result did demonstrate exact output agreement and a clear decode improvement over the original Python checks.
+These are exact-prompt local measurements, not universal numerical stability, a controlled Python comparison, or proof of Qwen parity. Full output IDs and per-sample metrics are emitted by `giga bench --output ...`.
 
-**Maintenance note for agents:** update this benchmark section after every performance-affecting change. Use identical prompt IDs, output lengths, model artifacts, and metric definitions on both sides; report warm-up, cache, load, and power conditions; and replace these spot checks with interleaved repeated results when a reliable harness is available.
+**Maintenance note for agents:** update this benchmark section after every performance-affecting change. Use identical prompt IDs, output lengths, model artifacts, and metric definitions on both sides; report warm-up, cache, load, and power conditions; and use interleaved repeated results when a reliable harness is available.
 
 ## Project status and performance
 

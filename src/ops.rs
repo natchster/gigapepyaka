@@ -1,14 +1,63 @@
+use std::cell::RefCell;
+
 use mlx_rs::{
     Array, Dtype, array,
     error::Result,
     fast, nn,
     ops::{self, QuantizationMode, QuantizedMatmulOptions},
+    transforms,
 };
 
 pub const RMS_EPSILON: f32 = 1e-6;
 pub const LOGIT_SOFT_CAP: f32 = 30.0;
 pub const MLP_CLIP: f32 = 10.0;
 pub const YARN_FREQUENCY_COUNT: i32 = 32;
+
+pub fn clipped_swiglu(gate: &Array, up: &Array) -> Result<Array> {
+    thread_local! {
+        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+            const { RefCell::new(None) };
+    }
+    COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let compiled = compiled.get_or_insert_with(|| {
+            Box::new(transforms::compile::compile(
+                |args: &[Array]| {
+                    let gate = ops::minimum(&args[0], array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
+                    let up = ops::clip(
+                        &args[1],
+                        (
+                            array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                            array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                        ),
+                    )?;
+                    let hidden = gate.multiply(nn::sigmoid(&gate)?)?.multiply(up)?;
+                    Ok(vec![hidden])
+                },
+                true,
+            ))
+        });
+        let args = [gate.clone(), up.clone()];
+        Ok(compiled(&args)?.remove(0))
+    })
+}
+
+pub fn silu(x: &Array) -> Result<Array> {
+    thread_local! {
+        static COMPILED: RefCell<Option<Box<dyn FnMut(&Array) -> Result<Array>>>> =
+            const { RefCell::new(None) };
+    }
+    COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let compiled = compiled.get_or_insert_with(|| {
+            Box::new(transforms::compile::compile(
+                |x: &Array| x.multiply(nn::sigmoid(x)?),
+                true,
+            ))
+        });
+        compiled(x)
+    })
+}
 
 /// A bias-free projection with weights stored as `[output, input]`.
 #[derive(Debug, Clone)]
@@ -57,15 +106,65 @@ pub struct GatedNorm {
 
 impl GatedNorm {
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        if let (
+            Linear::Dense { weight: up_weight },
+            Linear::Dense {
+                weight: down_weight,
+            },
+        ) = (&self.gate_up_projection, &self.gate_down_projection)
+        {
+            return compiled_gated_norm(x, &self.weight, up_weight, down_weight);
+        }
+        self.forward_uncompiled(x)
+    }
+
+    fn forward_uncompiled(&self, x: &Array) -> Result<Array> {
         let normalized = fast::rms_norm(x, Some(&self.weight), RMS_EPSILON)?;
         let hidden = self.gate_up_projection.forward(&normalized)?;
         let gate = self
             .gate_down_projection
-            .forward(&nn::silu(hidden)?)?
+            .forward(&silu(&hidden)?)?
             .as_dtype(Dtype::Float32)?;
         let gate = nn::sigmoid(gate)?.as_dtype(Dtype::Bfloat16)?;
         (&normalized * array!(2.0).as_dtype(Dtype::Bfloat16)?).multiply(gate)
     }
+}
+
+fn compiled_gated_norm(
+    x: &Array,
+    norm_weight: &Array,
+    up_weight: &Array,
+    down_weight: &Array,
+) -> Result<Array> {
+    thread_local! {
+        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+            const { RefCell::new(None) };
+    }
+    COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let compiled = compiled.get_or_insert_with(|| {
+            Box::new(transforms::compile::compile(
+                |args: &[Array]| Ok(vec![gated_norm_graph(args)?]),
+                true,
+            ))
+        });
+        let args = [
+            x.clone(),
+            norm_weight.clone(),
+            up_weight.clone(),
+            down_weight.clone(),
+        ];
+        Ok(compiled(&args)?.remove(0))
+    })
+}
+
+fn gated_norm_graph(args: &[Array]) -> Result<Array> {
+    let normalized = fast::rms_norm(&args[0], Some(&args[1]), RMS_EPSILON)?;
+    let hidden = normalized.matmul(args[2].t())?;
+    let hidden = hidden.multiply(nn::sigmoid(&hidden)?)?;
+    let gate = hidden.matmul(args[3].t())?.as_dtype(Dtype::Float32)?;
+    let gate = nn::sigmoid(gate)?.as_dtype(Dtype::Bfloat16)?;
+    (&normalized * array!(2.0).as_dtype(Dtype::Bfloat16)?).multiply(gate)
 }
 
 /// GigaChat's clipped SwiGLU feed-forward network.
@@ -78,6 +177,20 @@ pub struct Mlp {
 
 impl Mlp {
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        if matches!(
+            (&self.gate_proj, &self.up_proj, &self.down_proj),
+            (
+                Linear::AffineQ8 { .. },
+                Linear::AffineQ8 { .. },
+                Linear::AffineQ8 { .. }
+            )
+        ) {
+            return compiled_mlp_q8(x, &self.gate_proj, &self.up_proj, &self.down_proj);
+        }
+        self.forward_uncompiled(x)
+    }
+
+    fn forward_uncompiled(&self, x: &Array) -> Result<Array> {
         let gate = self.gate_proj.forward(x)?;
         let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
         let up = ops::clip(
@@ -87,8 +200,57 @@ impl Mlp {
                 array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
             ),
         )?;
-        self.down_proj.forward(&nn::silu(gate)?.multiply(up)?)
+        self.down_proj.forward(&silu(&gate)?.multiply(up)?)
     }
+}
+
+fn compiled_mlp_q8(x: &Array, gate: &Linear, up: &Linear, down: &Linear) -> Result<Array> {
+    thread_local! {
+        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+            const { RefCell::new(None) };
+    }
+    COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let compiled = compiled.get_or_insert_with(|| {
+            Box::new(transforms::compile::compile(
+                |args: &[Array]| {
+                    let linear = |offset: usize| Linear::AffineQ8 {
+                        weight: args[offset].clone(),
+                        scales: args[offset + 1].clone(),
+                        biases: args[offset + 2].clone(),
+                    };
+                    let gate_proj = linear(1);
+                    let up_proj = linear(4);
+                    let down_proj = linear(7);
+                    let gate = gate_proj.forward(&args[0])?;
+                    let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
+                    let up = ops::clip(
+                        up_proj.forward(&args[0])?,
+                        (
+                            array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                            array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                        ),
+                    )?;
+                    let hidden = gate.multiply(nn::sigmoid(&gate)?)?.multiply(up)?;
+                    Ok(vec![down_proj.forward(&hidden)?])
+                },
+                true,
+            ))
+        });
+        let mut args = vec![x.clone()];
+        for linear in [gate, up, down] {
+            let Linear::AffineQ8 {
+                weight,
+                scales,
+                biases,
+            } = linear
+            else {
+                unreachable!()
+            };
+            args.extend([weight.clone(), scales.clone(), biases.clone()]);
+        }
+        Ok(compiled(&args)?.remove(0))
+    })
 }
 
 /// Applies the final `30 * tanh(logits / 30)` cap with an FP32 tanh and BF16 output.
@@ -290,6 +452,101 @@ mod tests {
     }
 
     #[test]
+    fn compiled_q8_mlp_matches_uncompiled_for_decode_and_prefill() {
+        let projection = |rows: usize, inputs: usize, offset: usize| {
+            let quantized = (0..rows * inputs)
+                .map(|index| ((index + offset) % 256) as u8)
+                .collect::<Vec<_>>();
+            let groups = inputs / 64;
+            let scales = (0..rows * groups)
+                .map(|index| 0.015625 * (1 + index % 4) as f32)
+                .collect::<Vec<_>>();
+            let biases = (0..rows * groups)
+                .map(|index| (index % 5) as f32 * 0.0625 - 0.125)
+                .collect::<Vec<_>>();
+            q8_linear(pack_q8(&quantized), &scales, &biases, rows as i32)
+        };
+        let mlp = Mlp {
+            gate_proj: projection(128, 64, 3),
+            up_proj: projection(128, 64, 67),
+            down_proj: projection(64, 128, 131),
+        };
+        let x_values = (0..128)
+            .map(|index| (index % 17) as f32 * 0.0625 - 0.5)
+            .collect::<Vec<_>>();
+        for shape in [vec![64], vec![2, 64]] {
+            let size = shape.iter().product::<i32>() as usize;
+            let x = bf16_array(&x_values[..size], &shape);
+
+            let output = mlp.forward(&x).unwrap();
+            let expected = mlp.forward_uncompiled(&x).unwrap();
+
+            assert_eq!(output.shape(), expected.shape());
+            assert_bf16_close(&output, &expected.to_vec_cast::<f32>().unwrap(), 4);
+            assert!(
+                output
+                    .to_vec_cast::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|x| x.is_finite())
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_clipped_swiglu_matches_reference_for_extremes_and_multiple_shapes() {
+        let gate = (0..16)
+            .map(|index| (index as f32 - 8.0) * 2.0)
+            .collect::<Vec<_>>();
+        let up = (0..16)
+            .map(|index| (8 - index) as f32 * 1.5)
+            .collect::<Vec<_>>();
+        for shape in [vec![16], vec![2, 8]] {
+            let output =
+                clipped_swiglu(&bf16_array(&gate, &shape), &bf16_array(&up, &shape)).unwrap();
+            let expected = gate
+                .iter()
+                .zip(&up)
+                .map(|(&gate, &up)| {
+                    let gate = round_bf16(gate).min(MLP_CLIP);
+                    let up = round_bf16(up).clamp(-MLP_CLIP, MLP_CLIP);
+                    round_bf16(reference_silu(gate) * up)
+                })
+                .collect::<Vec<_>>();
+            assert_bf16_close(&output, &expected, 2);
+            assert!(
+                output
+                    .to_vec_cast::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|x| x.is_finite())
+            );
+        }
+    }
+
+    #[test]
+    fn cached_silu_matches_reference_across_decode_and_prefill_shapes() {
+        let values = (0..64)
+            .map(|index| (index as f32 - 32.0) * 0.125)
+            .collect::<Vec<_>>();
+        for shape in [vec![16], vec![2, 16], vec![4, 8], vec![64]] {
+            let size = shape.iter().product::<i32>() as usize;
+            let input = bf16_array(&values[..size], &shape);
+
+            let output = silu(&input).unwrap();
+
+            let expected = input
+                .to_vec_cast::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(reference_silu)
+                .collect::<Vec<_>>();
+            assert_bf16_close(&output, &expected, 2);
+            assert!(expected.iter().all(|value| value.is_finite()));
+        }
+    }
+
+    #[test]
     fn gated_norm_matches_cpu_reference_including_gate_rank_and_casts() {
         const HIDDEN: usize = 4;
         const GATE_RANK: usize = 16;
@@ -307,9 +564,13 @@ mod tests {
             gate_down_projection: dense(&down_weights, &[HIDDEN as i32, GATE_RANK as i32]),
         };
 
-        let output = norm
-            .forward(&bf16_array(&x_values, &[2, HIDDEN as i32]))
-            .unwrap();
+        let input = bf16_array(&x_values, &[2, HIDDEN as i32]);
+        let output = norm.forward(&input).unwrap();
+        let fallback = norm.forward_uncompiled(&input).unwrap();
+        assert_eq!(
+            output.to_vec_cast::<f32>().unwrap(),
+            fallback.to_vec_cast::<f32>().unwrap()
+        );
 
         let mut expected = Vec::new();
         for x in x_values.chunks_exact(HIDDEN) {

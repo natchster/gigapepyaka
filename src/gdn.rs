@@ -6,7 +6,7 @@ use mlx_rs::{
     ops::{self, indexing::TryIndexOp},
 };
 
-use crate::ops::{Linear, RMS_EPSILON};
+use crate::ops::{Linear, RMS_EPSILON, silu};
 
 pub const GDN_CONV_KERNEL_SIZE: i32 = 4;
 
@@ -363,7 +363,7 @@ fn convolution_step(
     let taps = conv1d_weight
         .reshape(&[mixed_size, GDN_CONV_KERNEL_SIZE])?
         .t();
-    let conv = nn::silu(buffer.multiply(taps)?.sum_axis(0, false)?)?;
+    let conv = silu(&buffer.multiply(taps)?.sum_axis(0, false)?)?;
     let history = buffer.try_index(1..)?;
     Ok((conv, history))
 }
@@ -382,8 +382,8 @@ fn convolution_chunk(
     let windows = (0..tokens)
         .map(|token| buffer.try_index((token..token + GDN_CONV_KERNEL_SIZE, ..)))
         .collect::<Result<Vec<_>>>()?;
-    let conv = nn::silu(
-        ops::stack(&windows, 0)?
+    let conv = silu(
+        &ops::stack(&windows, 0)?
             .multiply(taps)?
             .sum_axis(1, false)?,
     )?;
