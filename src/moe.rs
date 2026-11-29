@@ -229,6 +229,32 @@ impl GroupedLinear {
             .map(Some)
     }
 
+    fn gather_tiled_swiglu(
+        &self,
+        other: &GroupedLinear,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fused =
+            *FUSED.get_or_init(|| std::env::var("GIGA_MOE_Q8_SWIGLU").as_deref() == Ok("fused"));
+        let rows = ids.shape()[0];
+        let experts = self.weight.shape()[0];
+        if !fused
+            || !tiled_q8_enabled()
+            || rows < experts * 8
+            || self.weight.shape() != other.weight.shape()
+            || self.scales.shape() != other.scales.shape()
+            || self.biases.shape() != other.biases.shape()
+        {
+            return Ok(None);
+        }
+        let tile_rows = tiled_tile_rows(rows, experts);
+        self.gather_tiled_swiglu_with_rows(other, x, ids, lhs_indices, tile_rows)
+            .map(Some)
+    }
+
     fn gather_tiled_with_rows(
         &self,
         x: &Array,
@@ -502,6 +528,688 @@ for (int begin_row = begin; begin_row < end; begin_row += BM) {
         Ok(kernel_outputs)
     }
 
+    fn gather_tiled_swiglu_with_rows(
+        &self,
+        other: &GroupedLinear,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        tile_rows: i32,
+    ) -> Result<Array> {
+        const BN: i32 = 64;
+        const THREADS: i32 = 256;
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        let rows = ids.shape()[0];
+        let gather_rows = lhs_indices.is_some();
+        let lhs_indices = lhs_indices.unwrap_or(ids);
+        let kernel = MetalKernel::new(
+            "giga_moe_sorted_q8_gate_up_swiglu_bn64",
+            &[
+                "x",
+                "gate_w",
+                "gate_scales",
+                "gate_biases",
+                "up_w",
+                "up_scales",
+                "up_biases",
+                "ids",
+                "lhs_indices",
+            ],
+            &["out"],
+            r#"
+// Tile structure adapted from motionbricks-mlx/model-rs gemm_mma (Apache-2.0).
+// Modifications Copyright 2026 The motionbricks-mlx Authors (see its NOTICE).
+// Original model Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, Apache-2.0.
+// MLX sigmoid expression from oxiglade/mlx-rs and oMLX (Apache-2.0).
+constexpr int BN = 64;
+constexpr int BK = 32;
+constexpr int WM = 2;
+constexpr int WN = 4;
+constexpr int NT = WM * WN * 32;
+constexpr int TM = BM / (8 * WM);
+constexpr int TN = BN / (8 * WN);
+constexpr int LDS = BK + 8;
+constexpr int SA = BM * BK / 4 / NT;
+constexpr int SB = BN * BK / 4 / NT;
+threadgroup bfloat As[BM * LDS];
+threadgroup bfloat GateBs[BN * LDS];
+threadgroup bfloat UpBs[BN * LDS];
+threadgroup int bounds[2];
+const uint tid = thread_index_in_threadgroup;
+const int expert = threadgroup_position_in_grid.y;
+if (tid == 0) {
+    int low = 0;
+    int high = M;
+    while (low < high) {
+        int middle = (low + high) / 2;
+        if (int(ids[middle]) < expert) low = middle + 1;
+        else high = middle;
+    }
+    bounds[0] = low;
+    high = M;
+    while (low < high) {
+        int middle = (low + high) / 2;
+        if (int(ids[middle]) <= expert) low = middle + 1;
+        else high = middle;
+    }
+    bounds[1] = low;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int begin = bounds[0];
+const int end = bounds[1];
+if (begin == end) return;
+const int n0 = threadgroup_position_in_grid.x * BN;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const short qid = short(lane) / 4;
+const short fm = (qid & 4) + ((short(lane) / 2) % 4);
+const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
+const short tm = 8 * (short(sg) / WN);
+const short tn = 8 * (short(sg) % WN);
+int a_r[SA], a_c[SA], b_r[SB], b_c[SB];
+device const uint* gate_bq_src[SB];
+device const uint* up_bq_src[SB];
+size_t weight_rows[SB];
+bool b_valid[SB];
+#pragma clang loop unroll(full)
+for (int s = 0; s < SA; ++s) {
+    int i = tid + s * NT;
+    a_r[s] = i / (BK / 4);
+    a_c[s] = (i % (BK / 4)) * 4;
+}
+#pragma clang loop unroll(full)
+for (int s = 0; s < SB; ++s) {
+    int i = tid + s * NT;
+    b_r[s] = i / (BK / 4);
+    b_c[s] = (i % (BK / 4)) * 4;
+    b_valid[s] = n0 + b_r[s] < N;
+    int row = min(n0 + b_r[s], N - 1);
+    size_t weight_row = size_t(expert) * N + row;
+    weight_rows[s] = weight_row;
+    gate_bq_src[s] = gate_w + weight_row * (K / 4) + b_c[s] / 4;
+    up_bq_src[s] = up_w + weight_row * (K / 4) + b_c[s] / 4;
+}
+const threadgroup bfloat* a_base = As + (tm + fm) * LDS + fn;
+const threadgroup bfloat* gate_b_base = GateBs + (tn + fn) * LDS + fm;
+const threadgroup bfloat* up_b_base = UpBs + (tn + fn) * LDS + fm;
+for (int begin_row = begin; begin_row < end; begin_row += BM) {
+    device const bfloat* a_src[SA];
+    bool a_valid[SA];
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SA; ++s) {
+        int row = begin_row + a_r[s];
+        a_valid[s] = row < end;
+        row = min(row, end - 1);
+        int source = GATHER ? int(lhs_indices[row]) : row;
+        a_src[s] = x + size_t(source) * K + a_c[s];
+    }
+    simdgroup_float8x8 gate_acc[TM][TN];
+    simdgroup_float8x8 up_acc[TM][TN];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < TM; ++i)
+#pragma clang loop unroll(full)
+        for (int j = 0; j < TN; ++j) {
+            gate_acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            up_acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int s = 0; s < SA; ++s) {
+            bfloat4 value = bfloat4(0);
+            if (a_valid[s])
+                value = *(device const bfloat4*)(a_src[s] + k0);
+            *(threadgroup bfloat4*)(As + a_r[s] * LDS + a_c[s]) = value;
+        }
+        const int group = k0 / 64;
+#pragma clang loop unroll(full)
+        for (int s = 0; s < SB; ++s) {
+            bfloat4 gate_value = bfloat4(0);
+            bfloat4 up_value = bfloat4(0);
+            if (b_valid[s]) {
+                uint gate_q = gate_bq_src[s][k0 / 4];
+                uint up_q = up_bq_src[s][k0 / 4];
+                size_t scale_index = weight_rows[s] * (K / 64) + group;
+                float gate_scale = float(gate_scales[scale_index]);
+                float gate_bias = float(gate_biases[scale_index]);
+                float up_scale = float(up_scales[scale_index]);
+                float up_bias = float(up_biases[scale_index]);
+                float4 gate_dequantized = float4(
+                    float(gate_q & 0xff),
+                    float((gate_q >> 8) & 0xff),
+                    float((gate_q >> 16) & 0xff),
+                    float(gate_q >> 24)) * gate_scale + gate_bias;
+                float4 up_dequantized = float4(
+                    float(up_q & 0xff),
+                    float((up_q >> 8) & 0xff),
+                    float((up_q >> 16) & 0xff),
+                    float(up_q >> 24)) * up_scale + up_bias;
+                gate_value = bfloat4(gate_dequantized);
+                up_value = bfloat4(up_dequantized);
+            }
+            *(threadgroup bfloat4*)(GateBs + b_r[s] * LDS + b_c[s]) = gate_value;
+            *(threadgroup bfloat4*)(UpBs + b_r[s] * LDS + b_c[s]) = up_value;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (int kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a[TM], gate_b[TN], up_b[TN];
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (int i = 0; i < TM; ++i) {
+                const threadgroup bfloat* ap = a_base + (i * 8 * WM) * LDS + kk;
+                reinterpret_cast<thread float2&>(a[i].thread_elements()) =
+                    float2(float(ap[0]), float(ap[1]));
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (int j = 0; j < TN; ++j) {
+                const threadgroup bfloat* gate_bp = gate_b_base + (j * 8 * WN) * LDS + kk;
+                const threadgroup bfloat* up_bp = up_b_base + (j * 8 * WN) * LDS + kk;
+                reinterpret_cast<thread float2&>(gate_b[j].thread_elements()) =
+                    float2(float(gate_bp[0]), float(gate_bp[LDS]));
+                reinterpret_cast<thread float2&>(up_b[j].thread_elements()) =
+                    float2(float(up_bp[0]), float(up_bp[LDS]));
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+            for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+                for (int jj = 0; jj < TN; ++jj) {
+                    const int j = (i % 2) ? (TN - 1 - jj) : jj;
+                    simdgroup_multiply_accumulate(
+                        gate_acc[i][j], a[i], gate_b[j], gate_acc[i][j]);
+                    simdgroup_multiply_accumulate(
+                        up_acc[i][j], a[i], up_b[j], up_acc[i][j]);
+                }
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+        for (int j = 0; j < TN; ++j) {
+            auto gate_elements = gate_acc[i][j].thread_elements();
+            auto up_elements = up_acc[i][j].thread_elements();
+            const int row = begin_row + tm + i * 8 * WM + fm;
+            const int column = n0 + tn + j * 8 * WN + fn;
+            if (row >= end) continue;
+#pragma clang loop unroll(full)
+            for (int c = 0; c < 2; ++c) {
+                int n = column + c;
+                if (n < N) {
+                    bfloat gate = min(bfloat(gate_elements[c]), bfloat(10.0f));
+                    bfloat up = min(
+                        max(bfloat(up_elements[c]), bfloat(-10.0f)), bfloat(10.0f));
+                    bfloat y = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+                    bfloat sigmoid = gate < 0 ? y : 1 - y;
+                    bfloat silu = gate * sigmoid;
+                    out[size_t(row) * N + n] = silu * up;
+                }
+            }
+        }
+    }
+}
+"#,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let mut outputs = unsafe {
+            // SAFETY: active expert/column tiles write only sorted rows; activation and Q8 reads
+            // use clamped in-bounds addresses, invalid lanes are zeroed, and both projections
+            // have identical checked shapes before this kernel is selected.
+            kernel.apply(
+                &[
+                    x,
+                    &self.weight,
+                    &self.scales,
+                    &self.biases,
+                    &other.weight,
+                    &other.scales,
+                    &other.biases,
+                    ids,
+                    lhs_indices,
+                ],
+                &[MetalKernelOutput {
+                    shape: vec![rows, outputs],
+                    dtype: Dtype::Bfloat16,
+                }],
+                ((outputs + BN - 1) / BN * THREADS, experts, 1),
+                (THREADS, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("BM".into(), TemplateArg::Int(tile_rows)),
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("N".into(), TemplateArg::Int(outputs)),
+                        ("M".into(), TemplateArg::Int(rows)),
+                        ("GATHER".into(), TemplateArg::Bool(gather_rows)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    }
+
+    fn gather_tiled_whole(
+        &self,
+        up: &GroupedLinear,
+        down: &GroupedLinear,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+    ) -> Result<Option<Array>> {
+        static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let whole =
+            *WHOLE.get_or_init(|| std::env::var("GIGA_MOE_Q8_SWIGLU").as_deref() == Ok("whole"));
+        let rows = ids.shape()[0];
+        let experts = self.weight.shape()[0];
+        if !whole
+            || !tiled_q8_enabled()
+            || rows < experts * 8
+            || self.weight.shape() != up.weight.shape()
+            || self.scales.shape() != up.scales.shape()
+            || self.biases.shape() != up.biases.shape()
+            || down.weight.shape()[0] != experts
+            || down.weight.shape()[2] * 4 != self.weight.shape()[1]
+        {
+            return Ok(None);
+        }
+        let tile_rows = tiled_tile_rows(rows, experts);
+        self.gather_tiled_whole_with_rows(up, down, x, ids, lhs_indices, tile_rows)
+            .map(Some)
+    }
+
+    fn gather_tiled_whole_with_rows(
+        &self,
+        up: &GroupedLinear,
+        down: &GroupedLinear,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        tile_rows: i32,
+    ) -> Result<Array> {
+        const THREADS: i32 = 256;
+        let experts = self.weight.shape()[0];
+        let intermediate = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        let hidden = down.weight.shape()[1];
+        let rows = ids.shape()[0];
+        let gather_rows = lhs_indices.is_some();
+        let lhs_indices = lhs_indices.unwrap_or(ids);
+        let kernel = MetalKernel::new(
+            "giga_moe_sorted_q8_whole_expert_bn64",
+            &[
+                "x",
+                "gate_w",
+                "gate_scales",
+                "gate_biases",
+                "up_w",
+                "up_scales",
+                "up_biases",
+                "down_w",
+                "down_scales",
+                "down_biases",
+                "ids",
+                "lhs_indices",
+            ],
+            &["out", "hidden"],
+            r#"
+// Tile structure adapted from motionbricks-mlx/model-rs gemm_mma (Apache-2.0).
+// Modifications Copyright 2026 The motionbricks-mlx Authors (see its NOTICE).
+// Original model Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES, Apache-2.0.
+// MLX sigmoid expression from oxiglade/mlx-rs and oMLX (Apache-2.0).
+constexpr int BN = 64;
+constexpr int BK = 32;
+constexpr int WM = 2;
+constexpr int WN = 4;
+constexpr int NT = WM * WN * 32;
+constexpr int TM = BM / (8 * WM);
+constexpr int TN = BN / (8 * WN);
+constexpr int LDS = BK + 8;
+constexpr int SA = BM * BK / 4 / NT;
+constexpr int SB = BN * BK / 4 / NT;
+threadgroup bfloat As[BM * LDS];
+threadgroup bfloat GateBs[BN * LDS];
+threadgroup bfloat UpBs[BN * LDS];
+threadgroup int bounds[2];
+const uint tid = thread_index_in_threadgroup;
+const int expert = threadgroup_position_in_grid.y;
+if (tid == 0) {
+    int low = 0;
+    int high = M;
+    while (low < high) {
+        int middle = (low + high) / 2;
+        if (int(ids[middle]) < expert) low = middle + 1;
+        else high = middle;
+    }
+    bounds[0] = low;
+    high = M;
+    while (low < high) {
+        int middle = (low + high) / 2;
+        if (int(ids[middle]) <= expert) low = middle + 1;
+        else high = middle;
+    }
+    bounds[1] = low;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int begin = bounds[0];
+const int end = bounds[1];
+if (begin == end) return;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const short qid = short(lane) / 4;
+const short fm = (qid & 4) + ((short(lane) / 2) % 4);
+const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
+const short tm = 8 * (short(sg) / WN);
+const short tn = 8 * (short(sg) % WN);
+int a_r[SA], a_c[SA], b_r[SB], b_c[SB];
+#pragma clang loop unroll(full)
+for (int s = 0; s < SA; ++s) {
+    int i = tid + s * NT;
+    a_r[s] = i / (BK / 4);
+    a_c[s] = (i % (BK / 4)) * 4;
+}
+#pragma clang loop unroll(full)
+for (int s = 0; s < SB; ++s) {
+    int i = tid + s * NT;
+    b_r[s] = i / (BK / 4);
+    b_c[s] = (i % (BK / 4)) * 4;
+}
+const threadgroup bfloat* a_base = As + (tm + fm) * LDS + fn;
+const threadgroup bfloat* gate_b_base = GateBs + (tn + fn) * LDS + fm;
+const threadgroup bfloat* up_b_base = UpBs + (tn + fn) * LDS + fm;
+for (int n0 = 0; n0 < NI; n0 += BN) {
+    device const uint* gate_bq_src[SB];
+    device const uint* up_bq_src[SB];
+    size_t weight_rows[SB];
+    bool b_valid[SB];
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SB; ++s) {
+        b_valid[s] = n0 + b_r[s] < NI;
+        int row = min(n0 + b_r[s], NI - 1);
+        size_t weight_row = size_t(expert) * NI + row;
+        weight_rows[s] = weight_row;
+        gate_bq_src[s] = gate_w + weight_row * (K / 4) + b_c[s] / 4;
+        up_bq_src[s] = up_w + weight_row * (K / 4) + b_c[s] / 4;
+    }
+    for (int begin_row = begin; begin_row < end; begin_row += BM) {
+        device const bfloat* a_src[SA];
+        bool a_valid[SA];
+#pragma clang loop unroll(full)
+        for (int s = 0; s < SA; ++s) {
+            int row = begin_row + a_r[s];
+            a_valid[s] = row < end;
+            row = min(row, end - 1);
+            int source = GATHER ? int(lhs_indices[row]) : row;
+            a_src[s] = x + size_t(source) * K + a_c[s];
+        }
+        simdgroup_float8x8 gate_acc[TM][TN];
+        simdgroup_float8x8 up_acc[TM][TN];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < TM; ++i)
+#pragma clang loop unroll(full)
+            for (int j = 0; j < TN; ++j) {
+                gate_acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                up_acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        for (int k0 = 0; k0 < K; k0 += BK) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int s = 0; s < SA; ++s) {
+                bfloat4 value = bfloat4(0);
+                if (a_valid[s])
+                    value = *(device const bfloat4*)(a_src[s] + k0);
+                *(threadgroup bfloat4*)(As + a_r[s] * LDS + a_c[s]) = value;
+            }
+            const int group = k0 / 64;
+#pragma clang loop unroll(full)
+            for (int s = 0; s < SB; ++s) {
+                bfloat4 gate_value = bfloat4(0);
+                bfloat4 up_value = bfloat4(0);
+                if (b_valid[s]) {
+                    uint gate_q = gate_bq_src[s][k0 / 4];
+                    uint up_q = up_bq_src[s][k0 / 4];
+                    size_t scale_index = weight_rows[s] * (K / 64) + group;
+                    float4 gate_dequantized = float4(
+                        float(gate_q & 0xff),
+                        float((gate_q >> 8) & 0xff),
+                        float((gate_q >> 16) & 0xff),
+                        float(gate_q >> 24)) * float(gate_scales[scale_index])
+                        + float(gate_biases[scale_index]);
+                    float4 up_dequantized = float4(
+                        float(up_q & 0xff),
+                        float((up_q >> 8) & 0xff),
+                        float((up_q >> 16) & 0xff),
+                        float(up_q >> 24)) * float(up_scales[scale_index])
+                        + float(up_biases[scale_index]);
+                    gate_value = bfloat4(gate_dequantized);
+                    up_value = bfloat4(up_dequantized);
+                }
+                *(threadgroup bfloat4*)(GateBs + b_r[s] * LDS + b_c[s]) = gate_value;
+                *(threadgroup bfloat4*)(UpBs + b_r[s] * LDS + b_c[s]) = up_value;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int kk = 0; kk < BK; kk += 8) {
+                simdgroup_float8x8 a[TM], gate_b[TN], up_b[TN];
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int i = 0; i < TM; ++i) {
+                    const threadgroup bfloat* ap = a_base + (i * 8 * WM) * LDS + kk;
+                    reinterpret_cast<thread float2&>(a[i].thread_elements()) =
+                        float2(float(ap[0]), float(ap[1]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < TN; ++j) {
+                    const threadgroup bfloat* gate_bp =
+                        gate_b_base + (j * 8 * WN) * LDS + kk;
+                    const threadgroup bfloat* up_bp = up_b_base + (j * 8 * WN) * LDS + kk;
+                    reinterpret_cast<thread float2&>(gate_b[j].thread_elements()) =
+                        float2(float(gate_bp[0]), float(gate_bp[LDS]));
+                    reinterpret_cast<thread float2&>(up_b[j].thread_elements()) =
+                        float2(float(up_bp[0]), float(up_bp[LDS]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+                    for (int jj = 0; jj < TN; ++jj) {
+                        const int j = (i % 2) ? (TN - 1 - jj) : jj;
+                        simdgroup_multiply_accumulate(
+                            gate_acc[i][j], a[i], gate_b[j], gate_acc[i][j]);
+                        simdgroup_multiply_accumulate(
+                            up_acc[i][j], a[i], up_b[j], up_acc[i][j]);
+                    }
+                }
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+            for (int j = 0; j < TN; ++j) {
+                auto gate_elements = gate_acc[i][j].thread_elements();
+                auto up_elements = up_acc[i][j].thread_elements();
+                const int row = begin_row + tm + i * 8 * WM + fm;
+                const int column = n0 + tn + j * 8 * WN + fn;
+                if (row >= end) continue;
+#pragma clang loop unroll(full)
+                for (int c = 0; c < 2; ++c) {
+                    int n = column + c;
+                    if (n < NI) {
+                        bfloat gate = min(bfloat(gate_elements[c]), bfloat(10.0f));
+                        bfloat up = min(
+                            max(bfloat(up_elements[c]), bfloat(-10.0f)), bfloat(10.0f));
+                        bfloat y = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+                        bfloat sigmoid = gate < 0 ? y : 1 - y;
+                        bfloat silu = gate * sigmoid;
+                        hidden[size_t(row) * NI + n] = silu * up;
+                    }
+                }
+            }
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_device);
+for (int n0 = 0; n0 < H; n0 += BN) {
+    device const uint* down_bq_src[SB];
+    size_t weight_rows[SB];
+    bool b_valid[SB];
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SB; ++s) {
+        b_valid[s] = n0 + b_r[s] < H;
+        int row = min(n0 + b_r[s], H - 1);
+        size_t weight_row = size_t(expert) * H + row;
+        weight_rows[s] = weight_row;
+        down_bq_src[s] = down_w + weight_row * (NI / 4) + b_c[s] / 4;
+    }
+    for (int begin_row = begin; begin_row < end; begin_row += BM) {
+        device const bfloat* a_src[SA];
+        bool a_valid[SA];
+#pragma clang loop unroll(full)
+        for (int s = 0; s < SA; ++s) {
+            int row = begin_row + a_r[s];
+            a_valid[s] = row < end;
+            row = min(row, end - 1);
+            a_src[s] = hidden + size_t(row) * NI + a_c[s];
+        }
+        simdgroup_float8x8 acc[TM][TN];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < TM; ++i)
+#pragma clang loop unroll(full)
+            for (int j = 0; j < TN; ++j)
+                acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (int k0 = 0; k0 < NI; k0 += BK) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int s = 0; s < SA; ++s) {
+                bfloat4 value = bfloat4(0);
+                if (a_valid[s])
+                    value = *(device const bfloat4*)(a_src[s] + k0);
+                *(threadgroup bfloat4*)(As + a_r[s] * LDS + a_c[s]) = value;
+            }
+            const int group = k0 / 64;
+#pragma clang loop unroll(full)
+            for (int s = 0; s < SB; ++s) {
+                bfloat4 value = bfloat4(0);
+                if (b_valid[s]) {
+                    uint q = down_bq_src[s][k0 / 4];
+                    size_t scale_index = weight_rows[s] * (NI / 64) + group;
+                    float4 dequantized = float4(
+                        float(q & 0xff),
+                        float((q >> 8) & 0xff),
+                        float((q >> 16) & 0xff),
+                        float(q >> 24)) * float(down_scales[scale_index])
+                        + float(down_biases[scale_index]);
+                    value = bfloat4(dequantized);
+                }
+                *(threadgroup bfloat4*)(GateBs + b_r[s] * LDS + b_c[s]) = value;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int kk = 0; kk < BK; kk += 8) {
+                simdgroup_float8x8 a[TM], b[TN];
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int i = 0; i < TM; ++i) {
+                    const threadgroup bfloat* ap = a_base + (i * 8 * WM) * LDS + kk;
+                    reinterpret_cast<thread float2&>(a[i].thread_elements()) =
+                        float2(float(ap[0]), float(ap[1]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < TN; ++j) {
+                    const threadgroup bfloat* bp = gate_b_base + (j * 8 * WN) * LDS + kk;
+                    reinterpret_cast<thread float2&>(b[j].thread_elements()) =
+                        float2(float(bp[0]), float(bp[LDS]));
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+                for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+                    for (int jj = 0; jj < TN; ++jj) {
+                        const int j = (i % 2) ? (TN - 1 - jj) : jj;
+                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int i = 0; i < TM; ++i) {
+#pragma clang loop unroll(full)
+            for (int j = 0; j < TN; ++j) {
+                auto elements = acc[i][j].thread_elements();
+                const int row = begin_row + tm + i * 8 * WM + fm;
+                const int column = n0 + tn + j * 8 * WN + fn;
+                if (row >= end) continue;
+#pragma clang loop unroll(full)
+                for (int c = 0; c < 2; ++c) {
+                    int n = column + c;
+                    if (n < H) out[size_t(row) * H + n] = bfloat(elements[c]);
+                }
+            }
+        }
+    }
+}
+"#,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let mut outputs = unsafe {
+            // SAFETY: one threadgroup owns each expert's sorted rows. All weight and activation
+            // addresses are clamped in bounds, invalid lanes are zeroed, the hidden scratch has
+            // one row per sorted slot, and a device-memory barrier orders hidden before down.
+            kernel.apply(
+                &[
+                    x,
+                    &self.weight,
+                    &self.scales,
+                    &self.biases,
+                    &up.weight,
+                    &up.scales,
+                    &up.biases,
+                    &down.weight,
+                    &down.scales,
+                    &down.biases,
+                    ids,
+                    lhs_indices,
+                ],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![rows, hidden],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![rows, intermediate],
+                        dtype: Dtype::Bfloat16,
+                    },
+                ],
+                (THREADS, experts, 1),
+                (THREADS, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("BM".into(), TemplateArg::Int(tile_rows)),
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("NI".into(), TemplateArg::Int(intermediate)),
+                        ("H".into(), TemplateArg::Int(hidden)),
+                        ("M".into(), TemplateArg::Int(rows)),
+                        ("GATHER".into(), TemplateArg::Bool(gather_rows)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        outputs.truncate(1);
+        Ok(outputs.remove(0))
+    }
+
     fn forward_one(&self, x: &Array, id: i32) -> Result<Array> {
         Ok(ops::quantized_matmul(
             x,
@@ -591,24 +1299,56 @@ impl GroupedExperts {
         } else {
             (ids, token_indices, None)
         };
-        let paired = if sorted {
+        if sorted {
+            if let Some(output) = self.gate_proj.gather_tiled_whole(
+                &self.up_proj,
+                &self.down_proj,
+                &input,
+                &ids,
+                Some(&lhs_indices),
+            )? {
+                return match restore {
+                    Some(restore) => Ok((output, Some(restore))),
+                    None => Ok((
+                        output.reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?,
+                        None,
+                    )),
+                };
+            }
+        }
+        let fused_hidden = if sorted {
             self.gate_proj
-                .gather_tiled_pair(&self.up_proj, &input, &ids, Some(&lhs_indices))?
+                .gather_tiled_swiglu(&self.up_proj, &input, &ids, Some(&lhs_indices))?
         } else {
             None
         };
-        let (gate, up) = match paired {
-            Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
-            None => (
-                self.gate_proj
-                    .gather(&input, &ids, Some(&lhs_indices), sorted)?
-                    .reshape(&[slots, -1])?,
-                self.up_proj
-                    .gather(&input, &ids, Some(&lhs_indices), sorted)?
-                    .reshape(&[slots, -1])?,
-            ),
+        let hidden = match fused_hidden {
+            Some(hidden) => hidden,
+            None => {
+                let paired = if sorted {
+                    self.gate_proj.gather_tiled_pair(
+                        &self.up_proj,
+                        &input,
+                        &ids,
+                        Some(&lhs_indices),
+                    )?
+                } else {
+                    None
+                };
+                let (gate, up) = match paired {
+                    Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
+                    None => (
+                        self.gate_proj
+                            .gather(&input, &ids, Some(&lhs_indices), sorted)?
+                            .reshape(&[slots, -1])?,
+                        self.up_proj
+                            .gather(&input, &ids, Some(&lhs_indices), sorted)?
+                            .reshape(&[slots, -1])?,
+                    ),
+                };
+                clipped_swiglu(&gate, &up)?
+            }
         };
-        let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[slots, 1, -1])?;
         let output = self.down_proj.gather(&hidden, &ids, None, sorted)?;
         match restore {
@@ -1019,6 +1759,21 @@ mod tests {
         );
     }
 
+    fn assert_grouped_close(actual: &Array, expected: &Array, max_abs: f32) {
+        assert_eq!(actual.shape(), expected.shape());
+        let actual = actual.to_vec_cast::<f32>().unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            let difference = (actual - expected).abs();
+            assert!(
+                actual.is_finite()
+                    && expected.is_finite()
+                    && difference <= max_abs + 0.05 * expected.abs(),
+                "element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
+            );
+        }
+    }
+
     fn assert_same_output(actual: &Array, expected: &Array) {
         assert_eq!(actual.shape(), expected.shape());
         assert_eq!(actual.dtype(), Dtype::Bfloat16);
@@ -1263,7 +2018,7 @@ mod tests {
     }
 
     #[test]
-    fn paired_tiled_gate_up_matches_independent_custom_projections_bitwise() {
+    fn paired_gate_up_and_fused_swiglu_match_independent_custom_projections() {
         let gate = grouped_q8_linear(7, 65, 128);
         let up = grouped_q8_linear_with_seed(7, 65, 128, 1);
         let mut ids = (0..130)
@@ -1289,13 +2044,58 @@ mod tests {
                 .unwrap();
             assert_same_bf16(&actual_gate, &expected_gate);
             assert_same_bf16(&actual_up, &expected_up);
+            let actual_hidden = gate
+                .gather_tiled_swiglu_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
+                .unwrap();
+            let expected_hidden = clipped_swiglu(&expected_gate, &expected_up).unwrap();
+            assert_bf16_close(
+                &actual_hidden,
+                &expected_hidden.to_vec_cast::<f32>().unwrap(),
+                2,
+            );
         }
     }
 
     #[test]
-    fn paired_tiled_gate_up_matches_independent_projections_at_gigachat_shape() {
+    fn whole_expert_matches_composed_custom_path_for_small_shapes() {
+        let gate = grouped_q8_linear(7, 64, 128);
+        let up = grouped_q8_linear_with_seed(7, 64, 128, 1);
+        let down = grouped_q8_linear_with_seed(7, 65, 64, 2);
+        let mut ids = (0..130)
+            .map(|row| ((row * 37 + row / 3) % 7) as u32)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        let ids = Array::from_slice(&ids, &[130]);
+        let values = (0..130 * 128)
+            .map(|index| ((index * 11 + index / 128 * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[130, 1, 128]);
+        let lhs = (0..130_u32).rev().collect::<Vec<_>>();
+        let lhs = Array::from_slice(&lhs, &[130]);
+        let expected_gate = gate
+            .gather_tiled_with_rows(&x, &ids, Some(&lhs), 32)
+            .unwrap();
+        let expected_up = up.gather_tiled_with_rows(&x, &ids, Some(&lhs), 32).unwrap();
+        let expected_hidden = clipped_swiglu(&expected_gate, &expected_up)
+            .unwrap()
+            .reshape(&[130, 1, 64])
+            .unwrap();
+        let expected = down
+            .gather_tiled_with_rows(&expected_hidden, &ids, None, 32)
+            .unwrap();
+        for tile_rows in [32, 64] {
+            let actual = gate
+                .gather_tiled_whole_with_rows(&up, &down, &x, &ids, Some(&lhs), tile_rows)
+                .unwrap();
+            assert_grouped_close(&actual, &expected, 1.0);
+        }
+    }
+
+    #[test]
+    fn whole_expert_and_fused_swiglu_match_composed_path_at_gigachat_shapes() {
         let gate = grouped_q8_linear(192, 768, 2560);
         let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
+        let down = grouped_q8_linear_with_seed(192, 2560, 768, 2);
         let mut ids = (0..4096).map(|row| row % 192).collect::<Vec<u32>>();
         ids.sort_unstable();
         let ids = Array::from_slice(&ids, &[4096]);
@@ -1315,6 +2115,31 @@ mod tests {
         let expected_up = up.gather_tiled_with_rows(&x, &ids, Some(&lhs), 32).unwrap();
         assert_same_bf16(&actual_gate, &expected_gate);
         assert_same_bf16(&actual_up, &expected_up);
+        let expected_hidden = clipped_swiglu(&expected_gate, &expected_up).unwrap();
+        for tile_rows in [32, 64] {
+            let actual_hidden = gate
+                .gather_tiled_swiglu_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
+                .unwrap();
+            assert_bf16_close(
+                &actual_hidden,
+                &expected_hidden.to_vec_cast::<f32>().unwrap(),
+                2,
+            );
+        }
+        let expected = down
+            .gather_tiled_with_rows(
+                &expected_hidden.reshape(&[4096, 1, 768]).unwrap(),
+                &ids,
+                None,
+                64,
+            )
+            .unwrap();
+        for tile_rows in [32, 64] {
+            let actual = gate
+                .gather_tiled_whole_with_rows(&up, &down, &x, &ids, Some(&lhs), tile_rows)
+                .unwrap();
+            assert_grouped_close(&actual, &expected, 4.0);
+        }
     }
 
     #[test]
