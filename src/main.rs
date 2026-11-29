@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{ArgGroup, Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use giga_engine::{
     engine::{DEFAULT_EOS_TOKEN_ID, GigaChat4},
     model::ModelPackage,
+    moe::MoeBackend,
     tokenizer::{DEFAULT_REASONING, LocalTokenizer},
 };
 
@@ -13,6 +14,22 @@ use giga_engine::{
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum MoeBackendArg {
+    Legacy,
+    #[default]
+    GatherQmm,
+}
+
+impl From<MoeBackendArg> for MoeBackend {
+    fn from(value: MoeBackendArg) -> Self {
+        match value {
+            MoeBackendArg::Legacy => Self::Legacy,
+            MoeBackendArg::GatherQmm => Self::GatherQmm,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -49,6 +66,9 @@ enum Command {
         /// End-of-sequence token ID. EOS itself is not included in output_ids.
         #[arg(long, default_value_t = DEFAULT_EOS_TOKEN_ID)]
         eos_token_id: u32,
+        /// Routed expert implementation; gather-qmm packs Q8 weights per layer at load time.
+        #[arg(long, value_enum, default_value_t)]
+        moe_backend: MoeBackendArg,
     },
 }
 
@@ -66,10 +86,12 @@ fn main() -> Result<()> {
             reasoning,
             max_tokens,
             eos_token_id,
+            moe_backend,
         } => {
-            let model = GigaChat4::load(&model_dir).with_context(|| {
-                format!("could not initialize model at {}", model_dir.display())
-            })?;
+            let model = GigaChat4::load_with_moe_backend(&model_dir, moe_backend.into())
+                .with_context(|| {
+                    format!("could not initialize model at {}", model_dir.display())
+                })?;
             let tokenizer = LocalTokenizer::load(model.package())
                 .context("could not load the local tokenizer and chat template")?;
             let prompt_ids = match (prompt, prompt_ids) {
@@ -140,6 +162,39 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn generate_defaults_to_gather_qmm_and_accepts_legacy_override() {
+        let default = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+        ])
+        .unwrap();
+        let Command::Generate { moe_backend, .. } = default.command else {
+            unreachable!()
+        };
+        assert!(matches!(moe_backend, MoeBackendArg::GatherQmm));
+
+        let legacy = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+            "--moe-backend",
+            "legacy",
+        ])
+        .unwrap();
+        let Command::Generate { moe_backend, .. } = legacy.command else {
+            unreachable!()
+        };
+        assert!(matches!(moe_backend, MoeBackendArg::Legacy));
     }
 
     #[test]

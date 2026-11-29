@@ -1,14 +1,15 @@
 use mlx_rs::{
-    Array, Dtype,
-    error::Result,
+    Array, Dtype, array,
+    error::{Exception, Result},
     nn,
     ops::{
-        self,
+        self, GatherQmmOptions, QuantizationMode, QuantizedMatmulOptions,
         indexing::{NewAxis, TryIndexOp},
     },
+    transforms,
 };
 
-use crate::ops::Mlp;
+use crate::ops::{Linear, MLP_CLIP, Mlp};
 
 pub const EXPERTS_PER_TOKEN: usize = 8;
 pub const ROUTED_SCALING_FACTOR: f32 = 2.5;
@@ -86,27 +87,202 @@ pub struct Routing {
     pub weights: Array,
 }
 
-/// Isolates expert storage and dispatch so grouped expert-major weights can replace it later.
-#[derive(Debug, Clone)]
-pub struct RoutedExperts {
-    experts: Vec<Mlp>,
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MoeBackend {
+    Legacy,
+    #[default]
+    GatherQmm,
 }
 
-impl RoutedExperts {
-    pub fn new(experts: Vec<Mlp>) -> Self {
-        Self { experts }
+#[derive(Debug, Clone)]
+struct GroupedLinear {
+    weight: Array,
+    scales: Array,
+    biases: Array,
+}
+
+impl GroupedLinear {
+    fn pack(experts: &[Mlp], projection: fn(&Mlp) -> &Linear) -> Result<Self> {
+        let mut weights = Vec::with_capacity(experts.len());
+        let mut scales = Vec::with_capacity(experts.len());
+        let mut biases = Vec::with_capacity(experts.len());
+        for expert in experts {
+            match projection(expert) {
+                Linear::AffineQ8 {
+                    weight,
+                    scales: expert_scales,
+                    biases: expert_biases,
+                } => {
+                    weights.push(weight.clone());
+                    scales.push(expert_scales.clone());
+                    biases.push(expert_biases.clone());
+                }
+                Linear::Dense { .. } => {
+                    return Err(Exception::custom(
+                        "gather-qmm requires affine Q8 routed experts",
+                    ));
+                }
+            }
+        }
+        let grouped = Self {
+            weight: ops::stack(&weights, 0)?,
+            scales: ops::stack(&scales, 0)?,
+            biases: ops::stack(&biases, 0)?,
+        };
+        transforms::eval([&grouped.weight, &grouped.scales, &grouped.biases])?;
+        Ok(grouped)
     }
 
-    pub fn as_slice(&self) -> &[Mlp] {
-        &self.experts
+    fn gather(&self, x: &Array, ids: &Array, lhs_indices: Option<&Array>) -> Result<Array> {
+        Ok(ops::gather_qmm(
+            x,
+            &self.weight,
+            &self.scales,
+            Some(&self.biases),
+            GatherQmmOptions {
+                mode: QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(8),
+                transpose: true,
+                lhs_indices,
+                rhs_indices: Some(ids),
+                sorted_indices: false,
+            },
+        )?)
+    }
+
+    fn forward_one(&self, x: &Array, id: i32) -> Result<Array> {
+        Ok(ops::quantized_matmul(
+            x,
+            self.weight.try_index(id)?,
+            self.scales.try_index(id)?,
+            Some(&self.biases.try_index(id)?),
+            QuantizedMatmulOptions {
+                mode: QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(8),
+                transpose: true,
+            },
+        )?)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GroupedExperts {
+    gate_proj: GroupedLinear,
+    up_proj: GroupedLinear,
+    down_proj: GroupedLinear,
+    zero_index: Array,
+}
+
+impl GroupedExperts {
+    fn pack(experts: &[Mlp]) -> Result<Self> {
+        Ok(Self {
+            gate_proj: GroupedLinear::pack(experts, |expert| &expert.gate_proj)?,
+            up_proj: GroupedLinear::pack(experts, |expert| &expert.up_proj)?,
+            down_proj: GroupedLinear::pack(experts, |expert| &expert.down_proj)?,
+            zero_index: Array::from_slice(&[0_u32], &[1]),
+        })
+    }
+
+    fn forward_gather(&self, x: &Array, ids: &Array) -> Result<Array> {
+        let input = x.reshape(&[1, 1, x.size() as i32])?;
+        let gate = self
+            .gate_proj
+            .gather(&input, ids, Some(&self.zero_index))?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
+        let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
+        let up = self
+            .up_proj
+            .gather(&input, ids, Some(&self.zero_index))?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
+        let up = ops::clip(
+            up,
+            (
+                array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+            ),
+        )?;
+        let hidden = nn::silu(gate)?.multiply(up)?;
+        let hidden = hidden.reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
+        self.down_proj
+            .gather(&hidden, ids, None)?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
     fn forward_selected(&self, x: &Array, host_ids: &[i32]) -> Result<Array> {
         let outputs = host_ids
             .iter()
-            .map(|&id| self.experts[id as usize].forward(x))
+            .map(|&id| {
+                let gate = self.gate_proj.forward_one(x, id)?;
+                let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
+                let up = ops::clip(
+                    self.up_proj.forward_one(x, id)?,
+                    (
+                        array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                        array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+                    ),
+                )?;
+                self.down_proj
+                    .forward_one(&nn::silu(gate)?.multiply(up)?, id)
+            })
             .collect::<Result<Vec<_>>>()?;
         ops::stack(&outputs, 0)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExpertStorage {
+    Separate(Vec<Mlp>),
+    Grouped(GroupedExperts),
+}
+
+/// Owns either individual experts or one evaluated expert-major Q8 stack per projection.
+#[derive(Debug, Clone)]
+pub struct RoutedExperts {
+    storage: ExpertStorage,
+}
+
+impl RoutedExperts {
+    pub fn new(experts: Vec<Mlp>) -> Self {
+        Self {
+            storage: ExpertStorage::Separate(experts),
+        }
+    }
+
+    pub fn new_grouped(experts: Vec<Mlp>) -> Result<Self> {
+        Ok(Self {
+            storage: ExpertStorage::Grouped(GroupedExperts::pack(&experts)?),
+        })
+    }
+
+    pub fn as_slice(&self) -> Option<&[Mlp]> {
+        match &self.storage {
+            ExpertStorage::Separate(experts) => Some(experts),
+            ExpertStorage::Grouped(_) => None,
+        }
+    }
+
+    fn forward_selected(&self, x: &Array, host_ids: &[i32]) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(experts) => {
+                let outputs = host_ids
+                    .iter()
+                    .map(|&id| experts[id as usize].forward(x))
+                    .collect::<Result<Vec<_>>>()?;
+                ops::stack(&outputs, 0)
+            }
+            ExpertStorage::Grouped(experts) => experts.forward_selected(x, host_ids),
+        }
+    }
+
+    fn forward_gather(&self, x: &Array, ids: &Array) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "gather-qmm dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.forward_gather(x, ids),
+        }
     }
 }
 
@@ -116,6 +292,7 @@ pub struct Moe {
     pub router: Router,
     pub experts: RoutedExperts,
     pub shared_expert: Mlp,
+    backend: MoeBackend,
 }
 
 impl Moe {
@@ -124,21 +301,34 @@ impl Moe {
             router,
             experts: RoutedExperts::new(experts),
             shared_expert,
+            backend: MoeBackend::Legacy,
         }
     }
 
-    /// Executes one `[hidden]` token with the legacy host-ID dispatch path.
+    pub fn new_grouped(router: Router, experts: Vec<Mlp>, shared_expert: Mlp) -> Result<Self> {
+        Ok(Self {
+            router,
+            experts: RoutedExperts::new_grouped(experts)?,
+            shared_expert,
+            backend: MoeBackend::GatherQmm,
+        })
+    }
+
+    /// Executes one `[hidden]` token with the configured expert dispatch path.
     pub fn forward(&self, x: &Array) -> Result<Array> {
         let routing = self.router.route(x)?;
-        let host_ids = routing
-            .ids
-            .contiguous()?
-            .to_vec_cast::<i32>()
-            .map_err(|error| mlx_rs::error::Exception::from(error.to_string().as_str()))?;
-        let experts = self
-            .experts
-            .forward_selected(x, &host_ids)?
-            .as_dtype(Dtype::Float32)?;
+        let experts = match self.backend {
+            MoeBackend::Legacy => {
+                let host_ids = routing
+                    .ids
+                    .contiguous()?
+                    .to_vec_cast::<i32>()
+                    .map_err(|error| Exception::from(error.to_string().as_str()))?;
+                self.experts.forward_selected(x, &host_ids)?
+            }
+            MoeBackend::GatherQmm => self.experts.forward_gather(x, &routing.ids)?,
+        }
+        .as_dtype(Dtype::Float32)?;
         let routed = experts
             .multiply(routing.weights.try_index((.., NewAxis))?)?
             .sum_axis(0, false)?
@@ -173,6 +363,69 @@ mod tests {
         Linear::Dense {
             weight: bf16_array(weights, shape),
         }
+    }
+
+    fn pack_q8(values: &[u8]) -> Vec<u32> {
+        values
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| {
+                u32::from(bytes[0])
+                    | (u32::from(bytes[1]) << 8)
+                    | (u32::from(bytes[2]) << 16)
+                    | (u32::from(bytes[3]) << 24)
+            })
+            .collect()
+    }
+
+    fn q8_linear(seed: usize, rows: usize, inputs: usize) -> Linear {
+        let quantized = (0..rows * inputs)
+            .map(|index| ((index * 37 + seed * 61 + index / inputs * 29) % 256) as u8)
+            .collect::<Vec<_>>();
+        let groups = inputs / 64;
+        let scales = (0..rows * groups)
+            .map(|index| 0.03125 * (1 + (index + seed) % 5) as f32)
+            .collect::<Vec<_>>();
+        let biases = (0..rows * groups)
+            .map(|index| ((index + seed) % 7) as f32 * 0.0625 - 0.1875)
+            .collect::<Vec<_>>();
+        Linear::AffineQ8 {
+            weight: Array::from_slice(&pack_q8(&quantized), &[rows as i32, (inputs / 4) as i32]),
+            scales: bf16_array(&scales, &[rows as i32, groups as i32]),
+            biases: bf16_array(&biases, &[rows as i32, groups as i32]),
+        }
+    }
+
+    fn q8_mlp(seed: usize) -> Mlp {
+        Mlp {
+            gate_proj: q8_linear(seed * 3, 64, 64),
+            up_proj: q8_linear(seed * 3 + 1, 64, 64),
+            down_proj: q8_linear(seed * 3 + 2, 64, 64),
+        }
+    }
+
+    fn q8_fixture(router_weight: Array, epsilon: RouterEpsilon) -> (Moe, Moe, Array) {
+        let experts = (0..10).map(q8_mlp).collect::<Vec<_>>();
+        let shared_expert = q8_mlp(11);
+        let bias = Array::from_slice(&[0.0_f32; 10], &[10]);
+        let router = Router::new(router_weight, bias).with_epsilon(epsilon);
+        let legacy = Moe::new(router.clone(), experts.clone(), shared_expert.clone());
+        let grouped = Moe::new_grouped(router, experts, shared_expert).unwrap();
+        let x = (0..64)
+            .map(|index| (index % 17) as f32 * 0.125 - 1.0)
+            .collect::<Vec<_>>();
+        (legacy, grouped, bf16_array(&x, &[64]))
+    }
+
+    fn assert_same_bf16(actual: &Array, expected: &Array) {
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.dtype(), Dtype::Bfloat16);
+        assert_eq!(expected.dtype(), Dtype::Bfloat16);
+        assert_eq!(
+            actual.to_vec_cast::<bf16>().unwrap(),
+            expected.to_vec_cast::<bf16>().unwrap()
+        );
     }
 
     fn router_with_bias(bias: f32) -> Router {
@@ -327,6 +580,47 @@ mod tests {
         let unselected = reference_mlp(0.25 + 2.0 * 0.125);
         assert!(!ids.contains(&2));
         assert!(unselected[0] > 0.0);
+    }
+
+    #[test]
+    fn gather_qmm_q8_output_matches_legacy_selected_experts() {
+        let router_weight = (0..10 * 64)
+            .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
+            .collect::<Vec<_>>();
+        let (legacy, grouped, x) =
+            q8_fixture(bf16_array(&router_weight, &[10, 64]), RouterEpsilon::Legacy);
+
+        let expected = legacy.forward(&x).unwrap();
+        let actual = grouped.forward(&x).unwrap();
+
+        assert_same_bf16(&actual, &expected);
+        assert_eq!(legacy.experts.as_slice().unwrap().len(), 10);
+        assert!(grouped.experts.as_slice().is_none());
+    }
+
+    #[test]
+    fn gather_qmm_preserves_extreme_legacy_and_official_routing() {
+        for (input, epsilon, expect_nan) in [
+            (-1000.0, RouterEpsilon::Legacy, true),
+            (-1000.0, RouterEpsilon::Official, false),
+            (1000.0, RouterEpsilon::Legacy, false),
+            (1000.0, RouterEpsilon::Official, false),
+        ] {
+            let (legacy, grouped, _) =
+                q8_fixture(bf16_array(&[1000.0; 10 * 64], &[10, 64]), epsilon);
+            let x = bf16_array(&[input; 64], &[64]);
+
+            let expected = legacy.forward(&x).unwrap();
+            let actual = grouped.forward(&x).unwrap();
+            let expected = expected.to_vec_cast::<f32>().unwrap();
+            let actual = actual.to_vec_cast::<f32>().unwrap();
+            if expect_nan {
+                assert!(expected.iter().all(|value| value.is_nan()));
+                assert!(actual.iter().all(|value| value.is_nan()));
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

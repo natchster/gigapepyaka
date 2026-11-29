@@ -12,7 +12,7 @@ use crate::{
     gdn::{GatedDeltaNet, GatedDeltaNetState, GatedDeltaNetWeights},
     mla::{IndexerWeights, Mla, MlaConfig, MlaState, MlaWeights},
     model::ModelPackage,
-    moe::{Moe, Router},
+    moe::{Moe, MoeBackend, Router},
     ops::{GatedNorm, Linear, Mlp, soft_cap_logits},
 };
 
@@ -144,6 +144,10 @@ pub struct GigaChat4 {
 
 impl GigaChat4 {
     pub fn load(model_dir: &Path) -> Result<Self> {
+        Self::load_with_moe_backend(model_dir, MoeBackend::GatherQmm)
+    }
+
+    pub fn load_with_moe_backend(model_dir: &Path, moe_backend: MoeBackend) -> Result<Self> {
         let package = ModelPackage::load(model_dir)
             .with_context(|| format!("could not load model at {}", model_dir.display()))?;
         let root = PathBuf::from(&package.summary().model_path);
@@ -165,7 +169,7 @@ impl GigaChat4 {
                 package.weights().tensor_count()
             );
         }
-        let weights = WeightMap { arrays };
+        let mut weights = WeightMap { arrays };
         let embeddings = weights.array("model.embed_tokens.weight")?;
         let final_norm = weights.gated_norm("model.norm")?;
         let lm_head = weights.linear("lm_head")?;
@@ -173,7 +177,7 @@ impl GigaChat4 {
         for index in 0..NUM_LAYERS {
             layers.push(
                 weights
-                    .decoder_layer(index)
+                    .decoder_layer(index, moe_backend)
                     .with_context(|| format!("layer {index}"))?,
             );
         }
@@ -325,14 +329,13 @@ struct WeightMap {
 }
 
 impl WeightMap {
-    fn array(&self, name: &str) -> Result<Array> {
+    fn array(&mut self, name: &str) -> Result<Array> {
         self.arrays
-            .get(name)
-            .cloned()
+            .remove(name)
             .ok_or_else(|| anyhow!("missing tensor '{name}'"))
     }
 
-    fn linear(&self, prefix: &str) -> Result<Linear> {
+    fn linear(&mut self, prefix: &str) -> Result<Linear> {
         let weight = self.array(&format!("{prefix}.weight"))?;
         match weight.dtype() {
             Dtype::Bfloat16 => Ok(Linear::Dense { weight }),
@@ -345,7 +348,7 @@ impl WeightMap {
         }
     }
 
-    fn gated_norm(&self, prefix: &str) -> Result<GatedNorm> {
+    fn gated_norm(&mut self, prefix: &str) -> Result<GatedNorm> {
         Ok(GatedNorm {
             weight: self.array(&format!("{prefix}.weight"))?,
             gate_up_projection: self.linear(&format!("{prefix}.gate_up_projection"))?,
@@ -353,7 +356,7 @@ impl WeightMap {
         })
     }
 
-    fn mlp(&self, prefix: &str) -> Result<Mlp> {
+    fn mlp(&mut self, prefix: &str) -> Result<Mlp> {
         Ok(Mlp {
             gate_proj: self.linear(&format!("{prefix}.gate_proj"))?,
             up_proj: self.linear(&format!("{prefix}.up_proj"))?,
@@ -361,7 +364,7 @@ impl WeightMap {
         })
     }
 
-    fn decoder_layer(&self, index: usize) -> Result<DecoderLayer> {
+    fn decoder_layer(&mut self, index: usize, moe_backend: MoeBackend) -> Result<DecoderLayer> {
         let prefix = format!("model.layers.{index}");
         let attention_prefix = format!("{prefix}.self_attn");
         let attention = match attention_kind(index) {
@@ -406,14 +409,16 @@ impl WeightMap {
             let experts = (0..192)
                 .map(|expert| self.mlp(&format!("{mlp_prefix}.experts.{expert}")))
                 .collect::<Result<Vec<_>>>()?;
-            FeedForward::MoE(Moe::new(
-                Router::new(
-                    self.array(&format!("{mlp_prefix}.gate.weight"))?,
-                    self.array(&format!("{mlp_prefix}.gate.e_score_correction_bias"))?,
-                ),
-                experts,
-                self.mlp(&format!("{mlp_prefix}.shared_experts"))?,
-            ))
+            let router = Router::new(
+                self.array(&format!("{mlp_prefix}.gate.weight"))?,
+                self.array(&format!("{mlp_prefix}.gate.e_score_correction_bias"))?,
+            );
+            let shared_expert = self.mlp(&format!("{mlp_prefix}.shared_experts"))?;
+            let moe = match moe_backend {
+                MoeBackend::Legacy => Moe::new(router, experts, shared_expert),
+                MoeBackend::GatherQmm => Moe::new_grouped(router, experts, shared_expert)?,
+            };
+            FeedForward::MoE(moe)
         };
         Ok(DecoderLayer {
             input_layernorm: self.gated_norm(&format!("{prefix}.input_layernorm"))?,
@@ -465,7 +470,7 @@ mod tests {
         ] {
             arrays.insert(format!("{prefix}.{suffix}"), bf16_array(&[0.0; 4], &[2, 2]));
         }
-        let weights = WeightMap { arrays };
+        let mut weights = WeightMap { arrays };
 
         assert!(matches!(
             weights.linear("dense").unwrap(),
