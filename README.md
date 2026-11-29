@@ -1,5 +1,7 @@
 # Why? Because why not?
 
+The name **Gigapepyaka** comes from a simple truth: I really have no idea why anybody would need it. But it is still fun, and I’ll keep supporting and updating it in the future.
+
 `giga-engine` is an experimental, local-only inference engine for **GigaChat4-37B-A4B** on Apple Silicon. The host engine is written in Rust, uses MLX through `mlx-rs`, and includes custom Metal experiments, grouped Q8 MoE execution, chunked prefill, and offline chat-template rendering.
 
 The goal is a Splash-like local engine specialized for one model: explicit local weights, no automatic model downloads, direct generation, benchmarking, and a small OpenAI-compatible HTTP API. This is a systems-engineering project, not a general-purpose model framework.
