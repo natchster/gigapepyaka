@@ -1,0 +1,117 @@
+# Why? Because why not?
+
+`giga-engine` is an experimental, local-only inference engine for **GigaChat4-37B-A4B** on Apple Silicon. The host engine is written in Rust, uses MLX through `mlx-rs`, and includes custom Metal experiments, grouped Q8 MoE execution, chunked prefill, and offline chat-template rendering.
+
+The goal is a Splash-like local engine specialized for one model: explicit local weights, no automatic model downloads, direct generation, benchmarking, and a small OpenAI-compatible HTTP API. This is a systems-engineering project, not a general-purpose model framework.
+
+## License and model sources
+
+**GigaChat4-37B-A4B is not a commercially licensed model.** The checkpoint uses the *Noncommercial License for individuals 1.0*. Use is limited to permitted individual, personal, noncommercial purposes; commercial use, including commercial use of generated outputs, is prohibited. The license contains additional restrictions, including restrictions for organizations. Read the license supplied with the model before using, modifying, or redistributing it.
+
+- [Original GigaChat4-37B-A4B model](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)
+- [GigaChat4-37B-A4B-MLX-Q8 version used by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8)
+
+The engine code and model weights have separate licenses. No model weights are included in this repository.
+
+## Requirements
+
+- An Apple Silicon Mac with **64 GB RAM or more**. The Q8 checkpoint is approximately 41.3 GB before runtime state and caches; machines with less memory are not a supported target.
+- macOS with Metal support.
+- A full Xcode installation at `/Applications/Xcode.app`, not only Command Line Tools; the native build needs Xcode's Metal compiler.
+- A current Rust toolchain.
+- An existing local copy of the Q8 model directory. The engine does not download it for you.
+
+## Build
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+cargo build --release
+```
+
+The binary is produced at `target/release/giga`.
+
+## Inspect a local model
+
+```bash
+export MODEL="$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8"
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+
+target/release/giga inspect --model-dir "$MODEL"
+```
+
+This validates the configuration, shard index, SafeTensors headers, tensor layouts, and Q8 triplets using only local files.
+
+## Generate text
+
+From token IDs:
+
+```bash
+target/release/giga generate \
+  --model-dir "$MODEL" \
+  --prompt-ids 1,12319,128000,128001,895,128000,37612,342,262,80938,3712,16,128001,558,24039,128000,128014,128015,127825 \
+  --max-tokens 24
+```
+
+From text using the model's local tokenizer and chat template:
+
+```bash
+target/release/giga generate \
+  --model-dir "$MODEL" \
+  --prompt "Назови столицу России." \
+  --reasoning false \
+  --max-tokens 24
+```
+
+Useful options:
+
+- `--prefill-chunk-size 256` controls prompt chunking.
+- `--moe-backend gather-qmm` selects the default grouped Q8 implementation; `legacy` retains the original host-dispatch fallback.
+- `--eos-token-id 2` controls normal EOS handling. Benchmarks can use an out-of-vocabulary value such as `4294967295` to force a fixed output length.
+
+## Run the local server
+
+```bash
+target/release/giga serve \
+  --model local/gigachat \
+  --model-dir "$MODEL" \
+  --host 127.0.0.1 \
+  --port 8000
+```
+
+`--model` is the logical API-visible name. `--model-dir` selects the local checkpoint. Missing, moved, unsupported, or incompatible local files fail instead of triggering a download.
+
+The server binds to localhost by default. Its initial API surface includes health/readiness, model discovery, and OpenAI-compatible chat completions:
+
+- `GET /health`
+- `GET /ready`
+- `GET /v1/models`
+- `GET /v1/models/{id}`
+- `POST /v1/chat/completions`
+
+Example:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "local/gigachat",
+    "messages": [{"role": "user", "content": "Назови столицу России."}],
+    "chat_template_kwargs": {"reasoning": false},
+    "max_tokens": 24,
+    "stream": false
+  }'
+```
+
+## Tests
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test --release --all-targets
+```
+
+The suite covers local package validation, malformed SafeTensors, packed Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, tokenization, chat templates, and end-to-end output comparisons. Some tokenizer/integration fixtures require the local model; set `GIGACHAT_MODEL_DIR` if it is stored elsewhere.
+
+## Project status and performance
+
+The engine can run the real Q8 checkpoint locally and reproduces the reference token IDs for the documented Russian instant-mode prompt. Grouped Q8 expert execution removes per-layer host routing reads, and chunked prefill replaces the simplest token-only path.
+
+Performance work is not finished. Qwen parity and stable long-context performance remain open goals. Batched operations can change reduction order and, for some prompts, generated tokens. Experimental kernels may be present but disabled by default. Read `PLAN.md` for the technical roadmap, measurement contract, numerical-oracle strategy, and remaining work.
