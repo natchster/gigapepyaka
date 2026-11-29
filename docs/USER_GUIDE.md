@@ -1,0 +1,242 @@
+# Gigapepyaka user guide
+
+This guide is the detailed operating reference. The README contains only the project introduction, requirements, main commands, and current core performance summary. `docs/BENCHMARKS.md` contains the detailed benchmark evidence.
+
+## Model and license
+
+Gigapepyaka targets **GigaChat4-37B-A4B-MLX-Q8** on Apple Silicon.
+
+- [Original GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)
+- [Q8 checkpoint used by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8)
+
+The model uses the *Noncommercial License for individuals 1.0*. It is for permitted individual, personal, noncommercial use. Commercial use, including commercial use of generated outputs, is prohibited. The license contains additional restrictions, including restrictions for organizations. Read the license distributed with the model before using, modifying, or redistributing it. Engine code and model weights have separate licenses.
+
+Model files are not included. The engine never downloads them automatically.
+
+## Hardware and software requirements
+
+- An Apple Silicon Mac with **64 GiB RAM or more**. The model shards occupy approximately 41.3 GB before runtime state, caches, and operating-system memory.
+- macOS with working Metal support.
+- A full Xcode installation at `/Applications/Xcode.app`. Command Line Tools alone do not supply the required Metal compiler on the reference machine.
+- A current Rust toolchain.
+
+Only the reference Apple M4 Pro/64 GB machine is physically verified. Other 64+ GB Macs must pass `doctor`, release tests, and real-model checks. Their performance and kernel choices need local calibration; compatibility does not imply M4 Pro-level throughput.
+
+## Build
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+cargo build --release
+```
+
+The executable is `target/release/giga`.
+
+Set the model path once:
+
+```bash
+export MODEL="$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8"
+```
+
+The directory must contain `config.json`, `model.safetensors.index.json`, all referenced shards, `tokenizer.json`, `tokenizer_config.json`, and `chat_template.jinja`.
+
+## Check hardware compatibility
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  target/release/giga doctor
+```
+
+`doctor` reports the Apple chip, architecture, RAM, macOS version, Metal runtime, and Metal compiler as JSON. A failed required check produces a nonzero exit status. It verifies prerequisites, not inference performance.
+
+## Inspect the model package
+
+```bash
+target/release/giga inspect --model-dir "$MODEL"
+```
+
+Inspection validates configuration, index relationships, SafeTensors headers, offsets, tensor shapes/dtypes, and Q8 triplets using retained local memory maps. It reports shard, tensor, and Q8-weight counts without downloading or converting model weights.
+
+## Generate text
+
+### Text prompt
+
+```bash
+target/release/giga generate \
+  --model-dir "$MODEL" \
+  --prompt "Назови столицу России." \
+  --reasoning false \
+  --max-tokens 24
+```
+
+`--reasoning` defaults to `true`, matching the local chat template. Use `--reasoning false` for instant mode.
+
+### Exact prompt token IDs
+
+```bash
+target/release/giga generate \
+  --model-dir "$MODEL" \
+  --prompt-ids 1,12319,128000,128001,895,128000,37612,342,262,80938,3712,16,128001,558,24039,128000,128014,128015,127825 \
+  --max-tokens 24
+```
+
+Use exactly one of `--prompt` or `--prompt-ids`. Output JSON contains token IDs, decoded text when available, EOS status, prefill/decode times, and throughput.
+
+### Generation options
+
+- `--max-tokens N`: maximum output tokens; default 24.
+- `--eos-token-id N`: EOS ID; default 2. EOS itself is not included in output IDs.
+- `--prefill-chunk-size N`: prompt chunk size; current default 1024. It must be positive.
+- `--moe-backend gather-qmm|legacy`: grouped device-side expert execution or the original host-dispatch fallback.
+
+For fixed-length benchmarks, use `--eos-token-id 4294967295` to prevent early termination. This intentionally allows EOS IDs to be fed back into subsequent decode steps and is not a normal content-generation setting.
+
+## Local HTTP server
+
+```bash
+target/release/giga serve \
+  --model local/gigachat \
+  --model-dir "$MODEL" \
+  --host 127.0.0.1 \
+  --port 8000
+```
+
+Both options are required. `--model` is the logical API-visible name; `--model-dir` selects the local files. The server never interprets them as a repository to fetch. It binds localhost by default and validates paths before binding.
+
+One dedicated OS thread owns the non-Send MLX model and tokenizer. Requests execute serially; Axum/Tokio are confined to the network boundary.
+
+### Routes
+
+- `GET /health`
+- `GET /ready`
+- `GET /v1/models`
+- `GET /v1/models/{id}`
+- `POST /v1/chat/completions`
+
+### Non-streaming chat
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "local/gigachat",
+    "messages": [{"role": "user", "content": "Назови столицу России."}],
+    "chat_template_kwargs": {"reasoning": false},
+    "max_tokens": 24,
+    "stream": false
+  }'
+```
+
+Responses include OpenAI-shaped choices, usage, finish reasons, `giga_timing`, and `giga_output_sha256`. Timing fields separate template rendering, tokenization, prefill/TTFT, decode, detokenization, and total worker time.
+
+### Streaming chat
+
+Set `"stream": true`. The server emits actual incremental `chat.completion.chunk` SSE records with role/content/reasoning/tool-call deltas, a final usage chunk, and `data: [DONE]`. It does not divide an already completed answer into artificial chunks.
+
+### Reasoning and tools
+
+Reasoning can be controlled with:
+
+- `chat_template_kwargs.reasoning`
+- `chat_template_kwargs.enable_thinking`
+- `reasoning_effort`, where `"none"` disables reasoning
+
+Generated think text is returned separately as `reasoning_content`.
+
+The local template supports multi-turn text, tool definitions, and prior tool-call/result history. GCML calls are converted to OpenAI `tool_calls`, including JSON-typed parameters. Streaming tool calls are buffered until the complete GCML block is available; normal text and reasoning remain incremental. Malformed or incomplete GCML falls back to raw content instead of failing the request.
+
+Current limitations are greedy-only decoding, text-only content, one model request at a time, and no live certification of model-generated tool calls beyond parser/route tests. Explicit nonzero sampling and penalties are rejected rather than silently ignored.
+
+## Benchmark local round trips
+
+Real text prompt:
+
+```bash
+target/release/giga bench \
+  --model-dir "$MODEL" \
+  --prompt "Назови столицу России." \
+  --reasoning false \
+  --max-tokens 64 \
+  --eos-token-id 4294967295 \
+  --samples 3 \
+  --warmups 1
+```
+
+Deterministic synthetic prompt:
+
+```bash
+target/release/giga bench \
+  --model-dir "$MODEL" \
+  --prompt-tokens 1024 \
+  --prompt-seed 0 \
+  --max-tokens 1 \
+  --eos-token-id 4294967295 \
+  --prefill-chunk-size 1024 \
+  --samples 5 \
+  --warmups 2
+```
+
+Use exactly one prompt form. The model loads once. The benchmark reports per-sample token IDs/text, output hashes, and min/mean/max for template rendering, tokenization, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip time, and round-trip output TPS. Use `--output PATH` to save JSON.
+
+Decode uses `N-1` intervals when prefill supplies the first token; round-trip TPS uses all emitted tokens. One-token prefill benchmarks do not measure decode throughput.
+
+## Benchmark real HTTP requests
+
+Start the server separately, then run:
+
+```bash
+target/release/giga bench-http \
+  --url http://127.0.0.1:8000/v1/chat/completions \
+  --model local/gigachat \
+  --prompt "Назови столицу России." \
+  --reasoning false \
+  --max-tokens 7 \
+  --samples 3 \
+  --warmups 1
+```
+
+This performs real plain-HTTP, non-streaming requests and separates client latency, server worker latency, and client overhead. Do not describe direct generation as a network benchmark. Streaming HTTP benchmarking is not currently implemented.
+
+See `docs/BENCHMARKS.md` for current results, historical controls, output hashes, Qwen targets, and numerical limitations.
+
+## Tests
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  cargo test --release --all-targets
+```
+
+Tests cover local package validation, malformed SafeTensors, Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, tokenization, chat templates, server behavior, real TCP exchange, and output hashes.
+
+Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when it is not at the default path. Missing required fixtures fail rather than silently passing.
+
+## Experimental controls and fallbacks
+
+The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
+
+- `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence.
+- `GIGA_MOE_PREFILL=unsorted`: disable sorted grouped-MoE prefill.
+- `GIGA_MOE_Q8=mlx`: force stock sorted MLX grouped Q8 instead of custom tiled kernels.
+- `GIGA_MOE_Q8_PAIR=separate`: disable medium-occupancy gate/up co-scheduling.
+- `GIGA_GDN_RECURRENT=fused`: enable the experimental custom DeltaNet decode recurrence. It is not the default and must not be assumed to preserve every golden output or improve speed.
+
+## Troubleshooting
+
+### Metal compiler is unavailable
+
+Select full Xcode with `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. Do not disable Metal to bypass the native build.
+
+### The model path fails validation
+
+Use the actual Q8 directory, not a repository name. Check that every shard listed in the index exists and has not moved. The engine does not fetch missing files.
+
+### The first request is much slower
+
+Cold model first-touch, grouped-weight preparation, and Metal kernel compilation are expected to differ from warm execution. Use `giga bench` warmups and inspect separate cold/warm results. Model load is not hidden in the warm metrics.
+
+### Memory pressure or allocation failure
+
+Use a 64+ GB Mac and close unrelated memory-intensive workloads. Long contexts require additional cache/workspace memory. Compatibility with 64 GB does not guarantee that every context length or concurrent workload will fit.
+
+### Outputs differ after a numerical optimization
+
+Batched reduction order can change recurrent state and greedy tokens. Preserve the exact fallback, compare token IDs/hashes and recurrent/attention state, and consult `PLAN.md` before accepting a numerical change. Do not update golden outputs merely because a new path is faster.

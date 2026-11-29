@@ -23,7 +23,9 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/serve.rs`: local HTTP API, dedicated generation worker, and output parsing.
 - `src/main.rs`: CLI and server entry points.
 - `PLAN.md`: performance targets, architecture roadmap, and validation contract.
-- `README.md`: user requirements, local usage, current limitations, and current benchmark evidence.
+- `README.md`: concise project introduction, requirements, main commands, and current core TTFT/prefill/decode summary.
+- `docs/BENCHMARKS.md`: detailed benchmark source of truth, historical controls, output hashes, rejected experiments, and reproduction.
+- `docs/USER_GUIDE.md`: detailed setup, generation, serving, benchmark, compatibility, fallback, and troubleshooting instructions.
 
 ## Required build and test commands
 
@@ -85,7 +87,7 @@ Do not optimize from cold, contested, or single-run measurements. Use identical 
 
 Use `giga bench` for one-load local template/tokenization/prefill/decode/detokenization/round-trip metrics and per-run output hashes. Use `giga bench-http` only against a real running server; preserve the distinction between client request latency and `giga_timing` worker metrics. Do not describe direct generation as a network benchmark. `giga doctor` checks compatibility prerequisites but does not certify performance. Only the current M4 Pro/64 GB is physically verified; other 64+ GB Macs need runtime checks and local calibration.
 
-**After every performance-affecting change, update `README.md`'s current benchmark section and the relevant targets in `PLAN.md`.** Include exact output comparison and enough raw conditions for another agent to reproduce the result. Never claim parity from acceptance rate, a fast isolated kernel, or an unstable best-of measurement.
+**After every performance-affecting change, update `docs/BENCHMARKS.md` and the README's core benchmark tables together, then update relevant targets in `PLAN.md`.** `docs/BENCHMARKS.md` is the detailed source of truth. README values must exactly match the corresponding detailed values; never round them differently in a way that changes the reported result. Include exact output comparison and enough raw conditions for another agent to reproduce the result. Never claim parity from acceptance rate, a fast isolated kernel, or an unstable best-of measurement.
 
 ## CLI and server compatibility
 
@@ -101,6 +103,8 @@ Keep health/readiness, model listing, and OpenAI chat response/SSE semantics com
 
 ## Documentation and commits
 
-Update `README.md` when user-facing setup, commands, API behavior, limitations, or benchmark results change. Update `PLAN.md` when implementation decisions, performance targets, numerical policy, or milestone scope change. Update this file when repository structure or agent workflows change.
+Update `README.md` only for concise user-facing setup, main commands, current limitations, or core benchmark summaries. Update `docs/USER_GUIDE.md` for detailed operating behavior and `docs/BENCHMARKS.md` for detailed performance evidence. Update `PLAN.md` when implementation decisions, performance targets, numerical policy, or milestone scope change. Update this file when repository structure or agent workflows change.
+
+Keep the README uncluttered: do not add long benchmark history, rejected experiments, detailed numerical tolerances, or exhaustive option/API documentation to it. Put those in the appropriate `docs/` file. After every relevant update, check that README and `docs/` contain no inconsistent commands, feature claims, targets, or numbers. Run the full release tests before every commit and before every push.
 
 Work milestone by milestone with small local commits. Each commit must leave tests green and the real acceptance path working where it touches inference. Do not commit unrelated changes or unfinished server/inference code. Check the final working tree before considering a milestone complete.
