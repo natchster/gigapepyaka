@@ -35,7 +35,9 @@ The historical stable real-chat ordinary decode measurement is 27.24 tok/s and 3
 
 Parity therefore requires 18.62 ms/token. Approximately 3.64 GB of active linear weights per token implies 195 GB/s at that target before state/cache traffic, around 72% of the M4 Pro's theoretical 273 GB/s bandwidth. This is ambitious and requires measurement at every step.
 
-The current repeated 64-token instant-prompt round-trip harness (one warmup, three samples) measured 43.503 decode tok/s mean, 22.987 ms TPOT, 0.176838 s TTFT, and 39.321 round-trip output tok/s on the M4 Pro/64 GB, with one unique golden output hash. Clean `6ca3b41` measured 35.460 tok/s and 1.960381 s round trip under the same settings, so the retained series improves decode by 22.7%. The >=54 tok/s target remains unmet. This exact-prompt result supplements rather than replaces the stable real-chat baseline or controlled cross-implementation comparisons.
+The repeated 64-token instant-prompt round-trip harness (one warmup, three samples) at `f7b2a41` measured 43.503 decode tok/s mean, 22.987 ms TPOT, 0.176838 s TTFT, and 39.321 round-trip output tok/s on the M4 Pro/64 GB, with one unique golden output hash. Clean `6ca3b41` measured 35.460 tok/s and 1.960381 s round trip under the same settings, so that series improved decode by 22.7%. The >=54 tok/s target remains unmet. This exact-prompt result supplements rather than replaces the stable real-chat baseline or controlled cross-implementation comparisons.
+
+The current prefill working tree adds a GPU-resident fused DeltaNet chunk loop, sorted grouped-Q8 prefill, and a measured 1024-token default chunk. On identical SplitMix64 seed-zero IDs, warm mean throughput at 128/512/1024 tokens improved from 111.309/101.322/87.707 tok/s to 312.549/337.619/365.029 tok/s. Warm 1K TTFT is 2.805264 s, still above the 1.35 s target. Separate-process cold 1K TTFT improved from 16.994307 to 5.285039 s. The original lesa80 Python token-by-token decoder achieved warm means of 27.047/23.251/7.356 tok/s and produced exactly the same first-token hashes at all three lengths. Full conditions, ranges, load times, cold rows, and the chunk sweep are in `README.md`.
 
 ### Current bottlenecks
 
@@ -43,12 +45,15 @@ The current repeated 64-token instant-prompt round-trip harness (one warmup, thr
 - Each token invokes approximately 945 Q8 and 353 BF16 matrix operations. MoE alone accounts for 837 Q8 calls.
 - Prompt processing calls the one-token model path for every token, including the full LM head at each position.
 - MLA caches concatenate the full K/V/index history on every token, causing quadratic copying over a sequence.
-- DeltaNet performs multiple separate passes over FP32 recurrent state. The existing experimental fused kernel is not default because it changes the golden output and has only a small measured benefit.
+- DeltaNet prefill now keeps the whole chunk in one custom Metal recurrence with FP32 `[head,key,value]` state, BF16 beta, FP32 decay, safe FP32 arithmetic, non-fused product/update rounding, and a four-lane mapping of MLX's strided XOR reduction. It matches the GigaChat-sized synthetic output/state bitwise, preserves the known golden hash, and has `GIGA_GDN_PREFILL=legacy` fallback. Decode's older fused experiment remains opt-in.
 - One-step-ahead asynchronous decode now overlaps graph construction/output handling, but 22.987 ms TPOT remains above the 18.52 ms parity budget. Grouped Q8 projection execution and recurrent/attention tensor evaluation are still first-order costs.
 - Current MLA storage uses about 165888 bytes/token across eight layers, approximately 174 GB at 1M tokens.
 - Existing NextN performs additional work and shows no demonstrated net speedup despite 75% acceptance on one prompt.
 - Local output comparisons establish self-agreement, not official-model correctness. Router epsilon, indexer normalization, tie ordering, and reduction order need reference tests.
 - Existing long-prompt benchmarks were affected by heavy unrelated system load and must not be used as clean optimization targets.
+- Per-layer synchronized profiling at 256 tokens attributed 0.760 s to GDN attention, 2.377 s to feedforward/MoE including adjacent norms, 0.047 s to MLA attention, and 0.017 s to output norms in a 3.210 s profile. At 1024 tokens with the retained optimizations, the corresponding values were 0.619/2.862/0.227/0.021 s in a 3.738 s profile. Forced phase evaluation inflated the latter by about 0.99 s relative to uninstrumented runs and is not enabled in production. Grouped MoE remains the dominant bottleneck; MLA attention is smaller at these lengths.
+- Sorting flat expert IDs on device, supplying sorted token/weight indices to `gather_qmm`, and restoring original slot order before route-weight reduction is exact in synthetic chunk tests and substantially improved 1K throughput. The final bitwise-state-preserving DeltaNet variant reaches 351.063 tok/s at 256 chunks and 365.029 at 1024. `GIGA_MOE_PREFILL=unsorted` retains the fallback.
+- Temporary per-projection Q8-to-BF16 dequantization for M>=64, including grouped `gather_mm`, preserved the tested 1K token hash but slowed 1K to 264.441 tok/s and raised peak footprint from about 43.40 to 46.40 GB. It was removed; no BF16 model duplicate is retained.
 
 ### Official inference optimizations to adapt
 
@@ -56,7 +61,7 @@ The GigaChat technical report describes fused query/key/gate projections, fused 
 
 ## Backend decision
 
-Start with `oxiglade/mlx-rs` and targeted custom Metal kernels. It exposes MLX affine Q8, `gather_qmm`, fast RMS norm, advanced indexing, safetensors, and custom MSL kernels. Its in-progress Qwen3.5-MoE code contains related DeltaNet and routed-reduction implementations to use as source references, not stable drop-in dependencies.
+Start with `oxiglade/mlx-rs` and targeted custom Metal kernels. It exposes MLX affine Q8, `gather_qmm`, fast RMS norm, advanced indexing, safetensors, and custom MSL kernels. Its in-progress Qwen3.5-MoE code contains related DeltaNet and routed-reduction implementations to use as source references, not stable drop-in dependencies. The fused prefill loop was adapted from revision `f64029a0cfb778fd9fba5309e31b08c7450ddde7`, `mlx-lm/src/arch/qwen3_5_moe/prefill.metal` (MIT), with GigaChat-specific state layout and cast boundaries.
 
 Rust owns model definitions, strict loading, scheduler, cache ownership, memory accounting, API, and tests. MLX owns the initial tensor runtime. A direct-Metal backend remains an escalation path if profiling shows MLX dispatch prevents parity. Candle is not the first choice because its Metal quantized path targets GGUF/GGUF-like layouts rather than MLX affine triplets.
 
@@ -84,11 +89,11 @@ Qualify ordinary, non-speculative decode before speculative modes.
 |---|---:|---:|---:|
 | Ordinary decode | 43.50 tok/s, 64-token instant prompt | 53.7 tok/s at 1K | >=54 tok/s |
 | TPOT | 22.99 ms, same prompt | 18.62 ms | <=18.6 ms |
-| 1K prefill | No clean measurement | 779.2 tok/s | >=780 tok/s |
-| 1K TTFT | No clean measurement | ~1.3 s implied by PP | <=1.35 s |
+| 1K prefill | 365.03 tok/s warm; 193.75 cold | 779.2 tok/s | >=780 tok/s |
+| 1K TTFT | 2.805 s warm; 5.285 s cold | ~1.3 s implied by PP | <=1.35 s |
 | 4K decode | No clean measurement | 45.3 tok/s | >=45 tok/s |
 | 8K decode | No clean measurement | 37.9 tok/s | >=38 tok/s |
-| Warm-run variability | Severe on long prompts | — | <=5% CV |
+| Warm-run variability | Final 1K range 2.801–2.810 s; 128 set retains one outlier | — | <=5% CV |
 | Correctness | Local self-agreement | — | Official per-op oracle and greedy agreement |
 
 Public Qwen results are targets, not a controlled local comparison. If Qwen is available locally later, run both models with identical token IDs, output lengths, warmups, and synchronization. Do not download it automatically.
@@ -159,8 +164,8 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 - Execute `[tokens,hidden]` projections and grouped token/expert pairs.
 - Compute only the final main LM head and omit cache-only NextN heads.
 - Implement causal multi-query MLA prefill.
-- Measure exact blocked/pipelined DeltaNet against chunked WY/parallel recurrence, preserving an exact fallback.
-- Sweep 256/512/1024/2048 chunks and record temporary-memory peaks.
+- GPU-resident DeltaNet prefill preserving the legacy state layout and cast boundaries is implemented and default, with synthetic output/state tests, real golden-output agreement, and a legacy fallback. Chunked WY/parallel recurrence remains optional future work.
+- The 64/128/256/512/1024 sweep selected 1024 for the current M4 Pro; record temporary-memory peaks for larger future chunks. The 1024 default does not certify every model/hardware combination.
 - Implement dense-prefill/sparse-decode handoff and fused DSA scoring/top-K for longer contexts.
 - Exit: >=780 prefill tok/s and <=1.35 s TTFT at 1K, 4K/8K targets, chunk-invariant output, and no unbounded logits/attention allocations.
 
@@ -194,7 +199,7 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 
 ## Benchmark and validation discipline
 
-`giga bench` keeps template rendering, tokenization, prefill/first-token selection, remaining-token decode, detokenization, and end-to-end local latency distinct. Decode uses `N-1` intervals; round-trip TPS uses all `N` emitted tokens. Model initialization and warmups are excluded from measured summaries. Every warmup/sample output is hashed so exact repeatability is visible rather than inferred from timing stability. `giga bench-http` requires a separately running compatible server and uses real HTTP exchanges; client overhead and server worker latency are separate fields and must never be synthesized from direct generation.
+`giga bench` keeps template rendering, tokenization, prefill/first-token selection, remaining-token decode, detokenization, and end-to-end local latency distinct. `--prompt-tokens N --prompt-seed S` provides deterministic SplitMix64 raw IDs modulo 128256 for exact same-token cross-implementation comparisons; text prompts and deterministic lengths are mutually exclusive. Use fresh processes for cold first-touch/JIT and separate repeated warm runs. Decode uses `N-1` intervals; round-trip TPS uses all `N` emitted tokens. Model initialization and warmups are excluded from measured summaries. Every warmup/sample output is hashed so exact repeatability is visible rather than inferred from timing stability. `giga bench-http` requires a separately running compatible server and uses real HTTP exchanges; client overhead and server worker latency are separate fields and must never be synthesized from direct generation.
 
 Only the current M4 Pro/64 GB system is physically verified. Do not generalize its throughput or kernel calibration to other 64+ GB Apple Silicon Macs: run `doctor`, release tests, real acceptance prompts, and repeated local benchmarks on each target. `doctor` is a prerequisite check, not proof of model correctness or performance.
 

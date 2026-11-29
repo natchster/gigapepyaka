@@ -68,8 +68,9 @@ target/release/giga generate \
 
 Useful options:
 
-- `--prefill-chunk-size 256` controls prompt chunking.
+- `--prefill-chunk-size 1024` controls prompt chunking; 1024 is the measured default on the verified M4 Pro.
 - `--moe-backend gather-qmm` selects the default grouped Q8 implementation; `legacy` retains the original host-dispatch fallback.
+- Prefill uses the fused GPU-resident DeltaNet recurrence and sorted grouped Q8 experts by default. `GIGA_GDN_PREFILL=legacy` and `GIGA_MOE_PREFILL=unsorted` select the original prefill fallbacks.
 - `--eos-token-id 2` controls normal EOS handling. Benchmarks can use an out-of-vocabulary value such as `4294967295` to force a fixed output length.
 
 ## Check hardware compatibility
@@ -92,12 +93,14 @@ target/release/giga bench \
   --reasoning false \
   --max-tokens 64 \
   --eos-token-id 4294967295 \
-  --prefill-chunk-size 256 \
+  --prefill-chunk-size 1024 \
   --moe-backend gather-qmm \
   --output bench-local.json
 ```
 
-The model is loaded once. Every warmup and measured sample rerenders and retokenizes the real prompt, creates fresh generation state, and records the generated token IDs' SHA-256 hash (little-endian `u32`, matching the acceptance hash convention). Warmups are excluded from timing summaries, but their hashes are included in the repeatability check. `--output` is optional; without it, results are printed only. The command prints per-sample results and min/mean/max summaries for template rendering, tokenization, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip latency, and round-trip output TPS.
+For exact-length raw-token comparisons, replace `--prompt ...` with `--prompt-tokens 1024 --prompt-seed 0`. This generates SplitMix64 IDs modulo the vocabulary size, bypasses the chat template, and uses the same IDs for every run. `--reasoning` has no effect in this mode. Use a separate process with `--warmups 0 --samples 1` for cold first-touch/JIT, and multiple warmups/samples in another process for warm measurements.
+
+The model is loaded once. Text-prompt warmups and samples rerender and retokenize the prompt; deterministic prompts regenerate the same raw IDs. Every run creates fresh generation state and records the generated token IDs' SHA-256 hash (little-endian `u32`, matching the acceptance hash convention). Warmups are excluded from timing summaries, but their hashes are included in the repeatability check. `--output` is optional; without it, results are printed only. The command prints per-sample results and min/mean/max summaries for template rendering, tokenization/deterministic-ID generation, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip latency, and round-trip output TPS.
 
 Metric boundaries:
 
@@ -172,25 +175,51 @@ The suite covers local package validation, malformed SafeTensors, packed Q8 arit
 
 ## Current local benchmark
 
-The current engine and its clean `6ca3b41` baseline were measured separately on the physically verified M4 Pro/64 GB, macOS 27.0, AC power, grouped Q8 backend, 256-token prefill chunks, the instant Russian prompt (19 tokens), 64 output tokens, and EOS disabled. Each process used one warmup and three samples. No thermal warnings were recorded; heavily contended exploratory runs were excluded rather than reported as performance results.
+The current engine and its clean `6ca3b41` baseline were measured separately on the physically verified M4 Pro/64 GB, macOS 27.0, AC power, grouped Q8 backend, 1024-token prefill chunks, the instant Russian prompt (19 tokens), 64 output tokens, and EOS disabled. Each process used one warmup and three samples. No thermal warnings were recorded; heavily contended exploratory runs were excluded rather than reported as performance results.
 
 | Metric | Baseline mean | Current min | Current mean | Current max |
 |---|---:|---:|---:|---:|
-| TTFT / prefill, s | 0.181157 | 0.176635 | 0.176838 | 0.177242 |
-| Decode, tok/s | 35.460355 | 43.455437 | 43.502733 | 43.530299 |
-| Decode TPOT, ms | 28.201 | 22.973 | 22.987 | 23.012 |
-| Full local round-trip, s | 1.960381 | 1.626406 | 1.627642 | 1.629031 |
-| Round-trip output, tok/s | 32.646798 | 39.287151 | 39.320707 | 39.350570 |
+| TTFT / prefill, s | 0.181157 | 0.099713 | 0.099994 | 0.100548 |
+| Decode, tok/s | 35.460355 | 43.440769 | 43.457576 | 43.469736 |
+| Decode TPOT, ms | 28.201 | 23.005 | 23.011 | 23.020 |
+| Full local round-trip, s | 1.960381 | 1.551914 | 1.552393 | 1.552801 |
+| Round-trip output, tok/s | 32.646798 | 41.215830 | 41.226681 | 41.239387 |
 
-Current model load took 8.373583 s. Mean template rendering, tokenization, and final detokenization were 0.000074 s, 0.000064 s, and 0.000042 s respectively. The warmup and all samples produced identical token IDs with little-endian-`u32` SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. Early-EOS generation separately returned `[9375,10383,2356,3712,783,21900,16]` with `stopped_on_eos: true`.
+Current model load took 8.383027 s. Mean template rendering, tokenization, and final detokenization were 0.000064 s, 0.000052 s, and 0.000019 s respectively. The warmup and all samples produced identical token IDs with little-endian-`u32` SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. Early-EOS generation separately returned `[9375,10383,2356,3712,783,21900,16]` with `stopped_on_eos: true`.
 
-This is a 22.7% decode improvement over `6ca3b41`, but the >=54 tok/s target is not achieved. The retained changes cache MLX-compiled SiLU, compile dense GatedNorm and Q8 MLP graphs once per inference thread, compile grouped clipped SwiGLU, jointly evaluate greedy validation/argmax, skip the monotonic soft cap during decode selection, and submit one decode step ahead asynchronously. Grouped MoE and chunked prefill behavior remain intact. Custom GatedNorm Metal fusion, extra residual/GDN fusion, fast MLA attention, shared RoPE tables, and router preconversion were not retained because they were slower or changed the golden output.
+This is a 22.7% decode improvement over `6ca3b41`, but the >=54 tok/s target is not achieved. The retained changes cache MLX-compiled SiLU, compile dense GatedNorm and Q8 MLP graphs once per inference thread, compile grouped clipped SwiGLU, jointly evaluate greedy validation/argmax, skip the monotonic soft cap during decode selection, and submit one decode step ahead asynchronously. Grouped MoE and chunked prefill behavior remain intact; the new fused prefill recurrence preserves the golden hash through explicit non-fused FP32 rounding and legacy-compatible reduction order. Custom GatedNorm Metal fusion, extra residual/GDN decode fusion, fast MLA attention, shared RoPE tables, and router preconversion were not retained because they were slower or changed the golden output.
 
 The local artifacts were pinned by SHA-256: config `2c1afd344313d1517a198ac92190270fc0314cf246f6cb4ed9268c9fef9fb774`, weight index `77afa5df0f6b0b9d8a04985e1ee466c4c93e6bf9aa6fa71d4c0b751fa927303d`, per-shard weight-hash manifest `dc5b9137689161af8f6a376fc235fae75c59a51af1598e8490cd6a663c9780c3`, tokenizer `359786e8a6ef4574d560d34c870ebb129120a0353b4ddd3960c36a50808d72f3`, and chat template `3446d26c36c28cc5af809c109d9764669c381c63ab5d84acafb55702ce65c5ef`.
 
 These are exact-prompt local measurements, not universal numerical stability, a controlled Python comparison, or proof of Qwen parity. Full output IDs and per-sample metrics are emitted by `giga bench --output ...`.
 
 **Maintenance note for agents:** update this benchmark section after every performance-affecting change. Use identical prompt IDs, output lengths, model artifacts, and metric definitions on both sides; report warm-up, cache, load, and power conditions; and use interleaved repeated results when a reliable harness is available.
+
+## Current prefill benchmark
+
+The clean `f7b2a41` baseline and current working tree were measured on the same M4 Pro/64 GB, macOS 27.0, AC power (`powermode 2`), with no thermal or performance warnings. Runs used deterministic SplitMix64 seed-zero prompt IDs, one output token, EOS disabled, grouped Q8, and no other GPU benchmark running. Baseline chunks were 256 tokens; the final default is 1024. Cold rows are separate processes with no warmup. Warm rows use two warmups and three measured samples, fresh state, and one model load. Means include all outliers.
+
+| Prompt tokens | Baseline warm TTFT, s | Final warm TTFT, s | Baseline warm tok/s | Final warm tok/s | Final cold TTFT, s | Final cold tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| 128 | 1.150454 | 0.411247 | 111.309 | 312.549 | 4.021769 | 31.827 |
+| 512 | 5.088346 | 1.516953 | 101.322 | 337.619 | 4.717195 | 108.539 |
+| 1024 | 12.711365 | 2.805264 | 87.707 | 365.029 | 5.285039 | 193.754 |
+
+Baseline cold TTFT was 5.419026/12.112550/16.994307 s at 128/512/1024 (23.620/42.270/60.255 tok/s). Final warm TTFT ranges were 0.391560–0.449620, 1.480472–1.539396, and 2.800588–2.810454 s. The 128-token set's 0.449620 s outlier is included; the final 1K set was stable within 0.4%, but universal <=5% CV across prompt lengths is not claimed.
+
+Final model loads took 8.288279/8.303143/8.299125 s for the warm 128/512/1024 processes, versus 8.277708/8.320739/8.260668 s at baseline. Cold final peak memory footprints were 41.67/42.55/43.41 GB respectively. Model loading and first-touch/JIT are distinct from warm steady-state execution.
+
+The original lesa80 `Decoder` (`generate.py` SHA-256 `5f4769a22ebc3d5756e613af313f1e855674ad027c8da87b5261777ebaf80ebe`), using Python 3.12.11 and MLX 0.32.4, processed the same IDs token by token. Its warm mean TTFT was 4.734515/22.060637/139.275982 s (27.047/23.251/7.356 tok/s). Separate-process Python cold TTFT was 8.961881/23.735982/88.517949 s (14.283/21.571/11.568 tok/s), with lazy initialization around 0.094–0.096 s. That initialization is not comparable to Rust's eager grouped-weight packing; first-touch is in Python's cold prefill. Rust and Python produced the same first token and hash at every length: `5653b365…e61` (128), `b3e0adaf…1fe` (512), and `cec7aba2…78b` (1024).
+
+The 1K chunk sweep, using fused DeltaNet and sorted Q8 with two warmups and three samples, selected 1024:
+
+| Chunk | 64 | 128 | 256 | 512 | 1024 |
+|---|---:|---:|---:|---:|---:|
+| Warm prefill tok/s | 260.262 | 325.610 | 351.063 | 333.630 | 365.029 |
+
+Every chunk produced the same 1K output hash. The fused GigaChat-sized synthetic test matches legacy output and final recurrent state bitwise from a nonzero prefix, and the real 64-token output retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. A separate large-M experiment temporarily dequantized each active projection to BF16, including grouped experts, without retaining a BF16 model. It was memory-safe but slower: 264.441 tok/s and 3.872321 s at 1K, with a 46.40 GB peak footprint versus 43.41 GB for final Q8. Its output hash matched, but the losing path was removed.
+
+The ~779 tok/s public Qwen reference and <=1.35 s 1K TTFT targets are not reached. The remaining first-order cost is grouped MoE; instrumented runs also show smaller fused DeltaNet and MLA attention components. Forced per-phase evaluation added about 0.99 s to a 1K profile and was removed from production. See `PLAN.md` for the profile breakdown and remaining limitations.
 
 ## Project status and performance
 

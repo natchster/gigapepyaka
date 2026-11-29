@@ -165,7 +165,13 @@ impl GroupedLinear {
         Ok(grouped)
     }
 
-    fn gather(&self, x: &Array, ids: &Array, lhs_indices: Option<&Array>) -> Result<Array> {
+    fn gather(
+        &self,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        sorted: bool,
+    ) -> Result<Array> {
         Ok(ops::gather_qmm(
             x,
             &self.weight,
@@ -178,7 +184,7 @@ impl GroupedLinear {
                 transpose: true,
                 lhs_indices,
                 rhs_indices: Some(ids),
-                sorted_indices: false,
+                sorted_indices: sorted,
             },
         )?)
     }
@@ -221,39 +227,59 @@ impl GroupedExperts {
         let input = x.reshape(&[1, 1, x.size() as i32])?;
         let gate = self
             .gate_proj
-            .gather(&input, ids, Some(&self.zero_index))?
+            .gather(&input, ids, Some(&self.zero_index), false)?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
         let up = self
             .up_proj
-            .gather(&input, ids, Some(&self.zero_index))?
+            .gather(&input, ids, Some(&self.zero_index), false)?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
         let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
         self.down_proj
-            .gather(&hidden, ids, None)?
+            .gather(&hidden, ids, None, false)?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
     fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<Array> {
+        static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sorted =
+            *SORTED.get_or_init(|| std::env::var("GIGA_MOE_PREFILL").as_deref() != Ok("unsorted"));
+        self.forward_gather_chunk_impl(x, ids, sorted)
+    }
+
+    fn forward_gather_chunk_impl(&self, x: &Array, ids: &Array, sorted: bool) -> Result<Array> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
         let token_indices = Array::arange::<_, u32>(None, tokens, None)?;
-        let lhs_indices = Array::repeat::<u32>(&token_indices, EXPERTS_PER_TOKEN as i32)?;
+        let token_indices = Array::repeat::<u32>(&token_indices, EXPERTS_PER_TOKEN as i32)?;
+        let (ids, lhs_indices, restore) = if sorted {
+            let order = ops::argsort_axis(&ids, 0)?;
+            (
+                ids.take_axis(&order, 0)?,
+                token_indices.take_axis(&order, 0)?,
+                Some(ops::argsort_axis(&order, 0)?),
+            )
+        } else {
+            (ids, token_indices, None)
+        };
         let gate = self
             .gate_proj
-            .gather(&input, &ids, Some(&lhs_indices))?
-            .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?;
+            .gather(&input, &ids, Some(&lhs_indices), sorted)?
+            .reshape(&[slots, -1])?;
         let up = self
             .up_proj
-            .gather(&input, &ids, Some(&lhs_indices))?
-            .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])?;
+            .gather(&input, &ids, Some(&lhs_indices), sorted)?
+            .reshape(&[slots, -1])?;
         let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[slots, 1, -1])?;
-        self.down_proj
-            .gather(&hidden, &ids, None)?
-            .reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])
+        let output = self.down_proj.gather(&hidden, &ids, None, sorted)?;
+        let output = match restore {
+            Some(restore) => output.take_axis(&restore, 0)?,
+            None => output,
+        };
+        output.reshape(&[tokens, EXPERTS_PER_TOKEN as i32, -1])
     }
 
     fn forward_selected(&self, x: &Array, host_ids: &[i32]) -> Result<Array> {
@@ -821,6 +847,17 @@ mod tests {
             assert_chunk_forward_matches_single(moe, &x.reshape(&[1, 64]).unwrap());
             assert_chunk_forward_matches_single(moe, &chunk);
         }
+        let ExpertStorage::Grouped(experts) = &grouped.experts.storage else {
+            unreachable!()
+        };
+        let ids = grouped.router.route_chunk(&chunk).unwrap().ids;
+        let expected = experts
+            .forward_gather_chunk_impl(&chunk, &ids, false)
+            .unwrap();
+        let sorted = experts
+            .forward_gather_chunk_impl(&chunk, &ids, true)
+            .unwrap();
+        assert_same_output(&sorted, &expected);
     }
 
     #[test]

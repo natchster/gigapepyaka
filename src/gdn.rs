@@ -302,25 +302,31 @@ impl GatedDeltaNet {
             .reshape(&[tokens, self.shape.num_value_heads])?;
         let decay = decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
 
-        let mut recurrent_state = state.recurrent_state.clone();
-        let mut outputs = Vec::with_capacity(tokens as usize);
-        for token in 0..tokens {
-            let (next_state, out) = recurrent_step(
-                &recurrent_state,
-                &q.try_index(token)?,
-                &k.try_index(token)?,
-                &v.try_index(token)?,
-                &b.try_index(token)?,
-                &decay.try_index(token)?,
-                &self.shape,
-            )?;
-            recurrent_state = next_state;
-            outputs.push(out);
-        }
+        static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fused =
+            *FUSED.get_or_init(|| std::env::var("GIGA_GDN_PREFILL").as_deref() != Ok("legacy"));
+        let (recurrent_state, out) = if fused && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+            fused_recurrent_prefill(&state.recurrent_state, &q, &k, &v, &b, &decay, &self.shape)?
+        } else {
+            let mut recurrent_state = state.recurrent_state.clone();
+            let mut outputs = Vec::with_capacity(tokens as usize);
+            for token in 0..tokens {
+                let (next_state, out) = recurrent_step(
+                    &recurrent_state,
+                    &q.try_index(token)?,
+                    &k.try_index(token)?,
+                    &v.try_index(token)?,
+                    &b.try_index(token)?,
+                    &decay.try_index(token)?,
+                    &self.shape,
+                )?;
+                recurrent_state = next_state;
+                outputs.push(out);
+            }
+            (recurrent_state, ops::stack(&outputs, 0)?)
+        };
 
-        let out = ops::stack(&outputs, 0)?
-            .as_dtype(Dtype::Bfloat16)?
-            .as_dtype(Dtype::Float32)?;
+        let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
         let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
         let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
         let z = z
@@ -547,6 +553,132 @@ if (lane == 0) {
                 ],
                 ..Default::default()
             },
+        )?
+    };
+    let out = outputs.remove(1);
+    let state = outputs.remove(0);
+    Ok((state, out))
+}
+
+fn fused_recurrent_prefill(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    b: &Array,
+    decay: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    assert_eq!(*shape, GatedDeltaNetShape::GIGACHAT4);
+    let tokens = q.shape()[0];
+    assert!(tokens > 0);
+    assert_eq!(state.shape(), [32, 128, 128]);
+    assert_eq!(state.dtype(), Dtype::Float32);
+    assert_eq!(q.shape(), [tokens, 32, 128]);
+    assert_eq!(k.shape(), [tokens, 32, 128]);
+    assert_eq!(q.dtype(), Dtype::Float32);
+    assert_eq!(k.dtype(), Dtype::Float32);
+    assert_eq!(v.shape(), [tokens, 32 * 128]);
+    assert_eq!(v.dtype(), Dtype::Bfloat16);
+    assert_eq!(b.shape(), [tokens, 32]);
+    assert_eq!(b.dtype(), Dtype::Bfloat16);
+    assert_eq!(decay.shape(), [tokens, 32]);
+    assert_eq!(decay.dtype(), Dtype::Float32);
+    let beta = nn::sigmoid(b)?;
+    let kernel = MetalKernel::new(
+        "giga_gdn_recurrent_prefill",
+        &["state_in", "q", "k", "v", "beta", "decay"],
+        &["state_out", "out"],
+        r#"
+#pragma METAL fp math_mode(safe)
+// Copyright © 2025 Apple Inc. MIT license.
+// Adapted from oxiglade/mlx-rs Qwen3.5 prefill.metal, revision f64029a0.
+constexpr int Dk = 128;
+constexpr int Dv = 128;
+constexpr int Hv = 32;
+constexpr int lanes_per_row = 4;
+constexpr int rows_per_simdgroup = 32 / lanes_per_row;
+constexpr int values_per_lane = Dk / lanes_per_row;
+constexpr int partials_per_lane = values_per_lane / 4;
+const int T = q_shape[0];
+const int head = thread_position_in_grid.z;
+const int lane = thread_index_in_simdgroup;
+const int row_in_simdgroup = lane / lanes_per_row;
+const int lane_in_row = lane & (lanes_per_row - 1);
+const int value_dim = thread_position_in_grid.y * rows_per_simdgroup + row_in_simdgroup;
+float values[values_per_lane];
+for (int i = 0; i < values_per_lane; ++i) {
+    int key_dim = lane_in_row * partials_per_lane + i / 4 + 32 * (i % 4);
+    values[i] = state_in[(head * Dk + key_dim) * Dv + value_dim];
+}
+for (int token = 0; token < T; ++token) {
+    float partial[partials_per_lane];
+    for (int part = 0; part < partials_per_lane; ++part) {
+        float acc = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            int element = part * 4 + i;
+            int key_dim = lane_in_row * partials_per_lane + part + 32 * i;
+            values[element] *= decay[token * Hv + head];
+            volatile float product = values[element] * k[(token * Hv + head) * Dk + key_dim];
+            acc += product;
+        }
+        partial[part] = acc;
+    }
+    float prediction =
+        ((partial[0] + partial[1]) + (partial[2] + partial[3])) +
+        ((partial[4] + partial[5]) + (partial[6] + partial[7]));
+    prediction += simd_shuffle_xor(prediction, 1);
+    prediction += simd_shuffle_xor(prediction, 2);
+    float delta = (float(v[(token * Hv + head) * Dv + value_dim]) - prediction) *
+        float(beta[token * Hv + head]);
+    for (int part = 0; part < partials_per_lane; ++part) {
+        float acc = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            int element = part * 4 + i;
+            int key_dim = lane_in_row * partials_per_lane + part + 32 * i;
+            volatile float update = k[(token * Hv + head) * Dk + key_dim] * delta;
+            values[element] += update;
+            volatile float product = values[element] * q[(token * Hv + head) * Dk + key_dim];
+            acc += product;
+        }
+        partial[part] = acc;
+    }
+    float result =
+        ((partial[0] + partial[1]) + (partial[2] + partial[3])) +
+        ((partial[4] + partial[5]) + (partial[6] + partial[7]));
+    result += simd_shuffle_xor(result, 1);
+    result += simd_shuffle_xor(result, 2);
+    if (lane_in_row == 0) {
+        out[(token * Hv + head) * Dv + value_dim] = result / metal::sqrt(float(Dk));
+    }
+}
+for (int i = 0; i < values_per_lane; ++i) {
+    int key_dim = lane_in_row * partials_per_lane + i / 4 + 32 * (i % 4);
+    state_out[(head * Dk + key_dim) * Dv + value_dim] = values[i];
+}
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: each value row owns disjoint state elements; one lane writes each output.
+        kernel.apply(
+            &[state, q, k, v, &beta, decay],
+            &[
+                MetalKernelOutput {
+                    shape: vec![32, 128, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![tokens, 32, 128],
+                    dtype: Dtype::Float32,
+                },
+            ],
+            (32, 16, 32),
+            (32, 1, 1),
+            Default::default(),
         )?
     };
     let out = outputs.remove(1);
@@ -1046,6 +1178,117 @@ mod tests {
     #[test]
     fn fused_recurrent_matches_legacy_with_gigachat4_dimensions() {
         assert_fused_recurrent_matches_legacy(GatedDeltaNetShape::GIGACHAT4, 2);
+    }
+
+    #[test]
+    fn fused_prefill_matches_legacy_outputs_and_nonzero_final_state() {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let tokens = 3_i32;
+        let key_width = (shape.num_key_heads * shape.head_dim) as usize;
+        let value_width = shape.value_size() as usize;
+        let heads = shape.num_value_heads as usize;
+        let q = bf16_array(
+            &(0..tokens as usize * key_width)
+                .map(|index| ((index * 13 + 1) % 257) as f32 / 128.0 - 1.0)
+                .collect::<Vec<_>>(),
+            &[tokens, shape.num_key_heads * shape.head_dim],
+        );
+        let k = bf16_array(
+            &(0..tokens as usize * key_width)
+                .map(|index| ((index * 17 + 7) % 251) as f32 / 128.0 - 1.0)
+                .collect::<Vec<_>>(),
+            &[tokens, shape.num_key_heads * shape.head_dim],
+        );
+        let q = normalize_and_repeat(&q, &shape).unwrap();
+        let k = normalize_and_repeat(&k, &shape).unwrap();
+        let v = bf16_array(
+            &(0..tokens as usize * value_width)
+                .map(|index| ((index * 11 + 3) % 127) as f32 / 128.0 - 0.5)
+                .collect::<Vec<_>>(),
+            &[tokens, shape.num_value_heads * shape.head_dim],
+        );
+        let b = bf16_array(
+            &(0..tokens as usize * heads)
+                .map(|index| (index % 31) as f32 / 16.0 - 1.0)
+                .collect::<Vec<_>>(),
+            &[tokens, shape.num_value_heads],
+        );
+        let a = bf16_array(
+            &(0..tokens as usize * heads)
+                .map(|index| (index % 37) as f32 / 32.0 - 0.5)
+                .collect::<Vec<_>>(),
+            &[tokens, shape.num_value_heads],
+        );
+        let a_log = bf16_array(
+            &(0..heads)
+                .map(|head| head as f32 / 64.0 - 0.25)
+                .collect::<Vec<_>>(),
+            &[shape.num_value_heads],
+        );
+        let dt_bias = bf16_array(
+            &(0..heads)
+                .map(|head| 0.5 - head as f32 / 64.0)
+                .collect::<Vec<_>>(),
+            &[shape.num_value_heads],
+        );
+        let decay = decay_factor(&a, &a_log, &dt_bias).unwrap();
+        let initial = Array::from_slice(
+            &(0..heads * 128 * 128)
+                .map(|index| ((index * 13 % 257) as f32 - 128.0) / 512.0)
+                .collect::<Vec<_>>(),
+            &[32, 128, 128],
+        );
+        let mut expected_state = initial.clone();
+        let mut expected_outputs = Vec::new();
+        for token in 0..tokens {
+            let (next, out) = recurrent_step(
+                &expected_state,
+                &q.try_index(token).unwrap(),
+                &k.try_index(token).unwrap(),
+                &v.try_index(token).unwrap(),
+                &b.try_index(token).unwrap(),
+                &decay.try_index(token).unwrap(),
+                &shape,
+            )
+            .unwrap();
+            expected_state = next;
+            expected_outputs.push(out);
+        }
+        let expected_out = ops::stack(&expected_outputs, 0).unwrap();
+
+        let (actual_state, actual_out) =
+            fused_recurrent_prefill(&initial, &q, &k, &v, &b, &decay, &shape).unwrap();
+
+        assert_eq!(actual_state.shape(), [32, 128, 128]);
+        assert_eq!(actual_state.dtype(), Dtype::Float32);
+        assert_eq!(actual_out.shape(), [tokens, 32, 128]);
+        assert_eq!(actual_out.dtype(), Dtype::Float32);
+        let actual_values = actual_state.to_vec_exact::<f32>().unwrap();
+        let expected_values = expected_state.to_vec_exact::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual_values.iter().zip(&expected_values).enumerate()
+        {
+            assert_eq!(actual, expected, "state element {index}");
+        }
+        let actual_values = actual_out.to_vec_exact::<f32>().unwrap();
+        let expected_values = expected_out.to_vec_exact::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual_values.iter().zip(&expected_values).enumerate()
+        {
+            assert_eq!(actual, expected, "output element {index}");
+        }
+        assert!(
+            actual_state
+                .to_vec_exact::<f32>()
+                .unwrap()
+                .iter()
+                .all(|x| x.is_finite())
+        );
+        assert!(
+            actual_out
+                .to_vec_exact::<f32>()
+                .unwrap()
+                .iter()
+                .all(|x| x.is_finite())
+        );
     }
 
     fn assert_prefill_matches_decode(

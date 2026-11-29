@@ -46,13 +46,25 @@ enum Command {
     /// Check Apple Silicon, memory, macOS, and Metal compatibility.
     Doctor,
     /// Benchmark complete local generation round trips with one model load.
+    #[command(group(
+        ArgGroup::new("benchmark_input")
+            .required(true)
+            .multiple(false)
+            .args(["prompt", "prompt_tokens"])
+    ))]
     Bench {
         /// Existing local model directory.
         #[arg(long = "model-dir", alias = "model", value_name = "PATH")]
         model_dir: PathBuf,
         /// Real user text rendered with the local chat template for every run.
         #[arg(long, value_name = "TEXT")]
-        prompt: String,
+        prompt: Option<String>,
+        /// Exact raw-token prompt length, generated deterministically without a chat template.
+        #[arg(long, value_parser = parse_positive_usize)]
+        prompt_tokens: Option<usize>,
+        /// SplitMix64 seed for --prompt-tokens.
+        #[arg(long, conflicts_with = "prompt")]
+        prompt_seed: Option<u64>,
         /// Number of measured runs after warmups.
         #[arg(long, default_value_t = 3, value_parser = parse_positive_usize)]
         samples: usize,
@@ -186,6 +198,8 @@ fn main() -> Result<()> {
         Command::Bench {
             model_dir,
             prompt,
+            prompt_tokens,
+            prompt_seed,
             samples,
             warmups,
             output,
@@ -197,6 +211,8 @@ fn main() -> Result<()> {
         } => bench::run_local(LocalBenchmarkConfig {
             model_dir,
             prompt,
+            prompt_tokens,
+            prompt_seed: prompt_seed.unwrap_or_default(),
             samples,
             warmups,
             output,
@@ -492,7 +508,61 @@ mod tests {
     }
 
     #[test]
-    fn prefill_chunk_size_defaults_to_256_and_rejects_zero() {
+    fn benchmark_accepts_exactly_one_deterministic_or_text_prompt() {
+        let cli = Cli::try_parse_from([
+            "giga",
+            "bench",
+            "--model-dir",
+            "model",
+            "--prompt-tokens",
+            "1024",
+            "--prompt-seed",
+            "7",
+        ])
+        .unwrap();
+        let Command::Bench {
+            prompt,
+            prompt_tokens,
+            prompt_seed,
+            ..
+        } = cli.command
+        else {
+            unreachable!()
+        };
+        assert_eq!(prompt, None);
+        assert_eq!(prompt_tokens, Some(1024));
+        assert_eq!(prompt_seed, Some(7));
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "bench",
+                "--model-dir",
+                "model",
+                "--prompt",
+                "hello",
+                "--prompt-tokens",
+                "128",
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["giga", "bench", "--model-dir", "model"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "giga",
+                "bench",
+                "--model-dir",
+                "model",
+                "--prompt",
+                "hello",
+                "--prompt-seed",
+                "7",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn prefill_chunk_size_defaults_to_1024_and_rejects_zero() {
         let default = Cli::try_parse_from([
             "giga",
             "generate",

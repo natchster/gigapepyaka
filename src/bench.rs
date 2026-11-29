@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    engine::{GenerationResult, GigaChat4},
+    engine::{GenerationResult, GigaChat4, VOCAB_SIZE},
     moe::MoeBackend,
     serve::WorkerTimings,
     tokenizer::LocalTokenizer,
@@ -22,7 +22,9 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct LocalBenchmarkConfig {
     pub model_dir: PathBuf,
-    pub prompt: String,
+    pub prompt: Option<String>,
+    pub prompt_tokens: Option<usize>,
+    pub prompt_seed: u64,
     pub samples: usize,
     pub warmups: usize,
     pub output: Option<PathBuf>,
@@ -47,7 +49,9 @@ pub struct HttpBenchmarkConfig {
 
 #[derive(Debug, Serialize)]
 struct BenchmarkSettings {
-    prompt: String,
+    prompt: Option<String>,
+    prompt_tokens: Option<usize>,
+    prompt_seed: Option<u64>,
     samples: usize,
     warmups: usize,
     reasoning: bool,
@@ -145,6 +149,8 @@ pub fn run_local(config: LocalBenchmarkConfig) -> Result<()> {
         model_load_seconds,
         settings: BenchmarkSettings {
             prompt: config.prompt.clone(),
+            prompt_tokens: config.prompt_tokens,
+            prompt_seed: config.prompt_tokens.map(|_| config.prompt_seed),
             samples: config.samples,
             warmups: config.warmups,
             reasoning: config.reasoning,
@@ -176,15 +182,29 @@ fn local_sample(
 ) -> Result<LocalBenchmarkSample> {
     let round_trip_start = Instant::now();
     let template_start = Instant::now();
-    let rendered = tokenizer
-        .render_user(&config.prompt, config.reasoning)
-        .context("could not render the prompt with the local chat template")?;
-    let template_seconds = template_start.elapsed().as_secs_f64();
-    let tokenization_start = Instant::now();
-    let prompt_ids = tokenizer
-        .encode(&rendered)
-        .context("could not tokenize the rendered prompt")?;
-    let tokenization_seconds = tokenization_start.elapsed().as_secs_f64();
+    let (prompt_ids, template_seconds, tokenization_seconds) =
+        match (&config.prompt, config.prompt_tokens) {
+            (Some(prompt), None) => {
+                let rendered = tokenizer
+                    .render_user(prompt, config.reasoning)
+                    .context("could not render the prompt with the local chat template")?;
+                let template_seconds = template_start.elapsed().as_secs_f64();
+                let tokenization_start = Instant::now();
+                let prompt_ids = tokenizer
+                    .encode(&rendered)
+                    .context("could not tokenize the rendered prompt")?;
+                (
+                    prompt_ids,
+                    template_seconds,
+                    tokenization_start.elapsed().as_secs_f64(),
+                )
+            }
+            (None, Some(tokens)) => {
+                let prompt_ids = deterministic_prompt(tokens, config.prompt_seed);
+                (prompt_ids, 0.0, template_start.elapsed().as_secs_f64())
+            }
+            _ => bail!("exactly one text prompt or deterministic prompt length is required"),
+        };
     let generated = model
         .generate_with_prefill_chunk_size(
             &prompt_ids,
@@ -363,7 +383,9 @@ pub fn run_http(config: HttpBenchmarkConfig) -> Result<()> {
         url: config.url,
         model: config.model,
         settings: BenchmarkSettings {
-            prompt: config.prompt,
+            prompt: Some(config.prompt),
+            prompt_tokens: None,
+            prompt_seed: None,
             samples: config.samples,
             warmups: config.warmups,
             reasoning: config.reasoning,
@@ -645,6 +667,19 @@ fn validate_sample_count(samples: usize) -> Result<()> {
     Ok(())
 }
 
+pub fn deterministic_prompt(tokens: usize, seed: u64) -> Vec<u32> {
+    let mut state = seed;
+    (0..tokens)
+        .map(|_| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut value = state;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((value ^ (value >> 31)) % u64::from(VOCAB_SIZE)) as u32
+        })
+        .collect()
+}
+
 fn rate(tokens: usize, seconds: f64) -> f64 {
     if seconds > 0.0 {
         tokens as f64 / seconds
@@ -743,6 +778,16 @@ fn save_report(report: &impl Serialize, output: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_prompt_is_repeatable_seeded_and_in_vocabulary() {
+        let prompt = deterministic_prompt(128, 0);
+        assert_eq!(prompt.len(), 128);
+        assert_eq!(prompt, deterministic_prompt(128, 0));
+        assert_ne!(prompt, deterministic_prompt(128, 1));
+        assert!(prompt.iter().all(|&token| token < VOCAB_SIZE));
+        assert_eq!(&prompt[..4], &[100783, 9972, 106831, 107500]);
+    }
 
     #[test]
     fn token_hash_uses_little_endian_u32_ids() {

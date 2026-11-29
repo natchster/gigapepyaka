@@ -20,7 +20,7 @@ pub const NUM_LAYERS: usize = 32;
 pub const HIDDEN_SIZE: i32 = 2560;
 pub const VOCAB_SIZE: u32 = 128_256;
 pub const DEFAULT_EOS_TOKEN_ID: u32 = 2;
-pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 256;
+pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
