@@ -112,6 +112,20 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test --release --
 
 The suite covers local package validation, malformed SafeTensors, packed Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, tokenization, chat templates, and end-to-end output comparisons. Some tokenizer/integration fixtures require the local model; set `GIGACHAT_MODEL_DIR` if it is stored elsewhere.
 
+## Current benchmark against the original Python implementation
+
+Latest local spot check on the M4 Pro/64 GB, using the Q8 model, the instant Russian prompt `Назови столицу России.`, 19 prompt tokens, 64 output tokens, greedy ordinary decoding, and EOS disabled for fixed-length measurement. All implementations produced the same output IDs, with SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
+
+| Implementation | Run conditions | Prefill, s | Decode tok/s |
+|---|---|---:|---:|
+| Original lesa80 Python | Cold/first run | 3.074 | 11.94 |
+| Original lesa80 Python | Warm/second run in the same process | 0.793 | 25.43 |
+| Gigapepyaka Rust, grouped Q8 | Latest fixed-length spot check | 8.167 | 34.82 |
+
+These are diagnostic spot checks, not a controlled performance certification. Rust prefill includes shape-dependent kernel setup/JIT effects, the implementations were not run in a fully quiet interleaved harness for this table, and substantial system contention has been observed. Do not claim Qwen parity or universal prefill speedups from these numbers. The grouped Rust result did demonstrate exact output agreement and a clear decode improvement over the original Python checks.
+
+**Maintenance note for agents:** update this benchmark section after every performance-affecting change. Use identical prompt IDs, output lengths, model artifacts, and metric definitions on both sides; report warm-up, cache, load, and power conditions; and replace these spot checks with interleaved repeated results when a reliable harness is available.
+
 ## Project status and performance
 
 The engine can run the real Q8 checkpoint locally and reproduces the reference token IDs for the documented Russian instant-mode prompt. Grouped Q8 expert execution removes per-layer host routing reads, and chunked prefill replaces the simplest token-only path.

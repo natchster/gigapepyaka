@@ -1,0 +1,101 @@
+# Gigapepyaka agent guide
+
+## Purpose and boundaries
+
+Gigapepyaka is an experimental local-only GigaChat4-37B-A4B-MLX-Q8 engine. Rust owns the model, state, CLI, and serving orchestration; MLX/Metal performs tensor computation. The product must accept an explicit local model directory and must never download model files automatically.
+
+The model has a noncommercial individual license with additional restrictions. Do not present it as commercially usable. Engine code and model weights have separate licenses.
+
+Do not edit or depend on generated files under `old/`; they are ignored historical references. Do not modify the external MotionBricks or Splash repositories. Use them as read-only implementation references and preserve applicable Apache/MIT/NOTICE obligations when adapting source.
+
+## Repository map
+
+- `src/model.rs`: local package configuration and validation.
+- `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
+- `src/ops.rs`: dense/Q8 linear, GatedNorm, clipped SwiGLU, soft cap, YaRN.
+- `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, experimental fused kernel.
+- `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories.
+- `src/moe.rs`: legacy and grouped-Q8 routing/expert execution.
+- `src/engine.rs`: full 32-layer model, state, prefill, greedy generation.
+- `src/tokenizer.rs`: local tokenizer and Jinja chat template.
+- `src/main.rs`: CLI and server entry points.
+- `PLAN.md`: performance targets, architecture roadmap, and validation contract.
+- `README.md`: user requirements, local usage, current limitations, and current benchmark evidence.
+
+## Required build and test commands
+
+A full Xcode installation is required because Command Line Tools do not provide the required Metal compiler on this machine. Do not disable Metal to bypass a failing native build.
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+cargo fmt --all
+cargo test --release --all-targets
+```
+
+Run these on the final deliverable, not only on an intermediate edit. Also run `git diff --check` and inspect `git status` before committing. Do not commit `target/`, model artifacts, native captures, or generated benchmark output unless the user explicitly requests an artifact.
+
+Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when using a nondefault path. Missing required fixtures must fail clearly rather than silently passing.
+
+## Numerical correctness
+
+Preserve existing legacy numerical behavior by default during optimization. The old Python implementation is a regression oracle, not proof of official-model correctness. Official semantic differences are documented in `PLAN.md` and include router epsilon, DeltaNet cast points, eager MLA rounding, DSA normalization, and tie/reduction order.
+
+For every numerical or scheduling change:
+
+- Test per-operation outputs and the resulting recurrent/attention state, not only decoded text.
+- Include nonzero prefixes, multiple chunk partitions, and 2048/2049 DSA boundaries when relevant.
+- Test both legacy and official router policies where applicable.
+- Reject unexpected NaN/Inf.
+- Use documented ULP or absolute/relative tolerances. Batched reduction order can change greedy outputs; report this rather than hiding it.
+- Compare final output token IDs against the reference on real model prompts.
+- Keep experimental kernels behind an explicit opt-in until they demonstrate correctness and a repeatable benefit.
+
+## Real-model acceptance check
+
+Use the existing local model, with no model download:
+
+```bash
+MODEL="$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8"
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+  cargo run --release --bin giga -- generate \
+  --model-dir "$MODEL" \
+  --prompt "Назови столицу России." \
+  --reasoning false \
+  --max-tokens 7
+```
+
+The expected output IDs are:
+
+```text
+[9375,10383,2356,3712,783,21900,16]
+```
+
+Expected text: `Столица России — Москва.`
+
+For a fixed 64-token comparison, disable EOS with `--eos-token-id 4294967295`. The expected little-endian-u32 output SHA-256 is `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. If a numerical change intentionally alters output, document and review the change rather than blindly updating the golden hash.
+
+## Performance work
+
+The ordinary decode parity target is at least 54 tok/s on the M4 Pro/64 GB, with the additional prefill/context targets in `PLAN.md`. Parity is not currently achieved.
+
+Do not optimize from cold, contested, or single-run measurements. Use identical prompt IDs and fixed output lengths, several warmups, repeated interleaved A/B or ABBA order, and quiet-system conditions. Record model hashes, native revisions, hardware, OS, power, thermal/load state, cache mode, chunk size, and speculation settings. Separate model initialization, first-touch/JIT, prefill, and decode. Exclude tokenization/network only when both sides exclude them.
+
+**After every performance-affecting change, update `README.md`'s current benchmark section and the relevant targets in `PLAN.md`.** Include exact output comparison and enough raw conditions for another agent to reproduce the result. Never claim parity from acceptance rate, a fast isolated kernel, or an unstable best-of measurement.
+
+## CLI and server compatibility
+
+Use the current Splash local-file convention:
+
+```bash
+giga serve --model local/gigachat --model-dir "$MODEL" --host 127.0.0.1 --port 8000
+```
+
+`--model` is the logical API-visible name; `--model-dir` selects the local files. Do not interpret either option as a repository to fetch. Bind localhost by default. Missing or incompatible files fail before serving.
+
+Keep health/readiness, model listing, and OpenAI chat response/SSE semantics compatible with `README.md` and `PLAN.md`. Streaming must reflect actual incremental generation, not a completed answer split into fake chunks. Reject unsupported sampling or API features explicitly rather than silently substituting different behavior. Malformed tool output must not crash the server. Do not stop unrelated user processes to make benchmarks faster.
+
+## Documentation and commits
+
+Update `README.md` when user-facing setup, commands, API behavior, limitations, or benchmark results change. Update `PLAN.md` when implementation decisions, performance targets, numerical policy, or milestone scope change. Update this file when repository structure or agent workflows change.
+
+Work milestone by milestone with small local commits. Each commit must leave tests green and the real acceptance path working where it touches inference. Do not commit unrelated changes or unfinished server/inference code. Check the final working tree before considering a milestone complete.
