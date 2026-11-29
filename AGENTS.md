@@ -22,7 +22,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
 - `src/serve.rs`: local HTTP API, dedicated generation worker, and output parsing.
 - `src/main.rs`: CLI and server entry points.
-- `PLAN.md`: performance targets, architecture roadmap, and validation contract.
+- `docs/PLAN.md`: performance targets, architecture roadmap, and validation contract.
 - `README.md`: concise project introduction, requirements, main commands, and current core TTFT/prefill/decode summary.
 - `docs/BENCHMARKS.md`: detailed benchmark source of truth, historical controls, output hashes, rejected experiments, and reproduction.
 - `docs/USER_GUIDE.md`: detailed setup, generation, serving, benchmark, compatibility, fallback, and troubleshooting instructions.
@@ -43,7 +43,7 @@ Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` w
 
 ## Numerical correctness
 
-Preserve existing legacy numerical behavior by default during optimization. The old Python implementation is a regression oracle, not proof of official-model correctness. Official semantic differences are documented in `PLAN.md` and include router epsilon, DeltaNet cast points, eager MLA rounding, DSA normalization, and tie/reduction order.
+Preserve existing legacy numerical behavior by default during optimization. The old Python implementation is a regression oracle, not proof of official-model correctness. Official semantic differences are documented in `docs/PLAN.md` and include router epsilon, DeltaNet cast points, eager MLA rounding, DSA normalization, and tie/reduction order.
 
 For every numerical or scheduling change:
 
@@ -81,13 +81,13 @@ For a fixed 64-token comparison, disable EOS with `--eos-token-id 4294967295`. T
 
 ## Performance work
 
-The ordinary decode parity target is at least 54 tok/s on the M4 Pro/64 GB, with the additional prefill/context targets in `PLAN.md`. Parity is not currently achieved.
+The ordinary decode parity target is at least 54 tok/s on the M4 Pro/64 GB, with the additional prefill/context targets in `docs/PLAN.md`. Parity is not currently achieved.
 
 Do not optimize from cold, contested, or single-run measurements. Use identical prompt IDs and fixed output lengths, several warmups, repeated interleaved A/B or ABBA order, and quiet-system conditions. Record model hashes, native revisions, hardware, OS, power, thermal/load state, cache mode, chunk size, and speculation settings. Separate model initialization, first-touch/JIT, prefill, and decode. Exclude tokenization/network only when both sides exclude them.
 
 Use `giga bench` for one-load local template/tokenization/prefill/decode/detokenization/round-trip metrics and per-run output hashes. Use `giga bench-http` only against a real running server; preserve the distinction between client request latency and `giga_timing` worker metrics. Do not describe direct generation as a network benchmark. `giga doctor` checks compatibility prerequisites but does not certify performance. Only the current M4 Pro/64 GB is physically verified; other 64+ GB Macs need runtime checks and local calibration.
 
-**After every performance-affecting change, update `docs/BENCHMARKS.md` and the README's core benchmark tables together, then update relevant targets in `PLAN.md`.** `docs/BENCHMARKS.md` is the detailed source of truth. README values must exactly match the corresponding detailed values; never round them differently in a way that changes the reported result. Include exact output comparison and enough raw conditions for another agent to reproduce the result. Never claim parity from acceptance rate, a fast isolated kernel, or an unstable best-of measurement.
+**After every performance-affecting change, update `docs/BENCHMARKS.md` and the README's core benchmark tables together, then update relevant targets in `docs/PLAN.md`.** `docs/BENCHMARKS.md` is the detailed source of truth. README values must exactly match the corresponding detailed values; never round them differently in a way that changes the reported result. Include exact output comparison and enough raw conditions for another agent to reproduce the result. Never claim parity from acceptance rate, a fast isolated kernel, or an unstable best-of measurement.
 
 ## CLI and server compatibility
 
@@ -99,11 +99,11 @@ giga serve --model local/gigachat --model-dir "$MODEL" --host 127.0.0.1 --port 8
 
 `--model` is the logical API-visible name; `--model-dir` selects the local files. Do not interpret either option as a repository to fetch. Bind localhost by default. Missing or incompatible files fail before serving.
 
-Keep health/readiness, model listing, and OpenAI chat response/SSE semantics compatible with `README.md` and `PLAN.md`. Streaming must reflect actual incremental generation, not a completed answer split into fake chunks. Reject unsupported sampling or API features explicitly rather than silently substituting different behavior. Malformed tool output must not crash the server. Do not stop unrelated user processes to make benchmarks faster.
+Keep health/readiness, model listing, and OpenAI chat response/SSE semantics compatible with `README.md` and `docs/PLAN.md`. Streaming must reflect actual incremental generation, not a completed answer split into fake chunks. Reject unsupported sampling or API features explicitly rather than silently substituting different behavior. Malformed tool output must not crash the server. Do not stop unrelated user processes to make benchmarks faster.
 
 ## Documentation and commits
 
-Update `README.md` only for concise user-facing setup, main commands, current limitations, or core benchmark summaries. Update `docs/USER_GUIDE.md` for detailed operating behavior and `docs/BENCHMARKS.md` for detailed performance evidence. Update `PLAN.md` when implementation decisions, performance targets, numerical policy, or milestone scope change. Update this file when repository structure or agent workflows change.
+Update `README.md` only for concise user-facing setup, main commands, current limitations, or core benchmark summaries. Update `docs/USER_GUIDE.md` for detailed operating behavior and `docs/BENCHMARKS.md` for detailed performance evidence. Update `docs/PLAN.md` when implementation decisions, performance targets, numerical policy, or milestone scope change. Update this file when repository structure or agent workflows change.
 
 Keep the README uncluttered: do not add long benchmark history, rejected experiments, detailed numerical tolerances, or exhaustive option/API documentation to it. Put those in the appropriate `docs/` file. After every relevant update, check that README and `docs/` contain no inconsistent commands, feature claims, targets, or numbers. Run the full release tests before every commit and before every push.
 
