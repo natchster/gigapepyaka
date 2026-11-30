@@ -119,6 +119,61 @@ The benchmark now records process-global MLX active/cache/peak bytes after model
 
 Cold and warm peaks reflect different allocator state and are reported separately. The equal 2048/2049 cold peak does not prove identical memory use at every intermediate operation; it is the observed process-global maximum for these runs.
 
+## Rejected preallocated MLA/DSA cache candidate
+
+A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
+
+Miniature tests compared every output and K/V/index element bitwise against the former concatenating decode through 257 tokens. They covered 255/256/257 capacity, zeroed spare storage, nonzero prefixes, prefill partitions crossing a growth boundary, 2048/2049/2050 dense/sparse transitions, per-query reselection, reselection of a deliberately dropped index, newest-token accounting, divergent clones, rejected-suffix rollback, and growth after cloning. A pointer-level test observed the same allocation address before and after a unique slice update, confirming actual donation; after an update with a cloned state, the branch received a different address and the snapshot retained its original address and values. This was direct buffer-identity evidence rather than inference from the `slice_update` API name.
+
+For the fixed64 instant-prompt fixture, one 19-token prefill chunk plus 63 decode steps produced 192 full-history output allocations per MLA layer in the control, or 1,536 across eight layers. The candidate had three capacity allocations per layer, or 24 across eight layers, with subsequent unique updates donated. These counts describe the cache operations established by the implementation and pointer test, not a process-global MLX allocation counter. The candidate retained output SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` in ordinary, NextN, and DFlash modes. NextN exercised rejected suffixes and rollback; the full release DFlash fixture also passed.
+
+Two warmups and five samples per process gave:
+
+| Fixed64 metric | `6bd85bb` control | Candidate |
+|---|---:|---:|
+| Decode tok/s | 43.4 | 43.5 |
+| TPOT, ms | 23.03 | 22.98 |
+| TTFT, s | 0.10 | 0.10 |
+| Round trip, s | 1.55 | 1.55 |
+| Active/cache/peak MLX memory, GiB | 37.30 / 1.30 / 37.39 | 37.30 / 1.16 / 37.43 |
+
+The candidate's unrounded warm decode mean was 0.21% above the control, so this was not a claimed decode breakthrough. The extra 256-position arena raised peak memory slightly while reducing retained allocator cache in this fixture.
+
+Fresh-process fixed64 cold runs exposed the deciding regression. The initial control/candidate decode rates were 21.0/20.6 tok/s. A sequential ABBA repeat with one sample and no warmup per process then measured:
+
+| Fixed64 cold process | TTFT, s | Decode tok/s | Round trip, s | Peak, GiB |
+|---|---:|---:|---:|---:|
+| Control A | 3.95 | 20.7 | 6.99 | 37.38 |
+| Candidate A | 3.92 | 19.2 | 7.20 | 37.41 |
+| Candidate B | 3.92 | 19.5 | 7.15 | 37.41 |
+| Control B | 3.84 | 20.0 | 6.99 | 37.38 |
+
+Candidate cold decode regressed by 7.2%/2.4% in the two ABBA pairs, and round trip regressed by 3.0%/2.2%, despite slightly lower TTFT. All six cold control/candidate processes retained the fixed64 golden hash. This repeatable first-touch decode cost outweighs the neutral warm fixed64 result.
+
+The deterministic one-output-token matrix used the same saved `6bd85bb` executable and candidate defaults, seed-zero IDs, grouped QMM, 1024-token chunks, and speculation off. Warm rows have two warmups and five samples; the initial cold rows are one fresh process each. All baseline and candidate warmup/sample hashes matched the established 128/512/1024/2048 values.
+
+| Prompt tokens | Control/candidate warm TTFT, s | Control/candidate warm tok/s | Control/candidate cold TTFT, s | Control/candidate cold tok/s |
+|---:|---:|---:|---:|---:|
+| 128 | 0.39 / 0.39 | 329.5 / 329.0 | 3.91 / 4.09 | 32.7 / 31.3 |
+| 512 | 0.95 / 0.95 | 537.5 / 538.6 | 4.47 / 4.48 | 114.4 / 114.3 |
+| 1024 | 1.93 / 1.98 | 531.2 / 517.0 | 4.97 / 4.88 | 206.0 / 209.8 |
+| 2048 | 4.05 / 4.00 | 505.1 / 511.9 | 9.25 / 9.31 | 221.5 / 219.9 |
+
+The first 1K warm pair was not sufficient evidence of a prefill regression. A sequential ABBA repeat, with two warmups and five samples in every process, measured control throughput 518.6/521.9 tok/s and candidate 531.1/530.1 tok/s. Control TTFT means were 1.98/1.97 s and candidate means 1.93/1.94 s; all outliers remain in the raw reports. Separate fresh-process cold 128 ABBA controls measured 29.6/30.0 tok/s versus candidate 31.5/30.8 tok/s. Thus the isolated initial 1K and cold 128 prefill movements did not reproduce as candidate regressions. These focused ABBA series do not replace the larger established core distributions or outweigh the fixed64 cold decode regression.
+
+Warm process-global MLX memory means were:
+
+| Prompt tokens | Control active/cache/peak, GiB | Candidate active/cache/peak, GiB |
+|---:|---:|---:|
+| 128 | 37.30 / 1.25 / 37.57 | 37.30 / 1.27 / 37.59 |
+| 512 | 37.29 / 2.05 / 38.27 | 37.29 / 2.06 / 38.30 |
+| 1024 | 37.29 / 2.68 / 38.68 | 37.29 / 2.70 / 38.73 |
+| 2048 | 37.29 / 3.29 / 39.01 | 37.29 / 3.28 / 39.03 |
+
+Active memory was unchanged at displayed precision. Capacity overhead was bounded by 255 positions per MLA layer, or 42,301,440 bytes (about 0.04 GiB) across eight layers; observed warm peak increases were about 0.02–0.05 GiB. The candidate was rejected and removed despite correct outputs/state and neutral-to-positive warm measurements: it did not satisfy the no-regression requirement for fixed64 cold decode and round trip. The default remains the original concatenating path, and no core benchmark values change.
+
+Cold real-model 2049 and 2050 runs both retained sparse-boundary SHA-256 `835fffb424ecd8ce58b25232dd5a9957ba754c6ed92ad0e48261ba95466cd059`; a separate `6bd85bb` 2050 control produced the same hash. Candidate 2049/2050 cold TTFT was 15.96/13.59 s and peak was 38.70 GiB. The 2050 control TTFT/peak was 14.72 s/38.68 GiB. These cold boundary runs establish behavior and memory, not a ranking of DSA performance.
+
 ## Original Python comparison
 
 Original `lesa80` Python reference, using the same deterministic prompt IDs and output accounting:

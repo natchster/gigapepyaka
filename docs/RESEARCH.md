@@ -15,6 +15,8 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 
 ## 1. Preallocated MLA/DSA caches
 
+A complete candidate based on `6bd85bb` passed bitwise state/output, growth, DSA, donation, clone-isolation, and speculative-rollback checks, but was removed after fixed64 cold ABBA decode and round-trip regressions. Warm fixed64 and prefill controls were neutral to positive. See the rejected-candidate evidence in `docs/BENCHMARKS.md`; a retry must address first-touch cost rather than promote on warm results alone.
+
 Replace growing concatenation with logical-length-plus-capacity storage and slice updates. Allocate in 256-position increments, donate newly produced arrays during initial prefill, and expose only the logical prefix to attention/DSA.
 
 [MLX issue #3886](https://github.com/ml-explore/mlx/issues/3886) demonstrates an allocator pathology: growing allocations can miss Metal's buffer-reuse window and degrade unrelated later work. Current MLX-LM uses stepwise allocation and slice updates in its [KV cache](https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/cache.py).
