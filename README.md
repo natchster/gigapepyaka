@@ -78,7 +78,7 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vectorized 64-wide K tiles and static 32/48/64-row paths selected from each expert's sorted range. The unchanged 128-token path retains its established `50067b4` result. Cold rows are separate first-touch processes; warm rows repeat measurement after warmups. Full conditions, raw ranges, output hashes, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vectorized 64-wide K tiles and static 32/48/64-row paths selected from each expert's sorted range. The unchanged 128-token path retains its established `50067b4` result. Cold rows are separate first-touch processes; warm rows repeat measurement after warmups. The new 2048 warm row is the outlier-inclusive mean of 25 fresh samples; its median TTFT is 4.05 s (505.2 tok/s from the median). Full conditions, raw ranges, output hashes, memory, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Prefill at different prompt sizes
 
@@ -87,6 +87,9 @@ Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vecto
 | 128 | 27.0 | 111.3 | 0.39 | 326.1 | 4.03 | 31.8 |
 | 512 | 23.3 | 101.3 | 0.96 | 532.8 | 5.05 | 101.3 |
 | 1024 | 7.4 | 87.7 | 1.93 | 530.8 | 5.47 | 187.3 |
+| 2048 | — | — | 4.91 | 454.2 | 9.97 | 205.5 |
+
+The 2048 one-token output SHA-256 is `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`; all warmups and samples matched. Final warm 2048 runs peaked at 39.01 GiB of MLX memory. The 2049 sparse-DSA boundary also retained one hash across 512/1024/2049 chunk partitions, as detailed in the benchmark evidence.
 
 The public Qwen3-Coder Q8 reference is **779.2 prefill tok/s at 1K**. Current warm throughput is 68.1% of that reference; parity is not achieved.
 

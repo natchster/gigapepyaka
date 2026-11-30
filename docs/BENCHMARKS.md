@@ -5,7 +5,8 @@ This file contains the detailed benchmark record. The README carries only the cu
 ## Reference setup
 
 - Engine: local `giga-engine` Rust/MLX/Metal implementation.
-- Model: `lesa80/GigaChat4-37B-A4B-MLX-Q8`, using the existing local checkpoint.
+- Model: `lesa80/GigaChat4-37B-A4B-MLX-Q8`, using the existing local checkpoint. Config SHA-256 is `2c1afd344313d1517a198ac92190270fc0314cf246f6cb4ed9268c9fef9fb774`; index SHA-256 is `77afa5df0f6b0b9d8a04985e1ee466c4c93e6bf9aa6fa71d4c0b751fa927303d`; the checkpoint manifest pins weight hashes.
+- Native runtime: `mlx-rs 0.34` with its MLX 0.32.2 build.
 - Hardware: Mac mini, Apple M4 Pro, 14 CPU cores, 20 GPU cores, 64 GB unified memory.
 - OS: macOS 27.0.
 - Power: AC. No concurrent GPU benchmark in the final deterministic runs.
@@ -14,13 +15,14 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation: working tree based on `f8956b9`, with vectorized BK=64 and per-expert static 32/48/64-row grouped-Q8 loops. The 512 warm row uses two warmups and five samples; the reported 1K warm row uses three warmups and seven samples. The 128 row retains the established `50067b4` result because it remains on stock MLX and both fresh 128 series were outlier-heavy. New cold rows are separate processes with one sample and no warmup. Chunk size is 1024.
+Current implementation: working tree based on clean, pushed `9d00082`, with vectorized BK=64 and per-expert static 32/48/64-row grouped-Q8 loops. The inference path is unchanged; the working tree adds benchmark-only memory and median reporting. The 512 warm row retains two warmups and five samples, and the reported 1K warm row retains three warmups and seven samples. The 128 row retains the established `50067b4` result because it remains on stock MLX. The new 2048 warm row pools 25 samples from five fresh processes, each with two warmups and five samples; all outliers are included. New cold rows are separate processes with one sample and no warmup. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.39 | 326.1 | 0.39 | 4.03 | 31.8 | 4.03 |
 | 512 | 0.96 | 532.8 | 0.96 | 5.05 | 101.3 | 5.05 |
 | 1024 | 1.93 | 530.8 | 1.93 | 5.47 | 187.3 | 5.47 |
+| 2048 | 4.91 | 454.2 | 4.91 | 9.97 | 205.5 | 9.97 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -31,10 +33,91 @@ Output hashes were identical across every warmup/sample in each series:
 | 128 | `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61` |
 | 512 | `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe` |
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
+| 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
 The reported 512 warm TTFT range is 0.95–1.00 s; the reported 1K range is 1.90–2.01 s. A preceding final-default 1K series with two warmups and five samples measured 3.62 s mean TTFT over 1.93–5.99 s (346.6 tok/s). Its outliers are retained here rather than deleted. The clean seven-sample series is corroborated by the same-process ABBA comparison below, not selected as an isolated best-of result.
 
 Both fresh 128 warm series were noisier than the unchanged-path control: five-sample means were 0.41 s (315.8 tok/s; range 0.39–0.42 s) and 0.63 s (276.8 tok/s; range 0.39–1.57 s). Their ordinary samples reached the established range, but the means do not replace the `50067b4` core result. The new 128 cold sample was 4.57 s (28.0 tok/s), also without a kernel-path change. New cold 512/1024 TTFT includes the new kernels' first-touch/JIT and is slower than the previous cold core rows; this regression is reported rather than hidden. The earlier `50067b4` 1K repetition also contained a 2.89 s outlier.
+
+## 128-token investigation and 2048/2049 coverage
+
+### Fresh-process distributions
+
+All runs below used deterministic SplitMix64 seed-zero IDs, one output token, EOS disabled, grouped QMM, 1024-token chunks, and speculation off. Warm processes each performed two warmups and five measured samples. The final benchmark-only reporting change was validated at all three lengths; its samples are pooled with the identical `9d00082` inference-path baseline. No concurrent GPU benchmark was running; the host initially reported 91% memory free. Thermal state was not independently logged. Means include every outlier. Model initialization is separate and was approximately 8.3–8.6 s per fresh process.
+
+| Prompt tokens | Warm samples | Mean TTFT, s | Median TTFT, s | TTFT range, s | Mean prefill tok/s | Median prefill tok/s | Mean round trip, s | TTFT CV |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 20 | 0.39 | 0.39 | 0.39–0.43 | 327.8 | 330.4 | 0.39 | 2.6% |
+| 1024 | 20 | 2.13 | 1.92 | 1.81–4.65 | 503.2 | 532.2 | 2.13 | 30.3% |
+| 2048 | 25 | 4.91 | 4.05 | 3.84–9.44 | 454.2 | 505.2 | 4.91 | 36.2% |
+
+The fresh 128 distribution corroborates the established 326.1 tok/s core result. At 1K, the fresh median of 532.2 tok/s corroborates 530.8, while the outlier-inclusive mean rate is lower. At 2048, token count divided by pooled mean TTFT is 416.8 tok/s; the table instead follows the benchmark's arithmetic mean of per-run rates. Every warmup and measured sample retained the corresponding hash. The large warm outliers are not hidden or relabeled as JIT: they occur after warmups and their cause is not established by these measurements.
+
+Separate cold processes, without warmups, produced:
+
+| Prompt tokens | Cold samples | Mean TTFT, s | TTFT range, s | Mean prefill tok/s | Mean round trip, s |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 3 | 4.39 | 4.18–4.52 | 29.2 | 4.39 |
+| 1024 | 3 | 5.24 | 5.21–5.30 | 195.4 | 5.24 |
+| 2048 | 3 | 9.97 | 9.80–10.15 | 205.5 | 9.97 |
+| 2049 | 2 | 16.22 | 15.85–16.59 | 126.4 | 16.22 |
+
+The additional 2049 first-touch cost includes sparse DSA operations that do not execute for an exactly 2048-token prompt. These cold rows are first-touch evidence, not model-load-inclusive latency.
+
+### Controlled phase attribution
+
+A temporary diagnostic build evaluated each layer's attention/residual and feedforward/residual separately. The table averages the measured generations after two warmups. “Graph build” is host graph construction only. Evaluation includes MLX evaluator/host dispatch and GPU execution. Attention includes its adjacent norms; feedforward includes MoE/MLP and adjacent norms. Forced synchronization inflates or reshapes execution, so these are attribution data, not production timings or an additive production budget.
+
+| Prompt tokens | Graph build, ms | GDN evaluation, ms | MLA evaluation, ms | Feedforward evaluation, ms | Instrumented TTFT, ms |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 4.30 | 83.70 | 18.90 | 324.60 | 434.87 |
+| 1024 | 31.30 | 694.30 | 234.00 | 1302.90 | 2289.37 |
+| 2048 | 69.30 | 1521.60 | 586.30 | 2641.50 | 4836.30 |
+
+At 128, feedforward/MoE is therefore the dominant steady phase, followed by GDN; host graph construction is small. The first instrumented 128 generation instead spent 3180.70 ms in feedforward evaluation, 1206.80 ms in GDN, and 171.20 ms in MLA, demonstrating substantial first-touch/JIT cost. The second warmup was still slower than steady samples, so two warmups do not prove elimination of every transient. The temporary instrumentation was removed before final benchmarks.
+
+At 128 tokens there are 1024 routed slots, or 5.33 rows per expert on average. This is below the existing eight-row threshold, so stock sorted MLX grouped QMM executes instead of the custom tiled kernels. At 1024 tokens the average is 42.67 rows per expert and the high-occupancy custom path executes. This threshold, plus fixed evaluation/JIT and the small-shape feedforward cost, explains why the 1K custom-kernel gains do not transfer directly to 128.
+
+Four sequential ABBA processes per experiment, with ten measured samples per side, produced the following median TTFT comparison. Every variant preserved the 128 output hash.
+
+| 128 experiment | Control median, ms | Candidate median, ms | Decision |
+|---|---:|---:|---|
+| Unsorted grouped-MoE fallback | 387.61 | 820.74 | Reject; about 2.12× TTFT |
+| Custom paired gate/up below eight rows/expert | 387.25 | 392.39 | Reject; slower |
+| Custom separate gate/up below eight rows/expert | 387.13 | 398.23 | Reject; slower |
+| Exact mixed-Z QKVZ weight-row permutation | 387.64 | 386.51 | Reject; about 0.3%, within variability |
+
+The mixed-Z candidate had a 590.22 ms mean because a 2373.60 ms outlier is retained; its tiny median movement is not a clear win. No inference experiment was promoted, and the existing stock/custom thresholds and all fallbacks remain unchanged.
+
+### DSA boundary and partition evidence
+
+Exactly 2048 prompt tokens remain dense in every MLA layer. A 2049-token prompt exercises sparse selection for the final position. Existing miniature MLA tests compare output and full K/V/index histories through dense/sparse transitions and multiple partitions; the deterministic-prompt unit test now covers 2048/2049 generation explicitly. Real-model runs completed greedy finite-value validation and emitted every requested token; neither the dense nor sparse path produced a non-finite-logit error.
+
+The main 2048 hash matched at chunk sizes 512, 1024, and 2048. The 2049 hash was `835fffb424ecd8ce58b25232dd5a9957ba754c6ed92ad0e48261ba95466cd059` and matched at chunk sizes 512, 1024, and 2049. These partition probes used one warmup and three samples; their first-sample transients and all other outliers remain in the ranges. They establish repeatability and chunk-partition agreement on these fixtures, not official-reference numerical equivalence or a performance ranking of chunk sizes.
+
+| Prompt tokens | Chunk size | Median TTFT, s | TTFT range, s | Hash agreement |
+|---:|---:|---:|---:|---|
+| 2048 | 512 | 3.87 | 3.87–6.91 | Matches main 2048 hash |
+| 2048 | 2048 | 3.50 | 3.43–5.57 | Matches main 2048 hash |
+| 2049 | 512 | 3.92 | 3.92–6.41 | Matches main 2049 hash |
+| 2049 | 1024 | 4.42 | 4.10–12.61 | Matches main 2049 hash |
+| 2049 | 2049 | 3.46 | 3.42–5.33 | Matches main 2049 hash |
+
+### MLX memory
+
+The benchmark now records process-global MLX active/cache/peak bytes after model loading and for every generation. Each generation resets the peak counter immediately before model execution. Active memory is sampled after generation state has been released; peak memory includes transient state and workspaces. These are MLX allocator observations, not total process RSS or a count of every memory-mapped file page.
+
+| Scope | Active, GiB | Cache, GiB | Peak, GiB |
+|---|---:|---:|---:|
+| After model load | 34.74 | 1.12 | 35.86 |
+| 128 cold generation | 37.30 | 1.25 | 37.41 |
+| 2048 cold generation | 37.29 | 3.29 | 38.68 |
+| 2049 cold generation | 37.40 | 3.51 | 38.68 |
+| 128 final warm generation | 37.30 | 1.25 | 37.57 |
+| 1024 final warm generation | 37.29 | 2.70 | 38.68 |
+| 2048 final warm generation | 37.29 | 3.29 | 39.01 |
+
+Cold and warm peaks reflect different allocator state and are reported separately. The equal 2048/2049 cold peak does not prove identical memory use at every intermediate operation; it is the observed process-global maximum for these runs.
 
 ## Original Python comparison
 
@@ -253,6 +336,24 @@ target/release/giga bench \
   --samples 7 \
   --warmups 3
 ```
+
+Deterministic 2048 coverage with hashes, TTFT/prefill, round-trip timing, medians, and MLX memory:
+
+```bash
+target/release/giga bench \
+  --model-dir "$MODEL" \
+  --prompt-tokens 2048 \
+  --prompt-seed 0 \
+  --max-tokens 1 \
+  --eos-token-id 4294967295 \
+  --prefill-chunk-size 1024 \
+  --speculation off \
+  --samples 5 \
+  --warmups 2 \
+  --output /tmp/giga-prefill-2048.json
+```
+
+Repeat in fresh processes for cold measurements with `--warmups 0 --samples 1`. Change `--prompt-tokens` to 2049 to exercise the first sparse DSA position; compare the output hash rather than assuming dense coverage proves the boundary.
 
 Set `GIGA_DENSE_Q8=tiled` to reproduce the rejected direct dense/shared/attention candidate; omit it or use `GIGA_DENSE_Q8=mlx` for the unchanged default. The isolated shape comparison is available as:
 

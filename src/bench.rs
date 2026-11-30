@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use mlx_rs::memory;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -67,6 +68,7 @@ struct BenchmarkSettings {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 pub struct MetricSummary {
     pub min: f64,
+    pub median: f64,
     pub mean: f64,
     pub max: f64,
 }
@@ -95,6 +97,9 @@ struct LocalBenchmarkSample {
     detokenization_seconds: f64,
     round_trip_seconds: f64,
     round_trip_output_tokens_per_second: f64,
+    active_memory_bytes: usize,
+    cache_memory_bytes: usize,
+    peak_memory_bytes: usize,
     output_sha256: String,
     output_ids: Vec<u32>,
     output_text: String,
@@ -108,6 +113,9 @@ struct LocalBenchmarkReport {
     mode: &'static str,
     model_dir: PathBuf,
     model_load_seconds: f64,
+    model_active_memory_bytes: usize,
+    model_cache_memory_bytes: usize,
+    model_peak_memory_bytes: usize,
     settings: BenchmarkSettings,
     warmup_output_sha256: Vec<String>,
     samples: Vec<LocalBenchmarkSample>,
@@ -128,6 +136,7 @@ pub fn run_local(config: LocalBenchmarkConfig) -> Result<()> {
     let model_load_seconds = load_start.elapsed().as_secs_f64();
     let tokenizer = LocalTokenizer::load(model.package())
         .context("could not load the local tokenizer and chat template")?;
+    let model_memory = MemorySnapshot::read()?;
 
     let mut warmup_hashes = Vec::with_capacity(config.warmups);
     for warmup in 0..config.warmups {
@@ -148,10 +157,13 @@ pub fn run_local(config: LocalBenchmarkConfig) -> Result<()> {
         sample.output_sha256.as_str()
     });
     let report = LocalBenchmarkReport {
-        schema_version: 1,
+        schema_version: 2,
         mode: "local",
         model_dir: config.model_dir.clone(),
         model_load_seconds,
+        model_active_memory_bytes: model_memory.active_bytes,
+        model_cache_memory_bytes: model_memory.cache_bytes,
+        model_peak_memory_bytes: model_memory.peak_bytes,
         settings: BenchmarkSettings {
             prompt: config.prompt.clone(),
             prompt_tokens: config.prompt_tokens,
@@ -178,6 +190,23 @@ pub fn run_local(config: LocalBenchmarkConfig) -> Result<()> {
     };
     print_local_report(&report);
     save_report(&report, config.output.as_deref())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MemorySnapshot {
+    active_bytes: usize,
+    cache_bytes: usize,
+    peak_bytes: usize,
+}
+
+impl MemorySnapshot {
+    fn read() -> Result<Self> {
+        Ok(Self {
+            active_bytes: memory::active_memory().context("could not read MLX active memory")?,
+            cache_bytes: memory::cache_memory().context("could not read MLX cache memory")?,
+            peak_bytes: memory::peak_memory().context("could not read MLX peak memory")?,
+        })
+    }
 }
 
 fn local_sample(
@@ -211,6 +240,7 @@ fn local_sample(
             }
             _ => bail!("exactly one text prompt or deterministic prompt length is required"),
         };
+    memory::reset_peak_memory().context("could not reset MLX peak memory")?;
     let generated = model
         .generate_with_speculation(
             &prompt_ids,
@@ -220,6 +250,7 @@ fn local_sample(
             config.speculation,
         )
         .context("generation failed")?;
+    let generation_memory = MemorySnapshot::read()?;
     let detokenization_start = Instant::now();
     let output_text = tokenizer
         .decode(&generated.output_ids)
@@ -234,6 +265,7 @@ fn local_sample(
         generated,
         detokenization_seconds,
         round_trip_seconds,
+        generation_memory,
         output_text,
     ))
 }
@@ -246,6 +278,7 @@ fn local_sample_from_generation(
     generated: GenerationResult,
     detokenization_seconds: f64,
     round_trip_seconds: f64,
+    memory: MemorySnapshot,
     output_text: String,
 ) -> LocalBenchmarkSample {
     let output_tokens = generated.output_ids.len();
@@ -267,6 +300,9 @@ fn local_sample_from_generation(
         detokenization_seconds,
         round_trip_seconds,
         round_trip_output_tokens_per_second: rate(output_tokens, round_trip_seconds),
+        active_memory_bytes: memory.active_bytes,
+        cache_memory_bytes: memory.cache_bytes,
+        peak_memory_bytes: memory.peak_bytes,
         output_sha256: token_ids_sha256(&generated.output_ids),
         output_ids: generated.output_ids,
         output_text,
@@ -305,6 +341,25 @@ fn local_summaries(samples: &[LocalBenchmarkSample]) -> BTreeMap<String, MetricS
         "round_trip_output_tokens_per_second",
         round_trip_output_tokens_per_second
     );
+    insert_summary(
+        &mut summaries,
+        "active_memory_bytes",
+        samples
+            .iter()
+            .map(|sample| sample.active_memory_bytes as f64),
+    );
+    insert_summary(
+        &mut summaries,
+        "cache_memory_bytes",
+        samples
+            .iter()
+            .map(|sample| sample.cache_memory_bytes as f64),
+    );
+    insert_summary(
+        &mut summaries,
+        "peak_memory_bytes",
+        samples.iter().map(|sample| sample.peak_memory_bytes as f64),
+    );
     summaries
 }
 
@@ -319,17 +374,24 @@ fn print_local_report(report: &LocalBenchmarkReport) {
     );
     println!("model load: {:.6} s", report.model_load_seconds);
     println!(
+        "model memory: active {:.2} GiB, cache {:.2} GiB, peak {:.2} GiB",
+        gib(report.model_active_memory_bytes),
+        gib(report.model_cache_memory_bytes),
+        gib(report.model_peak_memory_bytes)
+    );
+    println!(
         "samples: {}, warmups: {}, output tokens: {}",
         report.settings.samples, report.settings.warmups, report.settings.max_tokens
     );
     for sample in &report.samples {
         println!(
-            "sample {}: TTFT {:.6} s, decode {:.3} tok/s, round-trip {:.6} s ({:.3} output tok/s), sha256 {}",
+            "sample {}: TTFT {:.6} s, decode {:.3} tok/s, round-trip {:.6} s ({:.3} output tok/s), peak {:.2} GiB, sha256 {}",
             sample.sample,
             sample.ttft_seconds,
             sample.decode_tokens_per_second,
             sample.round_trip_seconds,
             sample.round_trip_output_tokens_per_second,
+            gib(sample.peak_memory_bytes),
             sample.output_sha256
         );
         if let Some(speculation) = &sample.speculation {
@@ -405,7 +467,7 @@ pub fn run_http(config: HttpBenchmarkConfig) -> Result<()> {
         sample.output_sha256.as_str()
     });
     let report = HttpBenchmarkReport {
-        schema_version: 1,
+        schema_version: 2,
         mode: "http",
         url: config.url,
         model: config.model,
@@ -708,6 +770,10 @@ pub fn deterministic_prompt(tokens: usize, seed: u64) -> Vec<u32> {
         .collect()
 }
 
+fn gib(bytes: usize) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
 fn rate(tokens: usize, seconds: f64) -> f64 {
     if seconds > 0.0 {
         tokens as f64 / seconds
@@ -725,21 +791,23 @@ pub fn token_ids_sha256(ids: &[u32]) -> String {
 }
 
 fn summarize(values: impl IntoIterator<Item = f64>) -> Option<MetricSummary> {
-    let values = values.into_iter().collect::<Vec<_>>();
-    let first = *values.first()?;
+    let mut values = values.into_iter().collect::<Vec<_>>();
     let count = values.len();
-    let mut min = first;
-    let mut max = first;
-    let mut sum = 0.0;
-    for value in values {
-        min = min.min(value);
-        max = max.max(value);
-        sum += value;
+    if count == 0 {
+        return None;
     }
+    values.sort_by(f64::total_cmp);
+    let sum = values.iter().sum::<f64>();
+    let median = if count % 2 == 0 {
+        (values[count / 2 - 1] + values[count / 2]) / 2.0
+    } else {
+        values[count / 2]
+    };
     Some(MetricSummary {
-        min,
+        min: values[0],
+        median,
         mean: sum / count as f64,
-        max,
+        max: values[count - 1],
     })
 }
 
@@ -775,11 +843,13 @@ fn repeatability<T>(
 }
 
 fn print_summaries(summaries: &BTreeMap<String, MetricSummary>) {
-    println!("\nmetric                                      min         mean         max");
+    println!(
+        "\nmetric                                      min       median         mean         max"
+    );
     for (name, summary) in summaries {
         println!(
-            "{name:<40} {:>10.6} {:>12.6} {:>12.6}",
-            summary.min, summary.mean, summary.max
+            "{name:<40} {:>10.6} {:>12.6} {:>12.6} {:>12.6}",
+            summary.min, summary.median, summary.mean, summary.max
         );
     }
 }
@@ -818,6 +888,18 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_prompt_covers_dsa_boundary_lengths() {
+        let dense = deterministic_prompt(2048, 0);
+        let sparse = deterministic_prompt(2049, 0);
+        assert_eq!(dense.len(), 2048);
+        assert_eq!(sparse.len(), 2049);
+        assert_eq!(&sparse[..2048], dense);
+        assert_ne!(sparse[2048], dense[2047]);
+        assert_eq!(dense, deterministic_prompt(2048, 0));
+        assert_eq!(sparse, deterministic_prompt(2049, 0));
+    }
+
+    #[test]
     fn token_hash_uses_little_endian_u32_ids() {
         assert_eq!(
             token_ids_sha256(&[]),
@@ -830,15 +912,17 @@ mod tests {
     }
 
     #[test]
-    fn summaries_report_min_mean_and_max() {
+    fn summaries_report_min_median_mean_and_max() {
         assert_eq!(
             summarize([3.0, 1.0, 2.0]).unwrap(),
             MetricSummary {
                 min: 1.0,
+                median: 2.0,
                 mean: 2.0,
                 max: 3.0,
             }
         );
+        assert_eq!(summarize([4.0, 1.0, 3.0, 2.0]).unwrap().median, 2.5);
         assert_eq!(summarize([]), None);
     }
 

@@ -178,7 +178,7 @@ target/release/giga bench \
   --warmups 2
 ```
 
-Use exactly one prompt form. The model loads once. `--speculation off|nextn` has the same meaning and default as in `generate`; NextN telemetry is saved per sample and printed as acceptance/cost counts. The benchmark reports per-sample token IDs/text, output hashes, and min/mean/max for template rendering, tokenization, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip time, and round-trip output TPS. Use `--output PATH` to save JSON.
+Use exactly one prompt form. The model loads once. `--speculation off|nextn` has the same meaning and default as in `generate`; NextN telemetry is saved per sample and printed as acceptance/cost counts. The benchmark reports per-sample token IDs/text, output hashes, and min/median/mean/max for template rendering, tokenization, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip time, and round-trip output TPS. It also reports MLX active/cache/peak memory after model loading and for each generation. The per-generation peak counter is reset immediately before generation; active memory is measured after the generation state is released, while peak memory includes transient prefill state and workspaces. Use `--output PATH` to save JSON.
 
 Decode uses `N-1` intervals when prefill supplies the first token; round-trip TPS uses all emitted tokens. One-token prefill benchmarks do not measure decode throughput.
 
