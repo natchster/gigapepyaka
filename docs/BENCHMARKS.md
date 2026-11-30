@@ -15,14 +15,14 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation: working tree based on clean, pushed `aee2310`, with vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. Decode and longer prompts retain the original convolution. The 128/512/1K rows pool the two identical-direct-kernel ABBA rounds below: 20 warm samples and four fresh-process cold samples per size. The unchanged 2048 warm row retains 25 samples from five fresh processes, each with two warmups and five samples. All outliers are included. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation: clean, pushed `b1f9d10`, with vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. Decode and longer prompts retain the original convolution. Warm rows use two independent identical-default ABBA rounds at each size: four fresh processes per round, seven recorded samples per process, and 40 warm measurements after retaining but excluding the first two lead-in records from warm summaries. No severe warm tail recurred. Cold rows retain the earlier four fresh-process controls per 128/512/1K size and the 2K cold control. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.39 | 332.0 | 0.39 | 3.90 | 32.8 | 3.90 |
-| 512 | 0.95 | 541.8 | 0.95 | 4.46 | 114.8 | 4.46 |
-| 1024 | 1.94 | 530.2 | 1.94 | 4.87 | 210.5 | 4.87 |
-| 2048 | 4.91 | 454.2 | 4.91 | 9.97 | 205.5 | 9.97 |
+| 128 | 0.39 | 331.7 | 0.39 | 3.90 | 32.8 | 3.90 |
+| 512 | 0.94 | 544.6 | 0.94 | 4.46 | 114.8 | 4.46 |
+| 1024 | 1.84 | 556.8 | 1.84 | 4.87 | 210.5 | 4.87 |
+| 2048 | 3.92 | 522.2 | 3.92 | 9.97 | 205.5 | 9.97 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -35,7 +35,9 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-The pooled direct-path warm TTFT ranges are 0.38–0.39 s at 128, 0.93–1.08 s at 512, and 1.77–2.35 s at 1K; cold ranges are 3.80–3.98, 4.31–4.59, and 4.69–5.05 s. The 512 warm range retains a 1.08 s outlier, and the 1K warm range retains a 2.35 s outlier from the final dispatch round. The fresh ABBA tables below remain separate from these pooled core values so every contributing sample and process count is visible. The 2K path and its established distribution are unchanged.
+Current warm TTFT ranges are 0.38–0.41 s at 128, 0.93–1.00 s at 512, 1.73–2.03 s at 1K, and 3.79–4.13 s at 2K, with warm CVs of 1.4%/2.1%/4.5%/2.7%. Median TTFT is 0.38/0.93/1.81/3.87 s. Lead-in TTFT ranges remain visible in raw reports: 1.58–4.20, 2.09–4.61, 2.45–4.82, and 4.49–9.37 s. The earlier 20/25-sample warm distributions and their retained outliers remain historical evidence below; they are not mixed into the new 40-sample means. Cold ranges and outputs are unchanged. Raw process conditions and reports are under `target/outliers-b1f9d10/`.
+
+Two independent rounds therefore establish **non-recurrence of severe warm tails in the current single-prompt default**, not a permanent fix. All output hashes match. Explicit-default and unset-default process means differ by no more than 1.0% across the four shapes. Because no severe warm tail exceeded 1.25x its shape median in either round, the pre-registered kernel-bisection trigger was not reached and no code-path cause is claimed. No previously rejected variant became numerically or statistically eligible for promotion.
 
 ## Bounded asynchronous multi-chunk prefill experiment
 
@@ -147,7 +149,7 @@ The final 512 candidate mean retains its 1.08 s outlier; its median TTFT is 0.93
 | 1024 | 4.86 / 4.94 | 210.6 / 207.3 | 4.82–4.91 | 4.83–5.05 |
 | 2048 | 9.67 / 9.57 | 211.8 / 214.1 | 9.58–9.76 | 9.45–9.69 |
 
-The final cold 512 candidate is slower, reversing the initial experiment's small positive cold 512 mean; the final cold 1K mean is also slightly lower. These two-sample movements are retained rather than hidden or presented as repeatable kernel regressions. The current 128/512/1K core rows pool both identical-direct-kernel rounds for 20 warm and four cold samples per size, producing 332.0/541.8/530.2 warm tok/s and 32.8/114.8/210.5 cold tok/s. The initial round used no decode step for these one-output-token benchmarks, so its direct prefill work is identical to the promoted dispatch.
+The final cold 512 candidate is slower, reversing the initial experiment's small positive cold 512 mean; the final cold 1K mean is also slightly lower. These two-sample movements are retained rather than hidden or presented as repeatable kernel regressions. The earlier 128/512/1K core rows pooled both identical-direct-kernel rounds for 20 warm and four cold samples per size, producing 332.0/541.8/530.2 warm tok/s and 32.8/114.8/210.5 cold tok/s. The initial round used no decode step for these one-output-token benchmarks, so its direct prefill work is identical to the promoted dispatch.
 
 Warm active/cache/peak MLX memory means were:
 
@@ -688,12 +690,30 @@ One-token prefill cohorts:
 
 B=4/1K includes a 9.49 s isolated-serial tail versus a 7.31 s median, so its mean gain must not replace the 8.9% median result. B=4 at 2K/2049 slows from 13.92/14.81 s when following serial execution to 17.73/21.35 s in the first measured batch-first position; this order/memory effect is unresolved. Maximum observed batched peak MLX memory is 41.42 GiB at B=4/2049. All prompts at all lengths, including sparse DSA at 2049, match their isolated IDs and per-prompt hashes across warmups and samples. These mixed results do not meet a blanket no-regression promotion rule.
 
+### Cohort-tail reproduction and phase bisection
+
+A second independent campaign with the same exact-output oracles gives:
+
+| Workload | Initial mean batched/serial ratio | Second-round mean ratio | Interpretation |
+|---|---:|---:|---|
+| 512 fixed64, B=2 | 0.86x | 0.96x | Severe batched tail did not recur; both rounds are slower |
+| 512 fixed64, B=4 | 0.97x | 0.90x | A 24.80 s batched tail recurred against an 11.69 s median |
+| 1K prefill, B=4 | 1.14x | 1.05x | Initial serial tail did not recur; second-round batched maximum is 7.55 s |
+| 2K prefill, B=4 | 0.99x | 1.12x | Initial order/regression effect did not reproduce |
+| 2049 prefill, B=4 | 0.93x | 1.19x | Batched range is 14.51–14.67 s; a 20.08 s serial tail is retained |
+
+Thus the long-prefill regression/order effect is not currently reproducible, but 512 fixed64 remains a no-win workload. B=4/512 stock-Q8 and eager-router attribution runs retain severe batched tails of 18.01/17.85 s and mean ratios of 0.94x/0.90x. This weakens custom-QMM and router-fusion causation and gives no faster remedy. Every variant preserves its exact-prompt outputs.
+
+A nonintrusive observer adds per-step consume/forward/evaluation-readback timing without extra MLX evaluation. In the first phase campaign, each B=4/512 session's step 0 spends 0.44–0.51 s in evaluation/readback and about 0.005 s in forward graph construction, versus later-step medians of 0.10–0.11 s. The earlier severe sample spent 3.51 s in step 0; another retained later stalls at steps 16 and 42. A separate phase campaign had no severe whole-cohort outlier, with batched walls of 10.63–10.79 s, but the step-0 penalty remained in every session. This localizes the repeatable penalty to evaluation/readback, including graph teardown, rather than Rust graph construction.
+
+A Metal System Trace was captured under `target/outliers-metal/`, but its 150 s limit terminated the slowed process before benchmark completion. Exported tables did not provide usable per-process `giga` intervals. It is not a performance measurement or proof of GPU/root-cause attribution. Further probes split evaluation, host copies, candidate destruction, and outer-logit graph destruction before trying a remedy. Raw phase reports are under `target/outliers-step/` and `target/outliers-phase/`.
+
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen reference | Status |
 |---|---:|---:|---|
-| 1K prefill | 530.2 tok/s | 779.2 tok/s | 68.0%; parity not reached |
-| 1K TTFT | 1.94 s | 1.35 s target | Target not reached |
+| 1K prefill | 556.8 tok/s | 779.2 tok/s | 71.5%; parity not reached |
+| 1K TTFT | 1.84 s | 1.35 s target | Target not reached |
 | Ordinary decode, speculation off | 43.6 tok/s | 53.7 tok/s | 81.2%; parity not reached |
 | One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than its 43.5 tok/s off control; opt-in |

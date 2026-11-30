@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    batch::{BatchRequest, BatchResult},
+    batch::{BatchRequest, BatchResult, BatchStepObservation},
     engine::{GenerationResult, GigaChat4, VOCAB_SIZE},
     moe::MoeBackend,
     serve::WorkerTimings,
@@ -574,6 +574,7 @@ struct LocalParallelCohort {
     active_memory_bytes: usize,
     cache_memory_bytes: usize,
     peak_memory_bytes: usize,
+    decode_steps: Vec<BatchStepObservation>,
     requests: Vec<LocalParallelRequestSample>,
 }
 
@@ -584,13 +585,21 @@ impl LocalParallelCohort {
             .map(|request| request.end_to_end_seconds)
             .sum();
         let prefill_seconds = optional_sum(requests.iter().map(|request| request.prefill_seconds));
-        Self::new(wall_seconds, None, prefill_seconds, requests, memory)
+        Self::new(
+            wall_seconds,
+            None,
+            prefill_seconds,
+            requests,
+            Vec::new(),
+            memory,
+        )
     }
 
     fn batched(
         batch_wall_seconds: f64,
         wall_seconds: f64,
         requests: Vec<LocalParallelRequestSample>,
+        decode_steps: Vec<BatchStepObservation>,
         memory: MemorySnapshot,
     ) -> Self {
         let prefill_seconds = requests.first().and_then(|request| request.prefill_seconds);
@@ -599,6 +608,7 @@ impl LocalParallelCohort {
             Some(batch_wall_seconds),
             prefill_seconds,
             requests,
+            decode_steps,
             memory,
         )
     }
@@ -608,6 +618,7 @@ impl LocalParallelCohort {
         batch_wall_seconds: Option<f64>,
         prefill_seconds: Option<f64>,
         requests: Vec<LocalParallelRequestSample>,
+        decode_steps: Vec<BatchStepObservation>,
         memory: MemorySnapshot,
     ) -> Self {
         let request_end_to_end_sum_seconds = requests
@@ -634,6 +645,7 @@ impl LocalParallelCohort {
             active_memory_bytes: memory.active_bytes,
             cache_memory_bytes: memory.cache_bytes,
             peak_memory_bytes: memory.peak_bytes,
+            decode_steps,
             requests,
         }
     }
@@ -758,7 +770,7 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
     let summaries = local_parallel_summaries(&samples);
     let repeatability = local_parallel_repeatability(&prompts, &warmups, &samples);
     let report = LocalParallelBenchmarkReport {
-        schema_version: 1,
+        schema_version: 3,
         mode: "local-parallel-isolated-serial-vs-batched-cohort",
         model_dir: config.model_dir.clone(),
         model_load_seconds,
@@ -984,8 +996,13 @@ fn local_parallel_batched(
         })
         .collect::<Vec<_>>();
     let batch_start = Instant::now();
+    let mut decode_steps = Vec::with_capacity(config.max_tokens);
     let mut results = model
-        .generate_batch_with_prefill_chunk_size(&batch_requests, config.prefill_chunk_size)
+        .generate_batch_with_step_callback(
+            &batch_requests,
+            config.prefill_chunk_size,
+            |observation| decode_steps.push(observation),
+        )
         .context("batched batch generation failed")?;
     let batch_wall_seconds = batch_start.elapsed().as_secs_f64();
     if results.len() != prompts.len() {
@@ -1027,6 +1044,7 @@ fn local_parallel_batched(
         batch_wall_seconds,
         wall_seconds,
         requests,
+        decode_steps,
         memory,
     ))
 }
@@ -2330,6 +2348,7 @@ fn save_report(report: &impl Serialize, output: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::batch::BatchToken;
 
     fn test_local_config(parallel: usize) -> LocalBenchmarkConfig {
         LocalBenchmarkConfig {
@@ -2419,7 +2438,7 @@ mod tests {
             1,
             "isolated-serial_then_batched-cohort",
             LocalParallelCohort::isolated_serial(isolated, memory),
-            LocalParallelCohort::batched(0.3, 0.4, batched, memory),
+            LocalParallelCohort::batched(0.3, 0.4, batched, Vec::new(), memory),
         );
         (prompts, sample)
     }
@@ -2680,7 +2699,7 @@ mod tests {
             1,
             "isolated-serial_then_batched-cohort",
             LocalParallelCohort::isolated_serial(isolated, memory),
-            LocalParallelCohort::batched(0.4, 0.5, batched, memory),
+            LocalParallelCohort::batched(0.4, 0.5, batched, Vec::new(), memory),
         );
 
         assert_eq!(sample.isolated_serial.wall_seconds, 1.0);
@@ -2709,6 +2728,53 @@ mod tests {
         assert_eq!(sample.batched_cohort.active_memory_bytes, 100);
         assert_eq!(sample.batched_cohort.cache_memory_bytes, 20);
         assert_eq!(sample.batched_cohort.peak_memory_bytes, 200);
+    }
+
+    #[test]
+    fn local_parallel_json_serializes_decode_steps_only_for_batched_cohorts() {
+        let (_, mut sample) =
+            test_local_parallel_sample(&[vec![1, 2], vec![3, 4]], &[vec![1, 2], vec![3, 4]]);
+        sample.batched_cohort.decode_steps = vec![BatchStepObservation {
+            sequence: 3,
+            elapsed_seconds: 0.125,
+            consume_seconds: 0.001,
+            forward_seconds: 0.09,
+            readback_seconds: 0.034,
+            active_requests: 2,
+            emitted: vec![
+                BatchToken {
+                    request_id: 0,
+                    token: 41,
+                },
+                BatchToken {
+                    request_id: 1,
+                    token: 42,
+                },
+            ],
+            completed: vec![1],
+        }];
+
+        let json = serde_json::to_value(&sample).unwrap();
+        assert_eq!(
+            json["isolated_serial"]["decode_steps"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            json["batched_cohort"]["decode_steps"],
+            serde_json::json!([{
+                "sequence": 3,
+                "elapsed_seconds": 0.125,
+                "consume_seconds": 0.001,
+                "forward_seconds": 0.09,
+                "readback_seconds": 0.034,
+                "active_requests": 2,
+                "emitted": [
+                    {"request_id": 0, "token": 41},
+                    {"request_id": 1, "token": 42}
+                ],
+                "completed": [1]
+            }])
+        );
     }
 
     #[test]

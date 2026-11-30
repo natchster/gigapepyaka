@@ -69,7 +69,7 @@ impl BatchResult {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct BatchToken {
     pub request_id: BatchRequestId,
     pub token: u32,
@@ -79,6 +79,46 @@ pub struct BatchToken {
 pub struct BatchStep {
     pub emitted: Vec<BatchToken>,
     pub completed: Vec<BatchRequestId>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BatchStepPhaseDurations {
+    consume: Duration,
+    forward: Duration,
+    readback: Duration,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BatchStepObservation {
+    pub sequence: usize,
+    pub elapsed_seconds: f64,
+    pub consume_seconds: f64,
+    pub forward_seconds: f64,
+    pub readback_seconds: f64,
+    pub active_requests: usize,
+    pub emitted: Vec<BatchToken>,
+    pub completed: Vec<BatchRequestId>,
+}
+
+impl BatchStepObservation {
+    fn new(
+        sequence: usize,
+        active_requests: usize,
+        elapsed: Duration,
+        phases: BatchStepPhaseDurations,
+        step: BatchStep,
+    ) -> Self {
+        Self {
+            sequence,
+            elapsed_seconds: elapsed.as_secs_f64(),
+            consume_seconds: phases.consume.as_secs_f64(),
+            forward_seconds: phases.forward.as_secs_f64(),
+            readback_seconds: phases.readback.as_secs_f64(),
+            active_requests,
+            emitted: step.emitted,
+            completed: step.completed,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -279,25 +319,9 @@ impl BatchSession {
     }
 
     pub fn decode_step(&mut self, model: &GigaChat4) -> Result<BatchStep> {
-        if !self.prefilled {
-            bail!("batch decode requires a completed batch prefill");
-        }
+        self.validate_decode_step()?;
         if self.active.is_empty() {
             return Ok(BatchStep::default());
-        }
-        for slot in &self.active {
-            if slot.candidate.is_none() {
-                bail!(
-                    "batch request slot {} has no greedy candidate",
-                    slot.request_id
-                );
-            }
-            if slot.output_ids.len() >= slot.max_tokens {
-                bail!(
-                    "batch request slot {} remained active after reaching its token limit",
-                    slot.request_id
-                );
-            }
         }
 
         let (step, continuations) = self.consume_candidates()?;
@@ -321,6 +345,60 @@ impl BatchSession {
             slot.candidate = Some(candidate);
         }
         Ok(step)
+    }
+
+    fn validate_decode_step(&self) -> Result<()> {
+        if !self.prefilled {
+            bail!("batch decode requires a completed batch prefill");
+        }
+        for slot in &self.active {
+            if slot.candidate.is_none() {
+                bail!(
+                    "batch request slot {} has no greedy candidate",
+                    slot.request_id
+                );
+            }
+            if slot.output_ids.len() >= slot.max_tokens {
+                bail!(
+                    "batch request slot {} remained active after reaching its token limit",
+                    slot.request_id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_step_observed(
+        &mut self,
+        model: &GigaChat4,
+    ) -> Result<(BatchStep, BatchStepPhaseDurations)> {
+        self.validate_decode_step()?;
+        if self.active.is_empty() {
+            return Ok((BatchStep::default(), BatchStepPhaseDurations::default()));
+        }
+        run_timed_decode_step(
+            self,
+            |session| session.consume_candidates(),
+            |session, continuations| {
+                if continuations.len() != session.active.len() {
+                    bail!("batch continuation count does not match the compacted active rows");
+                }
+                let mut states = session
+                    .active
+                    .iter_mut()
+                    .map(|slot| &mut slot.state)
+                    .collect::<Vec<_>>();
+                model.forward_batch_tokens_for_greedy(&continuations, &mut states)
+            },
+            |session, logits| {
+                let request_ids = session.active_request_ids();
+                let candidates = BatchGreedyCandidate::new(&logits)?.read(&request_ids)?;
+                for (slot, candidate) in session.active.iter_mut().zip(candidates) {
+                    slot.candidate = Some(candidate);
+                }
+                Ok(())
+            },
+        )
     }
 
     fn consume_candidates(&mut self) -> Result<(BatchStep, Vec<u32>)> {
@@ -358,6 +436,77 @@ impl BatchSession {
             self.active.push(slot);
         }
         Ok((step, continuations))
+    }
+}
+
+fn time_decode_phase<T>(work: impl FnOnce() -> Result<T>) -> Result<(T, Duration)> {
+    let started = Instant::now();
+    let output = work()?;
+    Ok((output, started.elapsed()))
+}
+
+fn run_timed_decode_step<T>(
+    session: &mut BatchSession,
+    consume: impl FnOnce(&mut BatchSession) -> Result<(BatchStep, Vec<u32>)>,
+    forward: impl FnOnce(&mut BatchSession, Vec<u32>) -> Result<T>,
+    readback: impl FnOnce(&mut BatchSession, T) -> Result<()>,
+) -> Result<(BatchStep, BatchStepPhaseDurations)> {
+    let ((step, continuations), consume) = time_decode_phase(|| consume(session))?;
+    let mut phases = BatchStepPhaseDurations {
+        consume,
+        ..BatchStepPhaseDurations::default()
+    };
+    if continuations.is_empty() {
+        return Ok((step, phases));
+    }
+
+    let (logits, forward) = time_decode_phase(|| forward(session, continuations))?;
+    phases.forward = forward;
+    let ((), readback) = time_decode_phase(|| readback(session, logits))?;
+    phases.readback = readback;
+    Ok((step, phases))
+}
+
+fn observe_decode_step(
+    sequence: usize,
+    active_requests: usize,
+    decode_step: impl FnOnce() -> Result<(BatchStep, BatchStepPhaseDurations)>,
+) -> Result<BatchStepObservation> {
+    let started = Instant::now();
+    let (step, phases) = decode_step()?;
+    Ok(BatchStepObservation::new(
+        sequence,
+        active_requests,
+        started.elapsed(),
+        phases,
+        step,
+    ))
+}
+
+impl GigaChat4 {
+    pub fn generate_batch_with_step_callback(
+        &self,
+        requests: &[BatchRequest],
+        prefill_chunk_size: usize,
+        mut on_step: impl FnMut(BatchStepObservation),
+    ) -> Result<Vec<BatchResult>> {
+        if requests.len() == 1 {
+            return self.generate_batch_with_prefill_chunk_size(requests, prefill_chunk_size);
+        }
+        validate_batch_request_options(requests, prefill_chunk_size, SpeculationMode::Off)?;
+
+        let mut session =
+            self.new_batch_session(requests, prefill_chunk_size, SpeculationMode::Off)?;
+        session.prefill(self)?;
+        let mut sequence = 0;
+        while !session.is_finished() {
+            let observation = observe_decode_step(sequence, session.active_len(), || {
+                session.decode_step_observed(self)
+            })?;
+            on_step(observation);
+            sequence += 1;
+        }
+        Ok(session.into_results())
     }
 }
 
@@ -617,6 +766,110 @@ mod tests {
         assert_eq!(session.results()[1].output_ids, [100, 9]);
         assert!(!session.results()[0].stopped_on_eos);
         assert!(!session.results()[1].stopped_on_eos);
+    }
+
+    #[test]
+    fn step_observation_accounts_for_normal_phases_and_completion_order() {
+        let mut session = scheduling_session(vec![
+            scheduling_slot(0, 2, 4, 0),
+            scheduling_slot(1, 11, 4, 0),
+            scheduling_slot(2, 2, 4, 0),
+            scheduling_slot(3, 13, 1, 0),
+        ]);
+
+        let observation = observe_decode_step(0, session.active_len(), || {
+            run_timed_decode_step(
+                &mut session,
+                |session| session.consume_candidates(),
+                |_session, continuations| {
+                    assert_eq!(continuations, [11]);
+                    Ok(vec![12])
+                },
+                |session, candidates| {
+                    assert_eq!(candidates, [12]);
+                    session.active[0].candidate = Some(candidates[0]);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+
+        assert_eq!(observation.sequence, 0);
+        assert_eq!(observation.active_requests, 4);
+        for elapsed in [
+            observation.elapsed_seconds,
+            observation.consume_seconds,
+            observation.forward_seconds,
+            observation.readback_seconds,
+        ] {
+            assert!(elapsed.is_finite() && elapsed >= 0.0);
+        }
+        assert!(
+            observation.consume_seconds
+                + observation.forward_seconds
+                + observation.readback_seconds
+                <= observation.elapsed_seconds + f64::EPSILON
+        );
+        assert_eq!(
+            observation.emitted,
+            [
+                BatchToken {
+                    request_id: 1,
+                    token: 11,
+                },
+                BatchToken {
+                    request_id: 3,
+                    token: 13,
+                },
+            ]
+        );
+        assert_eq!(observation.completed, [0, 2, 3]);
+        assert_eq!(session.active_request_ids(), [1]);
+        assert_eq!(session.active[0].candidate, Some(12));
+
+        let fixed_duration = BatchStepObservation::new(
+            7,
+            2,
+            Duration::from_micros(2_000),
+            BatchStepPhaseDurations {
+                consume: Duration::from_micros(250),
+                forward: Duration::from_micros(500),
+                readback: Duration::from_micros(750),
+            },
+            BatchStep::default(),
+        );
+        assert_eq!(fixed_duration.elapsed_seconds, 0.002);
+        assert_eq!(fixed_duration.consume_seconds, 0.00025);
+        assert_eq!(fixed_duration.forward_seconds, 0.0005);
+        assert_eq!(fixed_duration.readback_seconds, 0.00075);
+    }
+
+    #[test]
+    fn final_step_observation_zeroes_forward_and_readback_without_running_them() {
+        let mut session = scheduling_session(vec![scheduling_slot(0, 2, 4, 0)]);
+        let observation = observe_decode_step(1, session.active_len(), || {
+            run_timed_decode_step(
+                &mut session,
+                |session| session.consume_candidates(),
+                |_session, _continuations| -> Result<()> {
+                    panic!("final step must not construct a forward graph")
+                },
+                |_session, ()| -> Result<()> {
+                    panic!("final step must not evaluate or read candidates")
+                },
+            )
+        })
+        .unwrap();
+
+        assert_eq!(observation.sequence, 1);
+        assert_eq!(observation.active_requests, 1);
+        assert!(observation.consume_seconds.is_finite());
+        assert!(observation.elapsed_seconds >= observation.consume_seconds);
+        assert_eq!(observation.forward_seconds, 0.0);
+        assert_eq!(observation.readback_seconds, 0.0);
+        assert!(observation.emitted.is_empty());
+        assert_eq!(observation.completed, [0]);
+        assert!(session.is_finished());
     }
 
     #[test]

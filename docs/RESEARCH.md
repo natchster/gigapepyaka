@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **530.2 warm prefill tok/s at 1K** and **43.5 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **556.8 warm prefill tok/s at 1K** and **43.6 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
 
 ## Current implementation facts
 
@@ -248,7 +248,7 @@ This corresponds to approximately 20.97 ms TPOT. A sensitivity scenario that inc
 Active-weight equivalents are not measured DRAM counters:
 
 - Public Qwen: 53.7 × 3.2322 = 173.6 GB/s, 63.6% of theoretical bandwidth.
-- Current GigaChat: 43.5 × 3.64 = 158.3 GB/s, 58.0%.
+- Current GigaChat: 43.6 × 3.64 = 158.7 GB/s, 58.2%.
 - GigaChat at raw 54 tok/s: 196.6 GB/s, 72.0%.
 
 Thus raw 54 tok/s requires about 12% more active-weight bandwidth than the public Qwen result before cache/state traffic. Current short-context GigaChat is about 91% of the weight-only normalized reference, or 91–95% across the 1K traffic scenarios, rather than 81% of raw Qwen throughput.
@@ -264,7 +264,7 @@ GigaChat prefill tok/s = 779.2 × 6.0833 / 6.73
                        = 704.3 tok/s
 ```
 
-This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 3.57 TFLOP/s for current GigaChat. Current GigaChat reaches 75.3% of this simple compute-normalized reference, compared with 68.0% of raw Qwen throughput.
+This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 3.75 TFLOP/s for current GigaChat. Current GigaChat reaches 79.1% of this simple compute-normalized reference, compared with 71.5% of raw Qwen throughput.
 
 Expert reuse differs substantially at 1K:
 
@@ -282,7 +282,7 @@ Two sensitivity scenarios:
 1. If GigaChat's average 42.67-row range is padded to 48 rows, routed work rises 12.5%. Since routed experts are 43.5% of active-linear work, the normalized result becomes approximately **668.0 tok/s** and **1.53 s TTFT**.
 2. Adding causal attention-score/value estimates moves the equal-compute result to approximately **734–742 tok/s**. GDN recurrence, elementwise work, dispatch, and kernel efficiency remain uncounted.
 
-A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. Reaching the band from 530.2 tok/s requires about 26–40% more throughput, versus about 47% for raw 779.2 parity.
+A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. Reaching the band from the refreshed 556.8 tok/s measurement requires about 20–33% more throughput, versus about 40% for raw 779.2 parity.
 
 ### Required validation
 
@@ -329,3 +329,43 @@ Upstream `mlx-lm` `BatchGenerator` at revision `6fe0ce48c90cec11f2c305830ceba461
 The independent `vllm-mlx` guide at revision `93d58b1fd5b547991614ac534b02b8e87e1ccb22` keeps simple serial mode as the default for single-user speed and makes continuous batching opt-in. Its external M4 Max results suggest batching can improve aggregate throughput, but they use other models/hardware and are not local evidence or forecasts. Source: <https://github.com/waybarrios/vllm-mlx/blob/93d58b1fd5b547991614ac534b02b8e87e1ccb22/docs/guides/continuous-batching.md>.
 
 The implemented HTTP harness measures isolated and concurrent cohorts in alternating order, checks equal prompt lengths and per-prompt isolated hashes, and labels the worker as serialized-or-batched rather than inferring fusion. The current execution milestone keeps every decoder-layer operation per request because pooled QMM and other shape variants failed exact distinct-prompt qualification. Any future pooling of generic rows or MoE assignments requires shape-invariant numerical evidence beyond identical short prompts while keeping stateful attention serial per request. Further GDN/MLA batch-axis kernels require separate numerical and performance qualification.
+
+## Warm-tail recurrence and bisection
+
+### Historical evidence
+
+Severe warm tails are recurrent historically but not tied to one candidate kernel:
+
+| Campaign | Evidence | Interpretation |
+|---|---|---|
+| Fresh baseline `755131d` | 1K/2K warm CV was 30.3%/36.2%, with ranges 1.81–4.65/3.84–9.44 s | Severe tails followed warmups; cause unknown |
+| Direct convolution `f00869c` | Severe 1K/2K tails occurred in unchanged control arms | Not direct-kernel-specific; cold regressions still blocked all-shape dispatch |
+| Shape-limited dispatch `f00869c` | Moderate candidate and identical-path control tails remained | Numerical dispatch promotion was separate from tail elimination |
+| Async prefill `4a08e4f` | Twenty warm samples per length had no sample above 1.15x its round median | Non-recurrence in one round, not a fix |
+| Scatter `9302575` | Candidate retained 2.80/4.93 s 1K tails and lost 3.9% in mean throughput | Fails no-regression promotion without proving causation |
+| Router fusion `3c17f50` | Two ABBA rounds and both cold pairs favored the exact-output candidate | Existing qualified small-win model; already promoted |
+
+Cold first-touch is a different workload. The controlled 128 profile measured 3.18 s first-generation feedforward evaluation versus 0.32 s steady, with slower second-warmup behavior. This does not explain later warm tails. A fresh Rust process also does not imply cold OS/shader caches. Raw outlier processes show unchanged post-generation MLX active/cache/peak counters; this does not exclude transient allocation or buffer-reuse stalls.
+
+MLX lazy evaluation makes graph boundaries and implicit scalar readback relevant to attribution: <https://ml-explore.github.io/mlx/build/html/usage/lazy_evaluation.html>. Use per-phase attribution only in a separate instrumented run because forced synchronization changes production timing.
+
+### Pre-registered decision rules
+
+- Flag Tukey fences and severe TTFT above 1.25x the shape median; retain every flagged sample.
+- Call tails recurring only when they appear in at least two fresh processes, preferably in different ABBA positions or rounds. Multiple tails in one process can be process-local.
+- Require candidate tails/slowdowns in both independent rounds and above same-path A/A variability before attributing them to a candidate.
+- Call non-reproducing only after two clean rounds without severe tails or systematic lead-in/late-run trend. One clean async campaign is insufficient.
+- For warm promotion, use two ABBA rounds, four fresh processes and 20 warm measured samples per arm, with consistent paired process means and no mean or median regression. Collect another round if process-level uncertainty remains.
+- For cold promotion, use two fresh-process ABBA rounds and four cold samples per arm, with no repeatable paired regression beyond same-path noise.
+- Preserve every shape hash, the seven-token answer, and fixed64 golden. Chunked GDN, occupancy, and fast SDPA currently fail numerical gates; async, scatter, compiled/packed MoE, and other slower diagnostics are not candidate remedies.
+
+### Minimal bisection order
+
+1. Reproduce at 128/512/1024/2048 with seed-zero IDs, one output token, EOS disabled, 1024-token chunks, and speculation off. Use fresh A→B→B→A processes, where B explicitly selects the same defaults. Seven recorded samples expose the first two as lead-in without deleting them; repeat the full round before classification.
+2. Capture Git/binary/native revisions, `GIGA_*` modes, timestamps, power/thermal state, load, process snapshot, memory pressure, `vm_stat`, raw phases/hashes, and MLX memory before/after each process. Never change global `sysctl`, clear caches between samples, or stop unrelated processes.
+3. At 2K, bisect 2048 single-chunk, 1024 synchronous, and 1024 with `GIGA_PREFILL_ASYNC=on`. At 1K, async on/off is an identical-path negative control.
+4. Bisect custom MoE with `GIGA_MOE_Q8=mlx`; at 512 compare `GIGA_MOE_Q8_PAIR=separate`. Use scatter only for attribution. Feedforward/MoE has priority because it dominates controlled phase timing.
+5. At no more than 1K compare direct versus `GIGA_GDN_CONV=legacy`; 2K is an unchanged-path control. Compare serial fused recurrence with `GIGA_GDN_PREFILL=legacy` only as a family-level fallback. Chunked recurrence is attribution-only while its fixed64 hash differs.
+6. If tails persist, capture Metal System Trace around a reproduced tail. Do not claim warm JIT merely from cold JIT evidence; there is no qualified runtime-compile toggle in the supported backend.
+
+Post-cohort fresh-process results are recorded in `docs/BENCHMARKS.md`. Two single-prompt A/A rounds had zero severe warm tails, so their bisection trigger was not reached. A recurring B=4/512 cohort tail survives stock-Q8 and eager-router controls. Nonintrusive observers place the repeatable step-0 penalty in evaluation/readback rather than host graph construction; severe and later stalls remain potentially distinct runtime/host events. Graph-teardown probes are next. State pooling, cache clearing, and async batching are not root-cause fixes without supporting evidence.
