@@ -149,9 +149,9 @@ For residency, 0.32.4 adds optional `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS`, d
 
 ## 8. Bounded asynchronous multi-chunk prefill
 
-For prompts larger than one chunk, allow at most one outstanding chunk with `async_eval`, constructing the next host graph while the GPU executes the previous one. This cannot improve the current single-chunk 1K fixture.
+The implementation is available behind `GIGA_PREFILL_ASYNC=on`; unset, `off`, and other values retain synchronous prefill. For ordinary prompts larger than one chunk, it retains one boundary snapshot containing hidden output and recurrent/attention state, schedules it with `async_eval`, constructs only the next host graph, then drains the previous snapshot before scheduling another. The final chunk is synchronously evaluated before logits construction/readback, and a later construction error drains the outstanding prefix. Single-chunk and NextN/DFlash prefill retain the synchronous path.
 
-Measure retained graph memory carefully. Require identical partition outputs/state and a final synchronization before logits/readback. Do not allow unbounded lazy construction of multiple chunks.
+Forced async/sync comparisons at 512/1024 chunks on a real 2K prompt match logits and every state array bitwise and retain the single-chunk greedy token; a ragged 2049-token partition also matches sparse selections/state, and a second-chunk invalid-token failure preserves the evaluated 1K prefix. Nevertheless, warm 2K improves only from 518.5 to 520.1 tok/s, cold 2K regresses from 307.2 to 293.0 tok/s, and peak memory is unchanged at 39.01 GiB warm and 38.68 GiB cold. The single-chunk 128/512/1K controls confirm run variability rather than a general gain. It therefore remains unpromoted. Full cold/warm, round-trip, memory, hash, and failure-handling evidence is in `docs/BENCHMARKS.md`.
 
 ## 9. Fused SDPA after cache storage is fixed
 
@@ -188,7 +188,7 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 3. Optimize GDN decode convolution and QKVZ layout; the full compiled M=1 MoE block is already an unpromoted opt-in.
 4. Port non-NAX C=8 GDN prefill behind an opt-in.
 5. Decode-specific router fusion is promoted after repeated warm and cold no-regression; projection packing and custom M=1 down/combine occupancy remain unpromoted after warm/cold regressions.
-6. Evaluate a newer MLX backend separately, followed by bounded async prefill and fused SDPA.
+6. Evaluate a newer MLX backend separately, followed by fused SDPA. Bounded async prefill is implemented as an opt-in but remains unpromoted after neutral warm and regressive cold measurements.
 
 Every experiment requires release tests, real acceptance IDs, the fixed 64-token output hash, per-operation/state checks, cold/warm separation, and repeated interleaved measurements. Follow the documentation display convention: at most two digits after the decimal for times and one for tok/s. Raw JSON and pinned external references retain their original precision.
 

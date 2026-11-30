@@ -1049,11 +1049,67 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    fn hash_prefill_array(hasher: &mut Sha256, array: &Array) {
+        hasher.update(format!("{:?}", array.dtype()).as_bytes());
+        for dimension in array.shape() {
+            hasher.update(dimension.to_le_bytes());
+        }
+        match array.dtype() {
+            Dtype::Bfloat16 => {
+                for value in array.to_vec_exact::<bf16>().unwrap() {
+                    hasher.update(value.to_bits().to_le_bytes());
+                }
+            }
+            Dtype::Float32 => {
+                for value in array.to_vec_exact::<f32>().unwrap() {
+                    hasher.update(value.to_bits().to_le_bytes());
+                }
+            }
+            Dtype::Uint32 => {
+                for value in array.to_vec_exact::<u32>().unwrap() {
+                    hasher.update(value.to_le_bytes());
+                }
+            }
+            dtype => panic!("unsupported prefill state dtype {dtype:?}"),
+        }
+    }
+
+    fn hash_prefill_state(
+        logits: Option<&Array>,
+        state: &crate::engine::GenerationState,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(state.position().to_le_bytes());
+        if let Some(logits) = logits {
+            hash_prefill_array(&mut hasher, logits);
+        }
+        for layer in state.layers() {
+            match layer {
+                crate::engine::LayerState::GatedDeltaNet(state) => {
+                    hash_prefill_array(&mut hasher, &state.convolution_history);
+                    hash_prefill_array(&mut hasher, &state.recurrent_state);
+                }
+                crate::engine::LayerState::Mla(state) => {
+                    hash_prefill_array(&mut hasher, &state.keys);
+                    hash_prefill_array(&mut hasher, &state.values);
+                    hash_prefill_array(&mut hasher, &state.index_keys);
+                    if let Some(indices) = &state.last_selected_indices {
+                        hash_prefill_array(&mut hasher, indices);
+                    }
+                }
+            }
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
     #[test]
-    fn real_greedy_and_dflash_match_seven_token_ids_and_fixed_64_hash() {
+    fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
         use std::path::PathBuf;
 
-        use crate::{engine::GigaChat4, speculation::SpeculationMode, tokenizer::LocalTokenizer};
+        use crate::{
+            bench::deterministic_prompt, engine::GigaChat4, speculation::SpeculationMode,
+            tokenizer::LocalTokenizer,
+        };
 
         let root = std::env::var_os("GIGACHAT_MODEL_DIR")
             .map(PathBuf::from)
@@ -1102,6 +1158,83 @@ mod tests {
         }
         assert!(ordinary.speculation.is_none());
         assert!(dflash.speculation.is_some());
+
+        let prompt = deterministic_prompt(2048, 0);
+        let mut reference_state = model.initial_state().unwrap();
+        let reference_logits = model
+            .prefill_with_chunk_size_and_async(&prompt, &mut reference_state, 2048, false)
+            .unwrap();
+        for chunk_size in [512, 1024] {
+            let mut synchronous_state = model.initial_state().unwrap();
+            let synchronous_logits = model
+                .prefill_with_chunk_size_and_async(
+                    &prompt,
+                    &mut synchronous_state,
+                    chunk_size,
+                    false,
+                )
+                .unwrap();
+            let synchronous_hash =
+                hash_prefill_state(Some(&synchronous_logits), &synchronous_state);
+            let mut actual_state = model.initial_state().unwrap();
+            let actual_logits = model
+                .prefill_with_chunk_size_and_async(&prompt, &mut actual_state, chunk_size, true)
+                .unwrap();
+            assert_eq!(actual_state.position(), 2048);
+            assert_eq!(
+                hash_prefill_state(Some(&actual_logits), &actual_state),
+                synchronous_hash,
+                "asynchronous 2K state/logits differ at chunk size {chunk_size}"
+            );
+            let actual_token = ops::indexing::argmax(&actual_logits, None)
+                .unwrap()
+                .item_exact::<u32>();
+            let reference_token = ops::indexing::argmax(&reference_logits, None)
+                .unwrap()
+                .item_exact::<u32>();
+            assert_eq!(
+                actual_token, reference_token,
+                "2K greedy output differs from the single-chunk result at chunk size {chunk_size}"
+            );
+        }
+
+        let sparse_prompt = deterministic_prompt(2049, 0);
+        let mut sparse_synchronous_state = model.initial_state().unwrap();
+        let sparse_synchronous_logits = model
+            .prefill_with_chunk_size_and_async(
+                &sparse_prompt,
+                &mut sparse_synchronous_state,
+                1024,
+                false,
+            )
+            .unwrap();
+        let mut sparse_async_state = model.initial_state().unwrap();
+        let sparse_async_logits = model
+            .prefill_with_chunk_size_and_async(&sparse_prompt, &mut sparse_async_state, 1024, true)
+            .unwrap();
+        assert_eq!(
+            hash_prefill_state(Some(&sparse_async_logits), &sparse_async_state),
+            hash_prefill_state(Some(&sparse_synchronous_logits), &sparse_synchronous_state),
+            "asynchronous 2049-token sparse output/state differs from synchronous execution"
+        );
+
+        let mut invalid_prompt = prompt[..1025].to_vec();
+        invalid_prompt[1024] = crate::engine::VOCAB_SIZE;
+        let mut failed_state = model.initial_state().unwrap();
+        let error = model
+            .prefill_with_chunk_size_and_async(&invalid_prompt, &mut failed_state, 1024, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("outside vocabulary"), "{error}");
+        assert_eq!(failed_state.position(), 1024);
+        let mut prefix_state = model.initial_state().unwrap();
+        let _prefix_logits = model
+            .prefill_with_chunk_size_and_async(&prompt[..1024], &mut prefix_state, 1024, false)
+            .unwrap();
+        assert_eq!(
+            hash_prefill_state(None, &failed_state),
+            hash_prefill_state(None, &prefix_state),
+            "failed async prefill did not preserve the evaluated prefix state"
+        );
     }
 
     #[test]

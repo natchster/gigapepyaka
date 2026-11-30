@@ -37,6 +37,34 @@ Output hashes were identical across every warmup/sample in each series:
 
 The pooled direct-path warm TTFT ranges are 0.38–0.39 s at 128, 0.93–1.08 s at 512, and 1.77–2.35 s at 1K; cold ranges are 3.80–3.98, 4.31–4.59, and 4.69–5.05 s. The 512 warm range retains a 1.08 s outlier, and the 1K warm range retains a 2.35 s outlier from the final dispatch round. The fresh ABBA tables below remain separate from these pooled core values so every contributing sample and process count is visible. The 2K path and its established distribution are unchanged.
 
+## Bounded asynchronous multi-chunk prefill experiment
+
+A working tree based on clean, pushed `2750304` implements bounded asynchronous ordinary prefill behind `GIGA_PREFILL_ASYNC=on`. Unset, `off`, and other values retain synchronous execution. For each nonfinal chunk, the engine clones the hidden/state boundary arrays and schedules them with `async_eval`. It constructs only the next chunk before synchronously draining that boundary, so at most one chunk is outstanding and retained lazy graphs do not grow with prompt length. The final boundary is synchronized before output-logit construction and candidate readback. If construction of a later chunk fails, the outstanding prefix is drained before the original error is returned. Single-chunk and NextN/DFlash prefill retain the synchronous path.
+
+The real-model release fixture forces both modes on deterministic 2048- and 2049-token prompts. At 512/1024 partitions of 2048 tokens, async logits and every GDN/MLA state array match synchronous execution bitwise; both retain the single-chunk greedy token. A ragged 1024/1024/1 partition of 2049 tokens also matches logits, sparse selections, and all state bitwise. An invalid token at position 1024 with a 1024-token chunk returns the vocabulary error, leaves position 1024, and preserves state bitwise against an ordinary evaluated 1K prefix. The full release suite passes 149 library and seven binary tests, including the seven-token answer, fixed64 golden, and DFlash coverage. Every warmup/sample below retains the established 128/512/1024/2048 output hashes listed above.
+
+Timing used the saved clean `2750304` executable as control and the candidate path selected by `GIGA_PREFILL_ASYNC=on`, deterministic SplitMix64 seed-zero IDs, grouped QMM, 1024-token chunks, one output token, EOS disabled, and speculation off. The reference M4 Pro/64 GB ran macOS 27.0 on AC power with `powermode=2`; no concurrent GPU benchmark ran, and thermal state was not independently logged. Warm arms used four fresh sequential ABBA processes, two warmups and five samples per process, for ten measured samples per arm. Cold arms used two fresh processes per arm in the same ABBA order, with no warmup and one sample. All outliers are included; throughput means are arithmetic means of per-sample rates. Raw JSON reports and logs are under `target/async-prefill-2750304/`.
+
+| Prompt tokens | Control/async warm TTFT, s | Control/async warm tok/s | Control/async warm round trip, s | Control/async warm peak, GiB |
+|---:|---:|---:|---:|---:|
+| 128 | 0.38 / 0.38 | 332.8 / 333.3 | 0.38 / 0.38 | 37.52 / 37.52 |
+| 512 | 0.94 / 0.94 | 544.9 / 546.3 | 0.94 / 0.94 | 37.98 / 37.98 |
+| 1024 | 1.83 / 1.86 | 559.3 / 551.7 | 1.83 / 1.86 | 38.42 / 38.42 |
+| 2048 | 3.95 / 3.94 | 518.5 / 520.1 | 3.95 / 3.94 | 39.01 / 39.01 |
+
+Warm TTFT ranges for control/async are 0.38–0.39/0.38–0.38 s at 128, 0.93–0.98/0.93–0.97 s at 512, 1.75–1.95/1.79–1.95 s at 1K, and 3.84–4.07/3.84–4.10 s at 2K. Warm active/cache memory means are identical at displayed precision: 37.30/1.18 GiB at 128, 37.29/1.82 GiB at 512, 37.29/2.44 GiB at 1K, and 37.29/3.29 GiB at 2K in both arms. The 128/512/1K prompts use one unchanged synchronous chunk in both arms; their movement measures run variability, not async execution.
+
+| Prompt tokens | Control/async cold TTFT, s | Control/async cold tok/s | Control/async cold round trip, s | Control/async cold peak, GiB |
+|---:|---:|---:|---:|---:|
+| 128 | 3.22 / 3.26 | 39.8 / 39.3 | 3.22 / 3.26 | 37.37 / 37.37 |
+| 512 | 3.97 / 4.02 | 129.2 / 127.4 | 3.97 / 4.02 | 37.77 / 37.77 |
+| 1024 | 4.18 / 4.32 | 245.5 / 237.6 | 4.18 / 4.32 | 37.96 / 37.96 |
+| 2048 | 6.71 / 7.00 | 307.2 / 293.0 | 6.71 / 7.00 | 38.68 / 38.68 |
+
+Cold TTFT ranges for control/async are 3.06–3.39/3.18–3.34 s at 128, 3.79–4.15/4.01–4.03 s at 512, 4.04–4.32/4.15–4.49 s at 1K, and 6.18–7.23/6.74–7.25 s at 2K. Cold active/cache memory means are identical at displayed precision except for 1K cache: 37.30/1.18 GiB at 128, 37.29/1.81 GiB at 512, and 37.29/3.29 GiB at 2K in both arms; at 1K they are 37.29/2.34 GiB control and 37.29/2.29 GiB async. These fresh-process results are faster than the established cold core distribution and do not replace it.
+
+Warm 2K improves only 0.3%, with identical peak memory and round-trip behavior at displayed precision, while cold 2K throughput regresses 4.6%. The unchanged single-chunk 1K arm also moves down warm and cold, demonstrating residual variability rather than a code-path effect. There is no repeatable benefit sufficient to offset the cold regression, so async prefill remains opt-in and unpromoted. Defaults, README core values, and performance targets remain unchanged.
+
 ## Direct GDN convolution experiment
 
 A working tree based on clean, pushed `aee2310` adds `GIGA_GDN_CONV=direct`. Decode uses one Metal kernel for the implicit history append, four BF16 products with per-tap BF16 accumulation, stabilized BF16 SiLU, and the next `[3,channels]` history. Prefill uses one depthwise causal-convolution kernel over `[tokens,channels]`, reading history and earlier in-chunk values directly and writing the final three history rows in its epilogue. It does not construct the token-slice/window stack. Unset, `legacy`, or any other value retains the exact original convolution path. QKVZ projection rows and recurrent/attention state layouts are unchanged.

@@ -465,7 +465,30 @@ impl GigaChat4 {
         prompt_ids: &[u32],
         state: &mut GenerationState,
         chunk_size: usize,
+        draft_state: Option<&mut DraftState>,
+    ) -> Result<(Array, Array)> {
+        self.prefill_internal_with_async(prompt_ids, state, chunk_size, draft_state, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_with_chunk_size_and_async(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut GenerationState,
+        chunk_size: usize,
+        use_async: bool,
+    ) -> Result<Array> {
+        self.prefill_internal_with_async(prompt_ids, state, chunk_size, None, Some(use_async))
+            .map(|(logits, _)| logits)
+    }
+
+    fn prefill_internal_with_async(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut GenerationState,
+        chunk_size: usize,
         mut draft_state: Option<&mut DraftState>,
+        async_override: Option<bool>,
     ) -> Result<(Array, Array)> {
         if prompt_ids.is_empty() {
             bail!("prompt must contain at least one token ID");
@@ -473,6 +496,15 @@ impl GigaChat4 {
         if state.position != 0 {
             bail!("prefill requires a fresh generation state");
         }
+        let use_async = async_override.unwrap_or_else(|| {
+            draft_state.is_none() && prompt_ids.len() > chunk_size && async_prefill_enabled()
+        });
+        if use_async {
+            let final_hidden = self.prefill_chunks_async(prompt_ids, state, chunk_size)?;
+            let logits = self.output_logits(&final_hidden)?;
+            return Ok((logits, final_hidden));
+        }
+
         let mut final_hidden = None;
         let mut previous_hidden = None;
         for range in chunk_ranges(prompt_ids.len(), chunk_size)? {
@@ -510,6 +542,48 @@ impl GigaChat4 {
         let final_hidden = final_hidden.expect("nonempty prompt");
         let logits = self.output_logits(&final_hidden)?;
         Ok((logits, final_hidden))
+    }
+
+    fn prefill_chunks_async(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut GenerationState,
+        chunk_size: usize,
+    ) -> Result<Array> {
+        let mut pending: Option<PrefillBoundary> = None;
+        let mut final_hidden = None;
+        for range in chunk_ranges(prompt_ids.len(), chunk_size)? {
+            let hidden = match self.forward_hidden_chunk(
+                &prompt_ids[range.clone()],
+                state,
+                false,
+                prompt_ids.len(),
+            ) {
+                Ok((hidden, _)) => hidden,
+                Err(error) => {
+                    if let Some(pending) = pending.take() {
+                        if let Err(cleanup) = pending.evaluate() {
+                            return Err(cleanup.context(format!(
+                                "asynchronous prefill cleanup failed after chunk construction failed: {error:#}"
+                            )));
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            let boundary = PrefillBoundary::new(&hidden, state);
+            if let Some(previous) = pending.take() {
+                previous.evaluate()?;
+            }
+            if range.end == prompt_ids.len() {
+                boundary.evaluate()?;
+                final_hidden = Some(hidden.try_index(hidden.shape()[0] - 1)?);
+            } else {
+                boundary.async_evaluate()?;
+                pending = Some(boundary);
+            }
+        }
+        Ok(final_hidden.expect("nonempty prompt"))
     }
 
     pub fn generate(
@@ -777,6 +851,43 @@ fn chunk_ranges(
         .map(move |start| start..start.saturating_add(chunk_size).min(token_count)))
 }
 
+struct PrefillBoundary {
+    arrays: Vec<Array>,
+}
+
+impl PrefillBoundary {
+    fn new(hidden: &Array, state: &GenerationState) -> Self {
+        let mut arrays = vec![hidden.clone()];
+        for layer in &state.layers {
+            match layer {
+                LayerState::GatedDeltaNet(state) => {
+                    arrays.push(state.convolution_history.clone());
+                    arrays.push(state.recurrent_state.clone());
+                }
+                LayerState::Mla(state) => {
+                    arrays.push(state.keys.clone());
+                    arrays.push(state.values.clone());
+                    arrays.push(state.index_keys.clone());
+                    if let Some(indices) = &state.last_selected_indices {
+                        arrays.push(indices.clone());
+                    }
+                }
+            }
+        }
+        Self { arrays }
+    }
+
+    fn evaluate(&self) -> Result<()> {
+        transforms::eval(self.arrays.iter())?;
+        Ok(())
+    }
+
+    fn async_evaluate(&self) -> Result<()> {
+        transforms::async_eval(self.arrays.iter())?;
+        Ok(())
+    }
+}
+
 fn evaluate_prefill_boundary(hidden: &Array, state: &GenerationState) -> Result<()> {
     let mut arrays = vec![hidden];
     for layer in &state.layers {
@@ -797,6 +908,10 @@ fn evaluate_prefill_boundary(hidden: &Array, state: &GenerationState) -> Result<
     }
     transforms::eval(arrays)?;
     Ok(())
+}
+
+fn async_prefill_enabled() -> bool {
+    std::env::var("GIGA_PREFILL_ASYNC").is_ok_and(|value| value.trim().eq_ignore_ascii_case("on"))
 }
 
 fn attention_kind_from(attention: &Attention) -> AttentionKind {
@@ -1151,6 +1266,14 @@ mod tests {
         assert_eq!(
             chunk_ranges(128, 32).unwrap().collect::<Vec<_>>(),
             vec![0..32, 32..64, 64..96, 96..128]
+        );
+        assert_eq!(
+            chunk_ranges(2048, 512).unwrap().collect::<Vec<_>>(),
+            vec![0..512, 512..1024, 1024..1536, 1536..2048]
+        );
+        assert_eq!(
+            chunk_ranges(2048, 1024).unwrap().collect::<Vec<_>>(),
+            vec![0..1024, 1024..2048]
         );
         assert!(chunk_ranges(1, 0).is_err());
     }
