@@ -300,31 +300,62 @@ impl GatedDeltaNet {
         let a = ba
             .remove(0)
             .reshape(&[tokens, self.shape.num_value_heads])?;
-        let decay = decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
 
-        static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let fused =
-            *FUSED.get_or_init(|| std::env::var("GIGA_GDN_PREFILL").as_deref() != Ok("legacy"));
-        let (recurrent_state, out) = if fused && self.shape == GatedDeltaNetShape::GIGACHAT4 {
-            fused_recurrent_prefill(&state.recurrent_state, &q, &k, &v, &b, &decay, &self.shape)?
-        } else {
-            let mut recurrent_state = state.recurrent_state.clone();
-            let mut outputs = Vec::with_capacity(tokens as usize);
-            for token in 0..tokens {
-                let (next_state, out) = recurrent_step(
-                    &recurrent_state,
-                    &q.try_index(token)?,
-                    &k.try_index(token)?,
-                    &v.try_index(token)?,
-                    &b.try_index(token)?,
-                    &decay.try_index(token)?,
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PrefillMode {
+            Fused,
+            Legacy,
+            Chunked,
+        }
+        static MODE: std::sync::OnceLock<PrefillMode> = std::sync::OnceLock::new();
+        let mode = *MODE.get_or_init(|| match std::env::var("GIGA_GDN_PREFILL").as_deref() {
+            Ok("legacy") => PrefillMode::Legacy,
+            Ok("chunked") => PrefillMode::Chunked,
+            _ => PrefillMode::Fused,
+        });
+        let (recurrent_state, out) =
+            if mode == PrefillMode::Chunked && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+                let log_decay = decay_log_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
+                chunked_recurrent_prefill(
+                    &state.recurrent_state,
+                    &q,
+                    &k,
+                    &v,
+                    &b,
+                    &log_decay,
                     &self.shape,
-                )?;
-                recurrent_state = next_state;
-                outputs.push(out);
-            }
-            (recurrent_state, ops::stack(&outputs, 0)?)
-        };
+                )?
+            } else {
+                let decay = decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
+                if mode == PrefillMode::Fused && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+                    fused_recurrent_prefill(
+                        &state.recurrent_state,
+                        &q,
+                        &k,
+                        &v,
+                        &b,
+                        &decay,
+                        &self.shape,
+                    )?
+                } else {
+                    let mut recurrent_state = state.recurrent_state.clone();
+                    let mut outputs = Vec::with_capacity(tokens as usize);
+                    for token in 0..tokens {
+                        let (next_state, out) = recurrent_step(
+                            &recurrent_state,
+                            &q.try_index(token)?,
+                            &k.try_index(token)?,
+                            &v.try_index(token)?,
+                            &b.try_index(token)?,
+                            &decay.try_index(token)?,
+                            &self.shape,
+                        )?;
+                        recurrent_state = next_state;
+                        outputs.push(out);
+                    }
+                    (recurrent_state, ops::stack(&outputs, 0)?)
+                }
+            };
 
         let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
         let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
@@ -410,12 +441,15 @@ fn normalize_and_repeat(x: &Array, shape: &GatedDeltaNetShape) -> Result<Array> 
     }
 }
 
-fn decay_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
+fn decay_log_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     let rate = a_log.as_dtype(Dtype::Float32)?.exp()?;
     let a = a.as_dtype(Dtype::Float32)?;
     let dt_bias = dt_bias.as_dtype(Dtype::Float32)?;
-    let decay = -rate.multiply(nn::softplus(a.add(dt_bias)?)?)?;
-    decay.exp()
+    Ok(-rate.multiply(nn::softplus(a.add(dt_bias)?)?)?)
+}
+
+fn decay_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
+    decay_log_factor(a, a_log, dt_bias)?.exp()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -678,6 +712,270 @@ for (int i = 0; i < values_per_lane; ++i) {
             ],
             (32, 16, 32),
             (32, 1, 1),
+            Default::default(),
+        )?
+    };
+    let out = outputs.remove(1);
+    let state = outputs.remove(0);
+    Ok((state, out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunked_recurrent_prefill(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    b: &Array,
+    log_decay: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    assert_eq!(*shape, GatedDeltaNetShape::GIGACHAT4);
+    let tokens = q.shape()[0];
+    assert!(tokens > 0);
+    assert_eq!(state.shape(), [32, 128, 128]);
+    assert_eq!(state.dtype(), Dtype::Float32);
+    assert_eq!(q.shape(), [tokens, 32, 128]);
+    assert_eq!(k.shape(), [tokens, 32, 128]);
+    assert_eq!(q.dtype(), Dtype::Float32);
+    assert_eq!(k.dtype(), Dtype::Float32);
+    assert_eq!(v.shape(), [tokens, 32 * 128]);
+    assert_eq!(v.dtype(), Dtype::Bfloat16);
+    assert_eq!(b.shape(), [tokens, 32]);
+    assert_eq!(b.dtype(), Dtype::Bfloat16);
+    assert_eq!(log_decay.shape(), [tokens, 32]);
+    assert_eq!(log_decay.dtype(), Dtype::Float32);
+    let beta = nn::sigmoid(b)?;
+    assert_eq!(beta.dtype(), Dtype::Bfloat16);
+    let kernel = MetalKernel::new(
+        "giga_gdn_chunked_recurrent_prefill_c8",
+        &["state_in", "q", "k", "v", "beta", "log_decay"],
+        &["state_out", "out"],
+        r#"
+#pragma METAL fp math_mode(safe)
+// Copyright © 2024 Apple Inc. MIT license.
+// Non-NAX C=8 WY algorithm from MLX PR #4020, commit 1b49f198.
+#define GIGA_AT(TILE, IDX) TILE.thread_elements()[IDX]
+#define GIGA_SUB(TILE0, TILE1, TILE2)                    \
+    {                                                    \
+        GIGA_AT(TILE0, 0) = GIGA_AT(TILE1, 0) - GIGA_AT(TILE2, 0); \
+        GIGA_AT(TILE0, 1) = GIGA_AT(TILE1, 1) - GIGA_AT(TILE2, 1); \
+    }
+#define GIGA_FMA(TILE0, S, TILE1, TILE2)                          \
+    {                                                             \
+        GIGA_AT(TILE0, 0) = S * GIGA_AT(TILE1, 0) + GIGA_AT(TILE2, 0); \
+        GIGA_AT(TILE0, 1) = S * GIGA_AT(TILE1, 1) + GIGA_AT(TILE2, 1); \
+    }
+#define GIGA_SCALE(TILE0, S)              \
+    {                                     \
+        GIGA_AT(TILE0, 0) *= S;           \
+        GIGA_AT(TILE0, 1) *= S;           \
+    }
+#define GIGA_SCALE2(TILE0, S0, S1)        \
+    {                                     \
+        GIGA_AT(TILE0, 0) *= S0;          \
+        GIGA_AT(TILE0, 1) *= S1;          \
+    }
+#define GIGA_SCALE_TRI(TILE0, S0, S1)                    \
+    {                                                    \
+        GIGA_AT(TILE0, 0) *= fn > fm ? 0.0f : S0;        \
+        GIGA_AT(TILE0, 1) *= fn + 1 > fm ? 0.0f : S1;    \
+    }
+#define GIGA_SCALE_TRIEQ(TILE0, S0, S1)                  \
+    {                                                    \
+        GIGA_AT(TILE0, 0) *= fn >= fm ? 0.0f : S0;       \
+        GIGA_AT(TILE0, 1) *= fn + 1 >= fm ? 0.0f : S1;   \
+    }
+#define GIGA_LOAD_M(M, SRC, LD, B)                                      \
+    if constexpr (B) {                                                   \
+        GIGA_AT(M, 0) = static_cast<float>(                              \
+            fm < valid_rows ? (SRC)[fm * (LD) + fn] : 0.0f);             \
+        GIGA_AT(M, 1) = static_cast<float>(                              \
+            fm < valid_rows ? (SRC)[fm * (LD) + fn + 1] : 0.0f);         \
+    } else {                                                             \
+        GIGA_AT(M, 0) = static_cast<float>((SRC)[fm * (LD) + fn]);       \
+        GIGA_AT(M, 1) = static_cast<float>((SRC)[fm * (LD) + fn + 1]);   \
+    }
+#define GIGA_LOAD_MT(M, SRC, LD, B)                                     \
+    if constexpr (B) {                                                   \
+        GIGA_AT(M, 0) = static_cast<float>(                              \
+            fn < valid_rows ? (SRC)[fn * (LD) + fm] : 0.0f);             \
+        GIGA_AT(M, 1) = static_cast<float>(                              \
+            fn + 1 < valid_rows ? (SRC)[(fn + 1) * (LD) + fm] : 0.0f);   \
+    } else {                                                             \
+        GIGA_AT(M, 0) = static_cast<float>((SRC)[fn * (LD) + fm]);       \
+        GIGA_AT(M, 1) = static_cast<float>((SRC)[(fn + 1) * (LD) + fm]); \
+    }
+#define GIGA_PROCESS_CHUNK(B, VALID)                                               \
+    {                                                                              \
+        const short valid_rows = VALID;                                             \
+        float g_val = thread_index_in_simdgroup < static_cast<uint>(valid_rows)     \
+            ? log_decay_[thread_index_in_simdgroup * Hv]                            \
+            : 0.0f;                                                                \
+        float gamma_val = simd_prefix_inclusive_sum(g_val);                         \
+        if (thread_index_in_simdgroup < C) {                                        \
+            gamma[thread_index_in_simdgroup] = gamma_val;                           \
+        }                                                                          \
+        simdgroup_barrier(mem_flags::mem_threadgroup);                              \
+        float gamma_fm = metal::fast::exp(gamma[fm]);                               \
+        float gamma_fmdfn = metal::fast::exp(                                       \
+            metal::min(gamma[fm] - gamma[fn], 0.0f));                               \
+        float gamma_fmdfn1 = metal::fast::exp(                                      \
+            metal::min(gamma[fm] - gamma[fn + 1], 0.0f));                           \
+        float gamma_Cdfn = metal::fast::exp(gamma[C - 1] - gamma[fn]);              \
+        float gamma_Cdfn1 = metal::fast::exp(gamma[C - 1] - gamma[fn + 1]);         \
+        float gamma_C = metal::fast::exp(gamma[C - 1]);                             \
+        float beta_fm = fm < valid_rows                                             \
+            ? static_cast<float>(beta_[fm * Hv])                                    \
+            : 0.0f;                                                                \
+        KKt_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                    \
+        _Pragma("unroll")                                                           \
+        for (int kk = 0; kk < Dk; kk += 8) {                                        \
+            GIGA_LOAD_M(K_tile, k_ + kk, Dk * Hv, B)                                \
+            GIGA_LOAD_MT(KT_tile, k_ + kk, Dk * Hv, B)                              \
+            simdgroup_multiply_accumulate(KKt_tile, K_tile, KT_tile, KKt_tile);     \
+        }                                                                          \
+        KKtK_tile = KKt_tile;                                                       \
+        GIGA_SCALE_TRIEQ(KKtK_tile, beta_fm, beta_fm)                               \
+        simdgroup_float8x8 Tinv, P;                                                 \
+        GIGA_AT(P, 0) = GIGA_AT(KKtK_tile, 0);                                      \
+        GIGA_AT(P, 1) = GIGA_AT(KKtK_tile, 1);                                      \
+        GIGA_SUB(Tinv, I_tile, KKtK_tile)                                           \
+        _Pragma("unroll")                                                           \
+        for (int step = 1; (1 << step) < C; ++step) {                               \
+            simdgroup_multiply(P, P, P);                                            \
+            simdgroup_multiply_accumulate(Tinv, Tinv, P, Tinv);                     \
+        }                                                                          \
+        WS_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                     \
+        _Pragma("unroll")                                                           \
+        for (int kk = 0; kk < Dk; kk += 8) {                                        \
+            GIGA_LOAD_M(K_tile, k_ + kk, Dk * Hv, B)                                \
+            GIGA_SCALE(K_tile, beta_fm)                                             \
+            simdgroup_multiply(W_tile, Tinv, K_tile);                               \
+            GIGA_SCALE(W_tile, gamma_fm)                                            \
+            simdgroup_multiply_accumulate(                                          \
+                WS_tile, W_tile, S_tile[kk / 8], WS_tile);                          \
+        }                                                                          \
+        GIGA_SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)                             \
+        GIGA_LOAD_M(V_tile, v_, Dv * Hv, B)                                         \
+        GIGA_SCALE(V_tile, beta_fm)                                                 \
+        simdgroup_multiply(U_tile, Tinv, V_tile);                                   \
+        GIGA_SUB(delta_tile, U_tile, WS_tile)                                       \
+        tmp_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                    \
+        QKt_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                    \
+        _Pragma("unroll")                                                           \
+        for (int kk = 0; kk < Dk; kk += 8) {                                        \
+            GIGA_LOAD_M(Q_tile, q_ + kk, Hv * Dk, B)                                \
+            GIGA_LOAD_MT(K_tile, k_ + kk, Hv * Dk, B)                               \
+            simdgroup_multiply_accumulate(QKt_tile, Q_tile, K_tile, QKt_tile);      \
+            GIGA_SCALE(Q_tile, gamma_fm)                                            \
+            simdgroup_multiply_accumulate(                                          \
+                tmp_tile, Q_tile, S_tile[kk / 8], tmp_tile);                        \
+        }                                                                          \
+        GIGA_SCALE_TRI(QKt_tile, gamma_fmdfn, gamma_fmdfn1)                         \
+        simdgroup_multiply_accumulate(out_tile, QKt_tile, delta_tile, tmp_tile);    \
+        if (fm < valid_rows) {                                                       \
+            y_[fm * Hv * Dv + fn] = GIGA_AT(out_tile, 0) / metal::sqrt(float(Dk));  \
+            y_[fm * Hv * Dv + fn + 1] =                                             \
+                GIGA_AT(out_tile, 1) / metal::sqrt(float(Dk));                      \
+        }                                                                          \
+        _Pragma("unroll")                                                           \
+        for (int kk = 0; kk < Dk; kk += 8) {                                        \
+            GIGA_LOAD_MT(K_tile, k_ + kk, Hv * Dk, B)                               \
+            GIGA_SCALE2(K_tile, gamma_Cdfn, gamma_Cdfn1)                            \
+            simdgroup_multiply(KD_tile, K_tile, delta_tile);                        \
+            GIGA_FMA(S_tile[kk / 8], gamma_C, S_tile[kk / 8], KD_tile)              \
+        }                                                                          \
+    }
+
+    constexpr int Dk = 128;
+    constexpr int Dv = 128;
+    constexpr int Hv = 32;
+    constexpr int C = 8;
+    const int T = q_shape[0];
+    const int hv_idx = thread_position_in_grid.z;
+    const short qid = thread_index_in_simdgroup / 4;
+    const short fm = (qid & 4) + ((thread_index_in_simdgroup / 2) % 4);
+    const short fn = (qid & 2) * 2 + (thread_index_in_simdgroup % 2) * 2;
+    const int dv_idx = thread_position_in_grid.y * C;
+    const short sg_id = thread_position_in_threadgroup.y;
+
+    auto q_ = q + hv_idx * Dk;
+    auto k_ = k + hv_idx * Dk;
+    auto v_ = v + hv_idx * Dv + dv_idx;
+    auto y_ = out + hv_idx * Dv + dv_idx;
+    auto beta_ = beta + hv_idx;
+    auto log_decay_ = log_decay + hv_idx;
+    auto i_state = state_in + hv_idx * Dk * Dv + dv_idx;
+    auto o_state = state_out + hv_idx * Dk * Dv + dv_idx;
+
+    simdgroup_float8x8 S_tile[Dk / 8];
+    simdgroup_float8x8 V_tile, K_tile, KT_tile, Q_tile;
+    simdgroup_float8x8 W_tile, U_tile, WS_tile, delta_tile;
+    simdgroup_float8x8 tmp_tile, QKt_tile, out_tile, KD_tile;
+    simdgroup_float8x8 KKtK_tile, KKt_tile;
+    threadgroup float gamma_all[C * 4];
+    threadgroup float* gamma = gamma_all + sg_id * C;
+    simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    GIGA_AT(I_tile, 0) = fm == fn ? 1.0f : 0.0f;
+    GIGA_AT(I_tile, 1) = fm == fn + 1 ? 1.0f : 0.0f;
+
+    _Pragma("unroll")
+    for (int kk = 0; kk < Dk; kk += 8) {
+        simdgroup_load(S_tile[kk / 8], i_state + kk * Dv, Dv);
+    }
+
+    int t = 0;
+    _Pragma("unroll")
+    for (; t + C <= T; t += C) {
+        GIGA_PROCESS_CHUNK(false, C)
+        q_ += C * Hv * Dk;
+        k_ += C * Hv * Dk;
+        v_ += C * Hv * Dv;
+        beta_ += C * Hv;
+        log_decay_ += C * Hv;
+        y_ += C * Hv * Dv;
+    }
+    if (t < T) {
+        GIGA_PROCESS_CHUNK(true, short(T - t))
+    }
+
+    _Pragma("unroll")
+    for (int kk = 0; kk < Dk; kk += 8) {
+        simdgroup_store(S_tile[kk / 8], o_state + kk * Dv, Dv);
+    }
+#undef GIGA_PROCESS_CHUNK
+#undef GIGA_LOAD_MT
+#undef GIGA_LOAD_M
+#undef GIGA_SCALE_TRIEQ
+#undef GIGA_SCALE_TRI
+#undef GIGA_SCALE2
+#undef GIGA_SCALE
+#undef GIGA_FMA
+#undef GIGA_SUB
+#undef GIGA_AT
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: each simdgroup owns disjoint value rows; lanes write disjoint output columns.
+        kernel.apply(
+            &[state, q, k, v, &beta, log_decay],
+            &[
+                MetalKernelOutput {
+                    shape: vec![32, 128, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![tokens, 32, 128],
+                    dtype: Dtype::Float32,
+                },
+            ],
+            (32, 16, 32),
+            (32, 4, 1),
             Default::default(),
         )?
     };
@@ -1019,8 +1317,22 @@ mod tests {
         let a_log = bf16_array(&[2.0_f32.ln(), 0.0], &[2]);
         let dt_bias = bf16_array(&[0.5, 1.0], &[2]);
 
+        let log_decay = decay_log_factor(&a, &a_log, &dt_bias).unwrap();
         let decay = decay_factor(&a, &a_log, &dt_bias).unwrap();
 
+        assert_eq!(log_decay.dtype(), Dtype::Float32);
+        assert_close(
+            &log_decay.to_vec_exact::<f32>().unwrap(),
+            &[
+                -round_bf16(2.0_f32.ln()).exp() * softplus(0.5),
+                -softplus(-1.0),
+            ],
+            2e-6,
+        );
+        assert_eq!(
+            decay.to_vec_exact::<f32>().unwrap(),
+            log_decay.exp().unwrap().to_vec_exact::<f32>().unwrap()
+        );
         assert_eq!(decay.dtype(), Dtype::Float32);
         assert_close(
             &decay.to_vec_exact::<f32>().unwrap(),
@@ -1289,6 +1601,245 @@ mod tests {
                 .iter()
                 .all(|x| x.is_finite())
         );
+    }
+
+    struct PreparedPrefill {
+        initial: Array,
+        q: Array,
+        k: Array,
+        v: Array,
+        b: Array,
+        log_decay: Array,
+        decay: Array,
+    }
+
+    fn prepared_gigachat_prefill(
+        tokens: i32,
+        decay_profile: &str,
+        zero_norm_heads: bool,
+    ) -> PreparedPrefill {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let key_width = (shape.num_key_heads * shape.head_dim) as usize;
+        let value_width = shape.value_size() as usize;
+        let heads = shape.num_value_heads as usize;
+        let mut q = (0..tokens as usize * key_width)
+            .map(|index| ((index * 13 + 1) % 257) as f32 / 128.0 - 1.0)
+            .collect::<Vec<_>>();
+        let mut k = (0..tokens as usize * key_width)
+            .map(|index| ((index * 17 + 7) % 251) as f32 / 128.0 - 1.0)
+            .collect::<Vec<_>>();
+        if zero_norm_heads {
+            q[..shape.head_dim as usize].fill(0.0);
+            k[shape.head_dim as usize..2 * shape.head_dim as usize].fill(0.0);
+        }
+        let q = normalize_and_repeat(
+            &bf16_array(&q, &[tokens, shape.num_key_heads * shape.head_dim]),
+            &shape,
+        )
+        .unwrap();
+        let k = normalize_and_repeat(
+            &bf16_array(&k, &[tokens, shape.num_key_heads * shape.head_dim]),
+            &shape,
+        )
+        .unwrap();
+        let v = bf16_array(
+            &(0..tokens as usize * value_width)
+                .map(|index| ((index * 11 + 3) % 127) as f32 / 128.0 - 0.5)
+                .collect::<Vec<_>>(),
+            &[tokens, shape.num_value_heads * shape.head_dim],
+        );
+        let b = bf16_array(
+            &(0..tokens as usize * heads)
+                .map(|index| (index % 31) as f32 / 4.0 - 4.0)
+                .collect::<Vec<_>>(),
+            &[tokens, shape.num_value_heads],
+        );
+        let a = match decay_profile {
+            "strong" => vec![20.0; tokens as usize * heads],
+            "weak" => vec![-12.0; tokens as usize * heads],
+            "normal" => (0..tokens as usize * heads)
+                .map(|index| (index % 37) as f32 / 32.0 - 0.5)
+                .collect::<Vec<_>>(),
+            _ => panic!("unknown decay profile"),
+        };
+        let a = bf16_array(&a, &[tokens, shape.num_value_heads]);
+        let a_log = bf16_array(
+            &(0..heads)
+                .map(|head| match decay_profile {
+                    "normal" => head as f32 / 64.0 - 0.25,
+                    _ => 0.0,
+                })
+                .collect::<Vec<_>>(),
+            &[shape.num_value_heads],
+        );
+        let dt_bias = bf16_array(
+            &(0..heads)
+                .map(|head| match decay_profile {
+                    "normal" => 0.5 - head as f32 / 64.0,
+                    _ => 0.0,
+                })
+                .collect::<Vec<_>>(),
+            &[shape.num_value_heads],
+        );
+        let log_decay = decay_log_factor(&a, &a_log, &dt_bias).unwrap();
+        let decay = decay_factor(&a, &a_log, &dt_bias).unwrap();
+        let initial = Array::from_slice(
+            &(0..heads * 128 * 128)
+                .map(|index| ((index * 13 % 257) as f32 - 128.0) / 512.0)
+                .collect::<Vec<_>>(),
+            &[32, 128, 128],
+        );
+        PreparedPrefill {
+            initial,
+            q,
+            k,
+            v,
+            b,
+            log_decay,
+            decay,
+        }
+    }
+
+    fn serial_prepared_prefill(input: &PreparedPrefill) -> (Array, Array) {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let tokens = input.q.shape()[0];
+        let mut state = input.initial.clone();
+        let mut outputs = Vec::with_capacity(tokens as usize);
+        for token in 0..tokens {
+            let (next, out) = recurrent_step(
+                &state,
+                &input.q.try_index(token).unwrap(),
+                &input.k.try_index(token).unwrap(),
+                &input.v.try_index(token).unwrap(),
+                &input.b.try_index(token).unwrap(),
+                &input.decay.try_index(token).unwrap(),
+                &shape,
+            )
+            .unwrap();
+            state = next;
+            outputs.push(out);
+        }
+        (state, ops::stack(&outputs, 0).unwrap())
+    }
+
+    fn assert_chunked_matches_serial(input: &PreparedPrefill, context: &str) {
+        let (expected_state, expected_out) = serial_prepared_prefill(input);
+        let (actual_state, actual_out) = chunked_recurrent_prefill(
+            &input.initial,
+            &input.q,
+            &input.k,
+            &input.v,
+            &input.b,
+            &input.log_decay,
+            &GatedDeltaNetShape::GIGACHAT4,
+        )
+        .unwrap();
+        assert_eq!(actual_state.dtype(), Dtype::Float32);
+        assert_eq!(actual_out.dtype(), Dtype::Float32);
+        assert_eq!(actual_state.shape(), [32, 128, 128]);
+        assert_eq!(actual_out.shape(), expected_out.shape());
+        let actual_state_values = actual_state.to_vec_exact::<f32>().unwrap();
+        let expected_state_values = expected_state.to_vec_exact::<f32>().unwrap();
+        let actual_out_values = actual_out.to_vec_exact::<f32>().unwrap();
+        let expected_out_values = expected_out.to_vec_exact::<f32>().unwrap();
+        assert!(actual_state_values.iter().all(|value| value.is_finite()));
+        assert!(actual_out_values.iter().all(|value| value.is_finite()));
+        assert_close(&actual_state_values, &expected_state_values, 1e-5);
+        assert_close(&actual_out_values, &expected_out_values, 1e-5);
+        assert!(
+            actual_state_values
+                .iter()
+                .zip(&expected_state_values)
+                .any(|(actual, expected)| actual != expected),
+            "{context}: test must not require bitwise identity"
+        );
+    }
+
+    #[test]
+    fn chunked_prefill_without_decay_isolates_the_wy_update() {
+        let mut input = prepared_gigachat_prefill(2, "normal", false);
+        input.log_decay = Array::zeros::<f32>(&[2, 32]).unwrap();
+        input.decay = Array::ones::<f32>(&[2, 32]).unwrap();
+        input.initial = Array::zeros::<f32>(&[32, 128, 128]).unwrap();
+        assert_chunked_matches_serial(&input, "no decay");
+    }
+
+    #[test]
+    fn chunked_prefill_matches_serial_at_chunk_boundaries_and_ragged_tails() {
+        for tokens in [1, 2, 3, 4, 7, 8, 9, 17] {
+            let input = prepared_gigachat_prefill(tokens, "normal", true);
+            assert_chunked_matches_serial(&input, &format!("length {tokens}"));
+        }
+    }
+
+    #[test]
+    fn chunked_prefill_handles_strong_and_weak_decay() {
+        for profile in ["strong", "weak"] {
+            let input = prepared_gigachat_prefill(17, profile, true);
+            assert!(
+                input
+                    .log_decay
+                    .to_vec_exact::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|x| *x <= 0.0)
+            );
+            assert_chunked_matches_serial(&input, profile);
+        }
+    }
+
+    #[test]
+    fn chunked_prefill_matches_serial_across_outer_partitions() {
+        let input = prepared_gigachat_prefill(19, "normal", true);
+        let tokens = input.q.shape()[0];
+        for partition in [&[19_i32][..], &[8, 8, 3][..], &[1, 7, 9, 2][..]] {
+            assert_eq!(partition.iter().sum::<i32>(), tokens);
+            let mut state = input.initial.clone();
+            let mut outputs = Vec::new();
+            let mut offset = 0;
+            for &length in partition {
+                let range = offset..offset + length;
+                let (next, out) = chunked_recurrent_prefill(
+                    &state,
+                    &input.q.try_index((range.clone(), .., ..)).unwrap(),
+                    &input.k.try_index((range.clone(), .., ..)).unwrap(),
+                    &input.v.try_index((range.clone(), ..)).unwrap(),
+                    &input.b.try_index((range.clone(), ..)).unwrap(),
+                    &input.log_decay.try_index((range, ..)).unwrap(),
+                    &GatedDeltaNetShape::GIGACHAT4,
+                )
+                .unwrap();
+                state = next;
+                outputs.push(out);
+                offset += length;
+            }
+            let (expected_state, expected_out) = serial_prepared_prefill(&input);
+            let actual_out = ops::concatenate(&outputs.iter().collect::<Vec<_>>(), 0).unwrap();
+            assert_close(
+                &state.to_vec_exact::<f32>().unwrap(),
+                &expected_state.to_vec_exact::<f32>().unwrap(),
+                1e-5,
+            );
+            assert_close(
+                &actual_out.to_vec_exact::<f32>().unwrap(),
+                &expected_out.to_vec_exact::<f32>().unwrap(),
+                1e-5,
+            );
+            assert!(
+                state
+                    .to_vec_exact::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|x| x.is_finite())
+            );
+            assert!(
+                actual_out
+                    .to_vec_exact::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|x| x.is_finite())
+            );
+        }
     }
 
     fn assert_prefill_matches_decode(

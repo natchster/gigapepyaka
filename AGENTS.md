@@ -15,7 +15,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/model.rs`: local package configuration and validation.
 - `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
 - `src/ops.rs`: dense/Q8 linear, GatedNorm, clipped SwiGLU, soft cap, YaRN.
-- `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, experimental fused kernel.
+- `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, serial fused kernel, and opt-in non-NAX C=8 chunked prefill experiment.
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories.
 - `src/moe.rs`: legacy and grouped-Q8 routing/expert execution.
 - `src/engine.rs`: full 32-layer model, state, prefill, greedy generation.

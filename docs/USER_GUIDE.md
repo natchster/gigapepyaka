@@ -218,7 +218,9 @@ DFlash2 requires the matching local `dflash_draft/config.json` and `dflash_draft
 
 The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
 
-- `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence.
+- `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence and use the original per-token tensor operations.
+- `GIGA_GDN_PREFILL=fused`: explicitly select the default GPU-resident serial DeltaNet prefill recurrence.
+- `GIGA_GDN_PREFILL=chunked`: enable the experimental non-NAX C=8 simdgroup DeltaNet prefill. It preserves the state layout and cast boundaries but changes reduction order; it is not bitwise-identical and does not preserve the fixed-64 text golden when forced on that short prompt. The default remains serial, and decode/speculative target verification do not use the chunked path. See `docs/BENCHMARKS.md` for tolerances, hashes, and cold/warm results.
 - `GIGA_MOE_PREFILL=unsorted`: disable sorted grouped-MoE prefill.
 - `GIGA_MOE_Q8=mlx`: force stock sorted MLX grouped Q8 instead of custom tiled kernels.
 - `GIGA_DENSE_Q8=tiled`: enable the experimental direct tiled Q8 path for dense, shared-expert, and GDN/MLA prefill projections with at least 128 rows. It is not a measured win and is disabled by default; selected MLPs use their uncompiled fallback. `GIGA_DENSE_Q8=mlx` explicitly selects the default stock behavior. Decode is unaffected.

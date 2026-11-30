@@ -7,7 +7,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
 - MoE prefill performs a second `argsort` to recover the inverse route permutation.
 - Ordinary MoE decode still separates routing, three gathered projections, weighted reduction, and shared-expert addition.
-- GDN prefill uses a fused but serial token recurrence. Its sliding-window construction creates a logical 64 MiB BF16 tensor at 1K per GDN layer before other temporaries.
+- GDN prefill defaults to a fused but serial token recurrence. Its sliding-window construction creates a logical 64 MiB BF16 tensor at 1K per GDN layer before other temporaries. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
 - MLA decode concatenates complete K/V/index histories on every token; prefill concatenates once per chunk.
 - Ordinary decode already has one-step-ahead asynchronous evaluation.
@@ -46,6 +46,8 @@ Port requirements:
 - Keep the serial path for exact fallback and initial speculative verification.
 
 Chunking changes reduction order and must not be assumed bitwise-identical.
+
+The initial port is implemented behind `GIGA_GDN_PREFILL=chunked`. It passes synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retains the deterministic 128/512/1024/2048 hashes and tested real partitions. Warm 1024/2048 ABBA means improve to 582.5/548.8 tok/s from 514.7/513.1, but forcing it changes the short-text fixed64 hash and the cold 2048 benefit does not repeat. It therefore remains opt-in; full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`. Further work should address golden-output drift before reconsidering promotion.
 
 ## 3. Compile larger stateless decode regions
 

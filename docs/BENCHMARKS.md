@@ -119,6 +119,47 @@ The benchmark now records process-global MLX active/cache/peak bytes after model
 
 Cold and warm peaks reflect different allocator state and are reported separately. The equal 2048/2049 cold peak does not prove identical memory use at every intermediate operation; it is the observed process-global maximum for these runs.
 
+## Non-NAX C=8 chunked GDN prefill experiment
+
+A working tree based on clean, pushed `f7ed578` adds an explicit `GIGA_GDN_PREFILL=chunked` implementation using the non-NAX C=8 simdgroup WY/chunkwise algorithm from [MLX PR #4020](https://github.com/ml-explore/mlx/pull/4020), head `1b49f198b7c59af75ca5d4796b9db349f26114bf`. This is not NAX code. The default remains the existing serial fused recurrence; `GIGA_GDN_PREFILL=fused` selects it explicitly and `legacy` retains the original per-token tensor fallback. Decode and speculative target verification are unchanged.
+
+The port consumes the already repeated FP32 Q/K heads, BF16 values and BF16 sigmoid beta, FP32 state and log-decay, and returns FP32 readout scaled by `1/sqrt(128)` before the existing BF16 rounding and output RMS norm. State remains `[head,key,value]`. Log-decay is computed before exponentiation, not recovered with a logarithm from a rounded decay factor. Cumulative in-chunk ratios are bounded before exponentiation, and masked ragged-tail lanes cannot create `0 * Inf` NaNs. Chunking changes matrix reduction order and is not bitwise-equivalent by construction.
+
+Synthetic tests cover nonzero initial state, zero-norm Q/K heads, no/strong/weak decay, lengths 1/2/3/4/7/8/9/17, ragged tails, and outer partitions 19, 8+8+3, and 1+7+9+2. State and pre-normalization output must satisfy `abs(actual-expected) <= 1e-5 * max(1,abs(expected))` against the serial recurrence and be finite. The largest observed synthetic absolute error was below `4.5e-7`; the tolerance leaves room for reduction-order variation without claiming bitwise identity.
+
+The real seven-token acceptance IDs remain `[9375,10383,2356,3712,783,21900,16]`. Forced chunked runs retained all four established deterministic one-token hashes at 128/512/1024/2048. Real 1024 runs at outer chunks 512 and 1024 both retained `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b`; real 2048 runs at outer chunks 512, 1024, and 2048 retained `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
+
+However, forced chunked prefill on the 19-token text fixture changes the fixed-64 output at zero-based output position 9. Its SHA-256 is `18a487a28f4bd6c25fec0baf454a155913aea1b0bf2dcd602fb7323c8cada038`, not golden `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. Replacing fast with precise exponentials did not change that result. The unchanged default still produces the golden hash. This is documented numerical drift, not a new golden output.
+
+Timing used the saved clean `f7ed578` executable as control and the candidate with `GIGA_GDN_PREFILL=chunked`, deterministic SplitMix64 seed-zero IDs, grouped QMM, 1024-token outer chunks, one output token, EOS disabled, and speculation off. The M4 Pro/64 GB was on AC power, `pmset` reported `powermode=2`, and no concurrent GPU benchmark ran. Warm arms used sequential ABBA processes, two warmups and five samples per process, for ten measured samples per arm. All outliers are included. Means below are arithmetic means of per-run rates.
+
+| Prompt tokens | Control/candidate warm TTFT, s | Control/candidate warm tok/s | Control TTFT range, s | Candidate TTFT range, s |
+|---:|---:|---:|---:|---:|
+| 128 | 0.39 / 0.38 | 325.7 / 333.2 | 0.39–0.42 | 0.38–0.43 |
+| 512 | 0.96 / 0.95 | 532.2 / 549.1 | 0.94–1.09 | 0.89–1.41 |
+| 1024 | 1.99 / 1.76 | 514.7 / 582.5 | 1.82–2.16 | 1.71–1.82 |
+| 2048 | 3.99 / 3.73 | 513.1 / 548.8 | 3.87–4.10 | 3.64–3.84 |
+
+The 512 candidate mean retains a 1.41 s outlier; its median TTFT is 0.89 s versus 0.95 s for the control. Warm 1024 and 2048 gains are clear in both ABBA pairs, but these candidate measurements do not replace the established core distributions.
+
+| Prompt tokens | Control active/cache/peak, GiB | Candidate active/cache/peak, GiB |
+|---:|---:|---:|
+| 128 | 37.30 / 1.25 / 37.57 | 37.30 / 1.25 / 37.57 |
+| 512 | 37.29 / 2.05 / 38.27 | 37.29 / 2.01 / 38.27 |
+| 1024 | 37.29 / 2.70 / 38.68 | 37.29 / 2.67 / 38.68 |
+| 2048 | 37.29 / 3.29 / 39.01 | 37.29 / 3.29 / 39.01 |
+
+Cold arms were separate processes with no warmup and one sample. Initial ABBA order was repeated at 1024 and 2048 because the first 2048 candidate gain did not reproduce. Thus 128/512 have two samples per arm and 1024/2048 have four.
+
+| Prompt tokens | Control/candidate cold TTFT, s | Control/candidate cold tok/s | Control/candidate peak, GiB |
+|---:|---:|---:|---:|
+| 128 | 4.15 / 4.20 | 30.8 / 30.5 | 37.41 / 37.41 |
+| 512 | 4.45 / 4.45 | 115.2 / 115.0 | 37.93 / 37.91 |
+| 1024 | 4.98 / 4.87 | 205.8 / 210.3 | 38.39 / 38.39 |
+| 2048 | 9.72 / 9.74 | 211.3 / 210.5 | 38.68 / 38.68 |
+
+The candidate is not promoted. Warm gains alone do not outweigh the fixed-64 golden mismatch and lack of a repeatable cold benefit across the matrix. README core tables and all default performance targets therefore remain unchanged.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
