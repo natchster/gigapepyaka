@@ -159,13 +159,49 @@ impl GroupedLinear {
                 }
             }
         }
+        Self::from_stacked(&weights, &scales, &biases)
+    }
+
+    fn from_stacked(weights: &[Array], scales: &[Array], biases: &[Array]) -> Result<Self> {
         let grouped = Self {
-            weight: ops::stack(&weights, 0)?,
-            scales: ops::stack(&scales, 0)?,
-            biases: ops::stack(&biases, 0)?,
+            weight: ops::stack(weights, 0)?,
+            scales: ops::stack(scales, 0)?,
+            biases: ops::stack(biases, 0)?,
         };
         transforms::eval([&grouped.weight, &grouped.scales, &grouped.biases])?;
         Ok(grouped)
+    }
+
+    fn pack_gate_up(experts: &[Mlp]) -> Result<(Self, Self, Self)> {
+        let gate = Self::pack(experts, |expert| &expert.gate_proj)?;
+        let up = Self::pack(experts, |expert| &expert.up_proj)?;
+        if gate.weight.shape() != up.weight.shape()
+            || gate.scales.shape() != up.scales.shape()
+            || gate.biases.shape() != up.biases.shape()
+        {
+            return Err(Exception::custom(
+                "decode gate/up packing requires matching affine Q8 shapes",
+            ));
+        }
+        let outputs = gate.weight.shape()[1];
+        let packed = Self {
+            weight: ops::concatenate(&[&gate.weight, &up.weight], 1)?,
+            scales: ops::concatenate(&[&gate.scales, &up.scales], 1)?,
+            biases: ops::concatenate(&[&gate.biases, &up.biases], 1)?,
+        };
+        transforms::eval([&packed.weight, &packed.scales, &packed.biases])?;
+        let view = |array: &Array, range: std::ops::Range<i32>| array.try_index((.., range, ..));
+        let gate = Self {
+            weight: view(&packed.weight, 0..outputs)?,
+            scales: view(&packed.scales, 0..outputs)?,
+            biases: view(&packed.biases, 0..outputs)?,
+        };
+        let up = Self {
+            weight: view(&packed.weight, outputs..2 * outputs)?,
+            scales: view(&packed.scales, outputs..2 * outputs)?,
+            biases: view(&packed.biases, outputs..2 * outputs)?,
+        };
+        Ok((gate, up, packed))
     }
 
     fn gather(
@@ -1323,15 +1359,27 @@ pub(crate) fn tiled_q8_dense(
 struct GroupedExperts {
     gate_proj: GroupedLinear,
     up_proj: GroupedLinear,
+    gate_up_proj: Option<GroupedLinear>,
     down_proj: GroupedLinear,
     zero_index: Array,
 }
 
 impl GroupedExperts {
-    fn pack(experts: &[Mlp]) -> Result<Self> {
+    fn pack(experts: &[Mlp], pack_decode_gate_up: bool) -> Result<Self> {
+        let (gate_proj, up_proj, gate_up_proj) = if pack_decode_gate_up {
+            let (gate, up, packed) = GroupedLinear::pack_gate_up(experts)?;
+            (gate, up, Some(packed))
+        } else {
+            (
+                GroupedLinear::pack(experts, |expert| &expert.gate_proj)?,
+                GroupedLinear::pack(experts, |expert| &expert.up_proj)?,
+                None,
+            )
+        };
         Ok(Self {
-            gate_proj: GroupedLinear::pack(experts, |expert| &expert.gate_proj)?,
-            up_proj: GroupedLinear::pack(experts, |expert| &expert.up_proj)?,
+            gate_proj,
+            up_proj,
+            gate_up_proj,
             down_proj: GroupedLinear::pack(experts, |expert| &expert.down_proj)?,
             zero_index: Array::from_slice(&[0_u32], &[1]),
         })
@@ -1339,14 +1387,25 @@ impl GroupedExperts {
 
     fn forward_gather(&self, x: &Array, ids: &Array) -> Result<Array> {
         let input = x.reshape(&[1, 1, x.size() as i32])?;
-        let gate = self
-            .gate_proj
-            .gather(&input, ids, Some(&self.zero_index), false)?
-            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
-        let up = self
-            .up_proj
-            .gather(&input, ids, Some(&self.zero_index), false)?
-            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
+        let (gate, up) = if let Some(gate_up_proj) = &self.gate_up_proj {
+            let gate_up = gate_up_proj
+                .gather_mlx(&input, ids, Some(&self.zero_index), false)?
+                .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
+            let outputs = gate_up.shape()[1] / 2;
+            (
+                gate_up.try_index((.., ..outputs))?,
+                gate_up.try_index((.., outputs..))?,
+            )
+        } else {
+            (
+                self.gate_proj
+                    .gather(&input, ids, Some(&self.zero_index), false)?
+                    .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?,
+                self.up_proj
+                    .gather(&input, ids, Some(&self.zero_index), false)?
+                    .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?,
+            )
+        };
         let hidden = clipped_swiglu(&gate, &up)?;
         let hidden = hidden.reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
         self.down_proj
@@ -1623,7 +1682,10 @@ impl RoutedExperts {
 
     pub fn new_grouped(experts: Vec<Mlp>) -> Result<Self> {
         Ok(Self {
-            storage: ExpertStorage::Grouped(GroupedExperts::pack(&experts)?),
+            storage: ExpertStorage::Grouped(GroupedExperts::pack(
+                &experts,
+                packed_moe_decode_enabled(),
+            )?),
         })
     }
 
@@ -1713,6 +1775,7 @@ fn compiled_moe_graph(args: &[Array], epsilon: RouterEpsilon) -> Result<Vec<Arra
     let experts = GroupedExperts {
         gate_proj: grouped(3),
         up_proj: grouped(6),
+        gate_up_proj: None,
         down_proj: grouped(9),
         zero_index: args[12].clone(),
     };
@@ -1740,6 +1803,11 @@ fn compiled_moe_graph(args: &[Array], epsilon: RouterEpsilon) -> Result<Vec<Arra
 fn compiled_moe_decode_enabled() -> bool {
     static COMPILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *COMPILED.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() == Ok("compiled"))
+}
+
+fn packed_moe_decode_enabled() -> bool {
+    static PACKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PACKED.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() == Ok("packed"))
 }
 
 /// Eight selected routed experts plus GigaChat4's always-active shared expert.
@@ -1954,12 +2022,29 @@ mod tests {
     }
 
     fn q8_fixture(router_weight: Array, epsilon: RouterEpsilon) -> (Moe, Moe, Array) {
+        q8_fixture_with_packing(router_weight, epsilon, false)
+    }
+
+    fn q8_fixture_with_packing(
+        router_weight: Array,
+        epsilon: RouterEpsilon,
+        pack_decode_gate_up: bool,
+    ) -> (Moe, Moe, Array) {
         let experts = (0..10).map(q8_mlp).collect::<Vec<_>>();
         let shared_expert = q8_mlp(11);
         let bias = Array::from_slice(&[0.0_f32; 10], &[10]);
         let router = Router::new(router_weight, bias).with_epsilon(epsilon);
         let legacy = Moe::new(router.clone(), experts.clone(), shared_expert.clone());
-        let grouped = Moe::new_grouped(router, experts, shared_expert).unwrap();
+        let grouped = Moe {
+            router,
+            experts: RoutedExperts {
+                storage: ExpertStorage::Grouped(
+                    GroupedExperts::pack(&experts, pack_decode_gate_up).unwrap(),
+                ),
+            },
+            shared_expert,
+            backend: MoeBackend::GatherQmm,
+        };
         let x = (0..64)
             .map(|index| (index % 17) as f32 * 0.125 - 1.0)
             .collect::<Vec<_>>();
@@ -2498,6 +2583,101 @@ mod tests {
             } else {
                 assert_eq!(actual, expected);
             }
+        }
+    }
+
+    #[test]
+    fn packed_decode_matches_eager_for_ties_near_ties_and_epsilon_policies() {
+        let zero_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
+        let saturated_weight = bf16_array(&[1000.0; 10 * 64], &[10, 64]);
+        let zero_bias = Array::from_slice(&[0.0_f32; 10], &[10]);
+        let near_tie_bias = Array::from_slice(
+            &[
+                0.0,
+                f32::EPSILON,
+                -f32::EPSILON,
+                2.0 * f32::EPSILON,
+                -2.0 * f32::EPSILON,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            &[10],
+        );
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            for (name, weight, bias) in [
+                ("exact ties", zero_weight.clone(), zero_bias.clone()),
+                ("near ties", zero_weight.clone(), near_tie_bias.clone()),
+                ("saturated", saturated_weight.clone(), zero_bias.clone()),
+            ] {
+                let (_, eager, x) = q8_fixture_with_packing(weight.clone(), epsilon, false);
+                let (_, packed, _) = q8_fixture_with_packing(weight, epsilon, true);
+                let mut eager = eager;
+                let mut packed = packed;
+                eager.router.e_score_correction_bias = bias.clone();
+                packed.router.e_score_correction_bias = bias;
+                let ExpertStorage::Grouped(eager_experts) = &eager.experts.storage else {
+                    unreachable!()
+                };
+                let ExpertStorage::Grouped(packed_experts) = &packed.experts.storage else {
+                    unreachable!()
+                };
+                assert!(eager_experts.gate_up_proj.is_none());
+                let gate_up = packed_experts.gate_up_proj.as_ref().unwrap();
+                assert_eq!(gate_up.weight.shape(), [10, 128, 16]);
+                assert_eq!(packed_experts.gate_proj.weight.shape(), [10, 64, 16]);
+                assert_eq!(packed_experts.up_proj.weight.shape(), [10, 64, 16]);
+
+                for input in [
+                    x.clone(),
+                    bf16_array(&[-1000.0; 64], &[64]),
+                    bf16_array(&[1000.0; 64], &[64]),
+                ] {
+                    let expected_routing = eager.router.route(&input).unwrap();
+                    let routing = packed.router.route(&input).unwrap();
+                    assert_eq!(
+                        routing.ids.to_vec_cast::<i32>().unwrap(),
+                        expected_routing.ids.to_vec_cast::<i32>().unwrap(),
+                        "{name}, {epsilon:?}"
+                    );
+                    assert_same_f32(&routing.scores, &expected_routing.scores);
+                    assert_same_f32(&routing.weights, &expected_routing.weights);
+                    assert_same_output(
+                        &packed.forward_eager(&input).unwrap(),
+                        &eager.forward_eager(&input).unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_gate_up_views_preserve_chunked_prefill() {
+        let router_weight = (0..10 * 64)
+            .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
+            .collect::<Vec<_>>();
+        let router_weight = bf16_array(&router_weight, &[10, 64]);
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            let (_, eager, x) = q8_fixture_with_packing(router_weight.clone(), epsilon, false);
+            let (_, packed, _) = q8_fixture_with_packing(router_weight.clone(), epsilon, true);
+            let values = (0..3 * 64)
+                .map(|index| ((index * 11 + index / 64 * 23) % 29) as f32 * 0.0625 - 0.875)
+                .collect::<Vec<_>>();
+            let chunk = ops::stack(
+                &[
+                    x,
+                    bf16_array(&values[64..128], &[64]),
+                    bf16_array(&values[128..], &[64]),
+                ],
+                0,
+            )
+            .unwrap();
+            assert_same_output(
+                &packed.forward_chunk(&chunk).unwrap(),
+                &eager.forward_chunk(&chunk).unwrap(),
+            );
         }
     }
 

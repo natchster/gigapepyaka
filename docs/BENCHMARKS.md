@@ -169,6 +169,38 @@ Four additional fresh processes ran cold fixed64 in ABBA order with one sample a
 
 Cold decode was 0.4% slower and cold round-trip output throughput was 1.0% slower on these two pairs. The candidate is correct on the tested routing and real-output fixtures but is not reliably faster, so it remains opt-in and unpromoted. README core tables and default performance targets remain unchanged.
 
+## Decode-only gate/up packing experiment
+
+A working tree based on clean, pushed `f00869c` adds `GIGA_MOE_DECODE=packed` as a load-time opt-in for grouped-Q8 execution. It concatenates each expert's gate/up weights, scales, and biases along the output axis, then issues one stock MLX `gather_qmm` for the M=1 routed projection and splits the resulting gate/up rows before the existing clipped SwiGLU. Contiguous gate/up views share the packed allocation for prefill and separate-projection fallback; no second full gate/up weight copy is retained. Routing still uses the existing corrected-score `argpartition` and raw-score normalization. Down projection, FP32 routed product/sum, BF16 rounding, and shared-expert addition are unchanged. Unset, `eager`, or any other value retains the existing default; `compiled` remains a separate experiment.
+
+Focused tests compare packed and unpacked execution for exact ties, FP32-epsilon-scale near ties, saturated positive/negative scores, and both legacy and official epsilon policies. Expert IDs and their `argpartition` order match exactly, FP32 scores/weights retain the existing `2e-6` tolerance, and BF16 outputs match exactly, including legacy NaNs and official finite zero weights at zero score denominators. Packed-storage views also preserve tested three-token prefill outputs exactly. The full release suite passes all 146 library and seven binary tests. Default and packed real generation both return `[9375,10383,2356,3712,783,21900,16]` and `Столица России — Москва.`
+
+Timing used the same final executable with the variable unset for control and set to `packed` for the candidate. Both used the 19-token Russian instant prompt, 64 output tokens, EOS disabled, grouped QMM, 1024-token prefill chunks, and speculation off. The reference M4 Pro/64 GB ran macOS 27.0 on AC power with `powermode=2`; no concurrent GPU benchmark ran, and thermal state was not independently logged. Warm timing used four fresh processes in sequential ABBA order, two warmups and five measured samples per process, for ten samples per arm. All outliers are included and means are arithmetic means of per-sample values. Raw reports are under `target/moe-decode-packed-f00869c/`.
+
+| Warm fixed64 metric | Eager control | Packed candidate |
+|---|---:|---:|
+| Decode tok/s | 43.4 | 43.2 |
+| TPOT, ms | 23.02 | 23.17 |
+| TTFT, s | 0.10 | 0.10 |
+| Round trip, s | 1.55 | 1.56 |
+| Round-trip output tok/s | 41.2 | 41.0 |
+| Active/cache/peak MLX memory, GiB | 37.30 / 1.29 / 37.38 | 37.30 / 1.66 / 37.39 |
+
+The two control-process decode means were 43.5 and 43.3 tok/s; the candidate-process means were 43.1 and 43.2 tok/s. Combined decode ranges were 43.2–43.6 control and 43.1–43.2 candidate. Unrounded mean decode throughput regressed by 0.7%, and round-trip output throughput regressed by 0.6%. Mean model-load time was 8.36 s control and 8.62 s candidate; it is excluded from the generation metrics.
+
+Four additional fresh processes ran cold fixed64 in ABBA order with one sample and no warmups. These rows include first-touch and stock-kernel JIT; the candidate's first decode uses the packed N=1536 projection, while model loading remains separate:
+
+| Cold fixed64 metric | Eager control | Packed candidate |
+|---|---:|---:|
+| Decode tok/s | 18.9 | 18.5 |
+| TPOT, ms | 53.03 | 53.95 |
+| TTFT, s | 4.07 | 4.13 |
+| Round trip, s | 7.41 | 7.53 |
+| Round-trip output tok/s | 8.6 | 8.5 |
+| Peak MLX memory, GiB | 37.38 | 37.39 |
+
+Cold decode regressed by 1.7% and cold round-trip output throughput by 1.6%; mean model load was 8.49 s control and 8.73 s candidate. Every warmup and measured sample in both phases retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. The candidate is exact on the tested fixtures but slower warm and cold, so it remains opt-in and unpromoted. README core tables and default performance targets remain unchanged.
+
 ## Inverse-permutation scatter experiment
 
 A working tree based on clean, pushed `ea52d76` adds an exact one-thread-per-slot Metal scatter for sorted MoE prefill: `restore[order[j]] = j`. `GIGA_MOE_INVERSE=scatter` selects it; an unset or other value retains the second `argsort` as the default. The restore remains `u32`, and unsorted, legacy, decode, and speculative fallbacks are unchanged.
@@ -651,7 +683,7 @@ target/release/giga bench \
   --warmups 2
 ```
 
-For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). For DFlash use `--speculation dflash` and ABBA order (`off`, `dflash`, `dflash`, `off`). Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. `generate` accepts all three modes; `serve` has no speculation option and remains off.
+For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). For DFlash use `--speculation dflash` and ABBA order (`off`, `dflash`, `dflash`, `off`). For the unpromoted decode-packing arm, prefix the same benchmark command with `GIGA_MOE_DECODE=packed`; leave it unset for the eager control and use fresh ABBA processes for warm or cold comparisons. Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. `generate` accepts all three speculation modes; `serve` has no speculation option and remains off.
 
 With a separately running server:
 

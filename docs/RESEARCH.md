@@ -6,7 +6,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
 - MoE prefill performs a second `argsort` to recover the inverse route permutation by default. An exact one-thread-per-slot Metal scatter is available through `GIGA_MOE_INVERSE=scatter`, but remains unpromoted after outlier-inclusive 1K full-prefill regression.
-- Ordinary MoE decode separates routing, three gathered projections, weighted reduction, and shared-expert addition by default. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression.
+- Ordinary MoE decode separates routing, three gathered projections, weighted reduction, and shared-expert addition by default. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing through one stock grouped Q8 call is available through `GIGA_MOE_DECODE=packed`, but also remains unpromoted after warm and cold fixed64 regressions.
 - GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
 - MLA decode concatenates complete K/V/index histories on every token; prefill concatenates once per chunk.
@@ -113,6 +113,8 @@ Relevant small-scale evidence: [Rapid-MLX PR #5962](https://github.com/raullench
 
 Pack routed gate/up along the output axis for one M=1 stock grouped call. This is not a rerun of rejected multi-row packing. [Rapid-MLX PR #5965](https://github.com/raullenchai/Rapid-MLX/pull/5965) found same-input projection packing worthwhile on M5 Max with bit-identical output. Only pack projections with compatible Q8 formats; do not quantize sensitive BF16 projections to enable packing.
 
+The decode-only implementation is available behind `GIGA_MOE_DECODE=packed`. Packed weights, scales, and biases are shared with contiguous gate/up views for unchanged prefill/fallback execution, avoiding a retained duplicate allocation. Exact/near-tie IDs, both epsilon policies, tested BF16 outputs, prefill outputs, seven-token IDs, and fixed64 hash match the eager path. Nevertheless, warm ABBA means regress from 43.4 to 43.2 decode tok/s and from 41.2 to 41.0 round-trip output tok/s; cold fixed64 also regresses. It therefore remains opt-in, with full conditions in `docs/BENCHMARKS.md`. Router-normalization fusion and custom M=1 down/combine occupancy remain separate untested arms.
+
 ### M=1 grouped GEMV/down-combine occupancy
 
 [MLX issue #4509](https://github.com/ml-explore/mlx/issues/4509) found stock M=1 gathered experts achieved much lower effective bandwidth than M=4 on M3 Ultra. [oMLX PR #4055](https://github.com/jundot/omlx/pull/4055) changed only down/combine occupancy and gained 2.3% on M5 Ultra. That setting is not an M4 Pro recommendation, but it is a concrete initial arm.
@@ -167,7 +169,7 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 2. Implement preallocated MLA/DSA caches.
 3. Optimize GDN decode convolution and QKVZ layout; the full compiled M=1 MoE block is already an unpromoted opt-in.
 4. Port non-NAX C=8 GDN prefill behind an opt-in.
-5. Test decode-specific router fusion and projection packing.
+5. Test decode-specific router fusion; projection packing is implemented but unpromoted after warm/cold regressions.
 6. Build the custom M=1 grouped-Q8 down/combine experiment.
 7. Evaluate a newer MLX backend separately, followed by bounded async prefill and fused SDPA.
 
