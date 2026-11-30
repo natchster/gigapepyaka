@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use mlx_rs::{
     Array, Dtype,
     error::{Exception, Result},
@@ -10,7 +12,7 @@ use mlx_rs::{
     transforms,
 };
 
-use crate::ops::{Linear, Mlp, clipped_swiglu};
+use crate::ops::{Linear, Mlp, clipped_swiglu, clipped_swiglu_graph, q8_mlp_graph};
 
 pub const EXPERTS_PER_TOKEN: usize = 8;
 pub const ROUTED_SCALING_FACTOR: f32 = 2.5;
@@ -1352,6 +1354,23 @@ impl GroupedExperts {
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
+    fn forward_gather_graph(&self, x: &Array, ids: &Array) -> Result<Array> {
+        let input = x.reshape(&[1, 1, x.size() as i32])?;
+        let gate = self
+            .gate_proj
+            .gather_mlx(&input, ids, Some(&self.zero_index), false)?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
+        let up = self
+            .up_proj
+            .gather_mlx(&input, ids, Some(&self.zero_index), false)?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?;
+        let hidden = clipped_swiglu_graph(&gate, &up)?;
+        let hidden = hidden.reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
+        self.down_proj
+            .gather_mlx(&hidden, ids, None, false)?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
+    }
+
     fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
         static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sorted =
@@ -1647,6 +1666,82 @@ impl RoutedExperts {
     }
 }
 
+type CompiledMoe = dyn FnMut(&[Array]) -> Result<Vec<Array>>;
+
+fn compiled_moe_forward(args: &[Array], epsilon: RouterEpsilon) -> Result<(Array, Routing)> {
+    thread_local! {
+        static LEGACY: RefCell<Option<Box<CompiledMoe>>> = const { RefCell::new(None) };
+        static OFFICIAL: RefCell<Option<Box<CompiledMoe>>> = const { RefCell::new(None) };
+    }
+    fn call(
+        cache: &'static std::thread::LocalKey<RefCell<Option<Box<CompiledMoe>>>>,
+        args: &[Array],
+        epsilon: RouterEpsilon,
+    ) -> Result<(Array, Routing)> {
+        cache.with(|compiled| {
+            let mut compiled = compiled.borrow_mut();
+            let compiled = compiled.get_or_insert_with(|| {
+                Box::new(transforms::compile::compile(
+                    move |args: &[Array]| compiled_moe_graph(args, epsilon),
+                    false,
+                ))
+            });
+            let mut outputs = compiled(args)?.into_iter();
+            let output = outputs.next().expect("compiled MoE output");
+            let routing = Routing {
+                scores: outputs.next().expect("compiled MoE scores"),
+                ids: outputs.next().expect("compiled MoE IDs"),
+                weights: outputs.next().expect("compiled MoE weights"),
+            };
+            Ok((output, routing))
+        })
+    }
+    match epsilon {
+        RouterEpsilon::Legacy => call(&LEGACY, args, epsilon),
+        RouterEpsilon::Official => call(&OFFICIAL, args, epsilon),
+    }
+}
+
+fn compiled_moe_graph(args: &[Array], epsilon: RouterEpsilon) -> Result<Vec<Array>> {
+    let router = Router::new(args[1].clone(), args[2].clone()).with_epsilon(epsilon);
+    let routing = router.route(&args[0])?;
+    let grouped = |offset: usize| GroupedLinear {
+        weight: args[offset].clone(),
+        scales: args[offset + 1].clone(),
+        biases: args[offset + 2].clone(),
+    };
+    let experts = GroupedExperts {
+        gate_proj: grouped(3),
+        up_proj: grouped(6),
+        down_proj: grouped(9),
+        zero_index: args[12].clone(),
+    };
+    let shared = |offset: usize| Linear::AffineQ8 {
+        weight: args[offset].clone(),
+        scales: args[offset + 1].clone(),
+        biases: args[offset + 2].clone(),
+    };
+    let experts = experts
+        .forward_gather_graph(&args[0], &routing.ids)?
+        .as_dtype(Dtype::Float32)?;
+    let routed = experts
+        .multiply(routing.weights.try_index((.., NewAxis))?)?
+        .sum_axis(0, false)?
+        .as_dtype(Dtype::Bfloat16)?;
+    let output = routed.add(q8_mlp_graph(
+        &args[0],
+        &shared(13),
+        &shared(16),
+        &shared(19),
+    )?)?;
+    Ok(vec![output, routing.scores, routing.ids, routing.weights])
+}
+
+fn compiled_moe_decode_enabled() -> bool {
+    static COMPILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPILED.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() == Ok("compiled"))
+}
+
 /// Eight selected routed experts plus GigaChat4's always-active shared expert.
 #[derive(Debug, Clone)]
 pub struct Moe {
@@ -1677,6 +1772,15 @@ impl Moe {
 
     /// Executes one `[hidden]` token with the configured expert dispatch path.
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        if compiled_moe_decode_enabled() {
+            if let Some((output, _)) = self.forward_compiled(x)? {
+                return Ok(output);
+            }
+        }
+        self.forward_eager(x)
+    }
+
+    fn forward_eager(&self, x: &Array) -> Result<Array> {
         let routing = self.router.route(x)?;
         let experts = match self.backend {
             MoeBackend::Legacy => {
@@ -1695,6 +1799,54 @@ impl Moe {
             .sum_axis(0, false)?
             .as_dtype(Dtype::Bfloat16)?;
         routed.add(self.shared_expert.forward(x)?)
+    }
+
+    fn forward_compiled(&self, x: &Array) -> Result<Option<(Array, Routing)>> {
+        if self.backend != MoeBackend::GatherQmm || x.ndim() != 1 {
+            return Ok(None);
+        }
+        let ExpertStorage::Grouped(experts) = &self.experts.storage else {
+            return Ok(None);
+        };
+        if [
+            &self.shared_expert.gate_proj,
+            &self.shared_expert.up_proj,
+            &self.shared_expert.down_proj,
+        ]
+        .into_iter()
+        .any(|linear| !matches!(linear, Linear::AffineQ8 { .. }))
+        {
+            return Ok(None);
+        }
+        let mut args = vec![
+            x.clone(),
+            self.router.weight.clone(),
+            self.router.e_score_correction_bias.clone(),
+        ];
+        for projection in [&experts.gate_proj, &experts.up_proj, &experts.down_proj] {
+            args.extend([
+                projection.weight.clone(),
+                projection.scales.clone(),
+                projection.biases.clone(),
+            ]);
+        }
+        args.push(experts.zero_index.clone());
+        for linear in [
+            &self.shared_expert.gate_proj,
+            &self.shared_expert.up_proj,
+            &self.shared_expert.down_proj,
+        ] {
+            let Linear::AffineQ8 {
+                weight,
+                scales,
+                biases,
+            } = linear
+            else {
+                unreachable!()
+            };
+            args.extend([weight.clone(), scales.clone(), biases.clone()]);
+        }
+        compiled_moe_forward(&args, self.router.epsilon).map(Some)
     }
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
@@ -2347,6 +2499,68 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn compiled_moe_matches_eager_for_ties_near_ties_and_epsilon_policies() {
+        let zero_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
+        let saturated_weight = bf16_array(&[1000.0; 10 * 64], &[10, 64]);
+        let zero_bias = Array::from_slice(&[0.0_f32; 10], &[10]);
+        let near_tie_bias = Array::from_slice(
+            &[
+                0.0,
+                f32::EPSILON,
+                -f32::EPSILON,
+                2.0 * f32::EPSILON,
+                -2.0 * f32::EPSILON,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            &[10],
+        );
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            for (name, weight, bias) in [
+                ("exact ties", zero_weight.clone(), zero_bias.clone()),
+                ("near ties", zero_weight.clone(), near_tie_bias.clone()),
+                ("saturated", saturated_weight.clone(), zero_bias.clone()),
+            ] {
+                let (_, mut grouped, x) = q8_fixture(weight, epsilon);
+                grouped.router.e_score_correction_bias = bias;
+                assert!(
+                    grouped
+                        .forward_compiled(&x.reshape(&[1, 64]).unwrap())
+                        .unwrap()
+                        .is_none()
+                );
+                for input in [
+                    x.clone(),
+                    bf16_array(&[-1000.0; 64], &[64]),
+                    bf16_array(&[1000.0; 64], &[64]),
+                ] {
+                    let expected = grouped.forward_eager(&input).unwrap();
+                    let expected_routing = grouped.router.route(&input).unwrap();
+                    let (actual, routing) = grouped.forward_compiled(&input).unwrap().unwrap();
+                    assert_same_output(&actual, &expected);
+                    assert_eq!(
+                        routing.ids.to_vec_cast::<i32>().unwrap(),
+                        expected_routing.ids.to_vec_cast::<i32>().unwrap(),
+                        "{name}, {epsilon:?}"
+                    );
+                    assert_same_f32(&routing.scores, &expected_routing.scores);
+                    assert_same_f32(&routing.weights, &expected_routing.weights);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_moe_is_not_used_for_legacy_expert_dispatch() {
+        let router_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
+        let (legacy, _, x) = q8_fixture(router_weight, RouterEpsilon::Legacy);
+        assert!(legacy.forward_compiled(&x).unwrap().is_none());
     }
 
     #[test]

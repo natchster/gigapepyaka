@@ -6,7 +6,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
 - MoE prefill performs a second `argsort` to recover the inverse route permutation by default. An exact one-thread-per-slot Metal scatter is available through `GIGA_MOE_INVERSE=scatter`, but remains unpromoted after outlier-inclusive 1K full-prefill regression.
-- Ordinary MoE decode still separates routing, three gathered projections, weighted reduction, and shared-expert addition.
+- Ordinary MoE decode separates routing, three gathered projections, weighted reduction, and shared-expert addition by default. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression.
 - GDN prefill defaults to a fused but serial token recurrence. Its sliding-window construction creates a logical 64 MiB BF16 tensor at 1K per GDN layer before other temporaries. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
 - MLA decode concatenates complete K/V/index histories on every token; prefill concatenates once per chunk.
@@ -64,6 +64,8 @@ Experiment:
 5. Preserve eager fallback and compare exact/near-tie routing and real output IDs.
 
 [MLX PR #4461](https://github.com/ml-explore/mlx/pull/4461) changed compiled sigmoid precision. A backend upgrade can therefore change results even without a Giga code change.
+
+The full fixed-shape M=1 grouped-Q8 MoE graph is implemented behind `GIGA_MOE_DECODE=compiled`. It includes router selection/normalization, gathered experts, clipped SwiGLU, weighted combine, and the shared expert, with separate legacy/official specializations and no dynamic state. Exact/near-tie IDs, tested BF16 outputs, extreme epsilon behavior, seven-token IDs, and fixed64 hash match eager execution. However, warm ABBA means regress from 43.4 to 43.0 decode tok/s and from 41.2 to 40.8 round-trip output tok/s; cold fixed64 does not improve. First synchronized compiled-call evaluation costs 131.96–220.96 ms in four fresh processes. It therefore remains opt-in, with full conditions in `docs/BENCHMARKS.md`. Revisit only with a backend change or a demonstrated fusion benefit, not on isolated graph-construction timing.
 
 ## 4. Replace the inverse `argsort` with scatter
 
@@ -161,7 +163,7 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 
 1. Add allocation/command/memory tracing; inverse-permutation scatter is already available as an unpromoted opt-in.
 2. Implement preallocated MLA/DSA caches.
-3. Compile the M=1 MoE block, then optimize GDN decode convolution and QKVZ layout.
+3. Optimize GDN decode convolution and QKVZ layout; the full compiled M=1 MoE block is already an unpromoted opt-in.
 4. Port non-NAX C=8 GDN prefill behind an opt-in.
 5. Test decode-specific router fusion and projection packing.
 6. Build the custom M=1 grouped-Q8 down/combine experiment.

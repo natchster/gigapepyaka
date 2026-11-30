@@ -22,24 +22,25 @@ pub fn clipped_swiglu(gate: &Array, up: &Array) -> Result<Array> {
         let mut compiled = compiled.borrow_mut();
         let compiled = compiled.get_or_insert_with(|| {
             Box::new(transforms::compile::compile(
-                |args: &[Array]| {
-                    let gate = ops::minimum(&args[0], array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
-                    let up = ops::clip(
-                        &args[1],
-                        (
-                            array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                            array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                        ),
-                    )?;
-                    let hidden = gate.multiply(nn::sigmoid(&gate)?)?.multiply(up)?;
-                    Ok(vec![hidden])
-                },
+                |args: &[Array]| Ok(vec![clipped_swiglu_graph(&args[0], &args[1])?]),
                 true,
             ))
         });
         let args = [gate.clone(), up.clone()];
         Ok(compiled(&args)?.remove(0))
     })
+}
+
+pub(crate) fn clipped_swiglu_graph(gate: &Array, up: &Array) -> Result<Array> {
+    let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
+    let up = ops::clip(
+        up,
+        (
+            array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+            array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+        ),
+    )?;
+    gate.multiply(nn::sigmoid(&gate)?)?.multiply(up)
 }
 
 pub fn silu(x: &Array) -> Result<Array> {
@@ -260,20 +261,12 @@ fn compiled_mlp_q8(x: &Array, gate: &Linear, up: &Linear, down: &Linear) -> Resu
                         scales: args[offset + 1].clone(),
                         biases: args[offset + 2].clone(),
                     };
-                    let gate_proj = linear(1);
-                    let up_proj = linear(4);
-                    let down_proj = linear(7);
-                    let gate = gate_proj.forward(&args[0])?;
-                    let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
-                    let up = ops::clip(
-                        up_proj.forward(&args[0])?,
-                        (
-                            array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                            array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
-                        ),
-                    )?;
-                    let hidden = gate.multiply(nn::sigmoid(&gate)?)?.multiply(up)?;
-                    Ok(vec![down_proj.forward(&hidden)?])
+                    Ok(vec![q8_mlp_graph(
+                        &args[0],
+                        &linear(1),
+                        &linear(4),
+                        &linear(7),
+                    )?])
                 },
                 true,
             ))
@@ -292,6 +285,25 @@ fn compiled_mlp_q8(x: &Array, gate: &Linear, up: &Linear, down: &Linear) -> Resu
         }
         Ok(compiled(&args)?.remove(0))
     })
+}
+
+pub(crate) fn q8_mlp_graph(
+    x: &Array,
+    gate_proj: &Linear,
+    up_proj: &Linear,
+    down_proj: &Linear,
+) -> Result<Array> {
+    let gate = gate_proj.forward(x)?;
+    let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
+    let up = ops::clip(
+        up_proj.forward(x)?,
+        (
+            array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+            array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
+        ),
+    )?;
+    let hidden = gate.multiply(nn::sigmoid(&gate)?)?.multiply(up)?;
+    down_proj.forward(&hidden)
 }
 
 /// Applies the final `30 * tanh(logits / 30)` cap with an FP32 tanh and BF16 output.

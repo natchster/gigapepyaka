@@ -39,6 +39,40 @@ The reported 512 warm TTFT range is 0.95–1.00 s; the reported 1K range is 1.90
 
 Both fresh 128 warm series were noisier than the unchanged-path control: five-sample means were 0.41 s (315.8 tok/s; range 0.39–0.42 s) and 0.63 s (276.8 tok/s; range 0.39–1.57 s). Their ordinary samples reached the established range, but the means do not replace the `50067b4` core result. The new 128 cold sample was 4.57 s (28.0 tok/s), also without a kernel-path change. New cold 512/1024 TTFT includes the new kernels' first-touch/JIT and is slower than the previous cold core rows; this regression is reported rather than hidden. The earlier `50067b4` 1K repetition also contained a 2.89 s outlier.
 
+## Compiled M=1 MoE decode experiment
+
+A working tree based on clean, pushed `9302575` adds a fixed-shape compiled graph for grouped-Q8 `Moe::forward` on one-dimensional decode inputs. The graph contains FP32 router projection/sigmoid, correction-biased `argpartition`, raw-score normalization, three gathered stock-MLX Q8 projections, clipped SwiGLU, FP32 weighted reduction with BF16 rounding, the shared Q8 expert, and shared-expert addition. Router and expert arrays are inputs rather than captured per-layer constants, so all 31 MoE layers reuse one specialization per epsilon policy. Compilation is fixed-shape (`shapeless=false`), not shapeless. Dynamic recurrent/attention state and cache mutation remain outside the graph. `GIGA_MOE_DECODE=compiled` selects the candidate; unset, `eager`, or any other value retains the existing eager default. Legacy host-selected experts, non-M=1 inputs, dense shared experts, and all prefill paths bypass the candidate.
+
+Focused tests compare the actual compiled graph's output, expert IDs, scores, and weights with eager execution for exact ties, FP32-epsilon-scale near ties, saturated positive/negative scores, and both legacy and official router policies. Tested BF16 outputs match exactly, IDs match exactly, and FP32 scores/weights use the existing `2e-6` absolute tolerance. Legacy all-zero selected scores preserve NaNs and the official `1e-20` guard preserves finite zero weights. The real seven-token acceptance IDs remain `[9375,10383,2356,3712,783,21900,16]`. Every fixed64 warmup/sample below retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`; no cache or recurrent state enters the compiled region.
+
+A temporary first-call probe, removed before the final candidate benchmarks, timed the first compiled MoE invocation separately in four fresh processes. Lazy graph construction took 0.11–0.12 ms. The first synchronized evaluation, including compiled-graph/Metal JIT and first GPU execution rather than compilation alone, took 131.96–220.96 ms with a 190.64 ms mean. These cold costs are not included in warm TPOT.
+
+Timing used the saved clean `9302575` executable as control and the final uninstrumented candidate with `GIGA_MOE_DECODE=compiled`. Both used the 19-token Russian instant prompt, 64 output tokens, EOS disabled, grouped QMM, 1024-token prefill chunks, and speculation off. The reference M4 Pro/64 GB ran macOS 27.0 on AC power with `powermode=2`; no concurrent GPU benchmark ran, and thermal state was not independently logged. Warm timing used four fresh processes in sequential ABBA order, two warmups and five measured samples per process, for ten samples per arm. All outliers are included and means are arithmetic means of per-sample values.
+
+| Warm fixed64 metric | `9302575` control | Compiled candidate |
+|---|---:|---:|
+| Decode tok/s | 43.4 | 43.0 |
+| TPOT, ms | 23.02 | 23.26 |
+| TTFT, s | 0.10 | 0.10 |
+| Round trip, s | 1.55 | 1.57 |
+| Round-trip output tok/s | 41.2 | 40.8 |
+| Active/cache/peak MLX memory, GiB | 37.30 / 1.30 / 37.39 | 37.30 / 1.30 / 37.39 |
+
+The two control-process decode means were 43.5 and 43.4 tok/s; both candidate-process means were 43.0 tok/s. Combined decode ranges were 43.3–43.5 control and 42.8–43.1 candidate. The candidate's mean decode throughput regressed by 1.0%, TPOT increased by 1.0%, and round-trip output throughput regressed by 1.0%. The fresh control corroborates the current 43.5 tok/s core result; it does not replace that established distribution.
+
+Four additional fresh processes ran cold fixed64 in ABBA order with one sample and no warmups:
+
+| Cold fixed64 metric | Control A/B mean | Candidate A/B mean |
+|---|---:|---:|
+| Decode tok/s | 19.3 | 19.3 |
+| TPOT, ms | 51.72 | 51.93 |
+| TTFT, s | 4.03 | 4.08 |
+| Round trip, s | 7.29 | 7.36 |
+| Round-trip output tok/s | 8.8 | 8.7 |
+| Peak MLX memory, GiB | 37.38 | 37.39 |
+
+Cold decode was 0.4% slower and cold round-trip output throughput was 1.0% slower on these two pairs. The candidate is correct on the tested routing and real-output fixtures but is not reliably faster, so it remains opt-in and unpromoted. README core tables and default performance targets remain unchanged.
+
 ## Inverse-permutation scatter experiment
 
 A working tree based on clean, pushed `ea52d76` adds an exact one-thread-per-slot Metal scatter for sorted MoE prefill: `restore[order[j]] = j`. `GIGA_MOE_INVERSE=scatter` selects it; an unset or other value retains the second `argsort` as the default. The restore remains `u32`, and unsorted, legacy, decode, and speculative fallbacks are unchanged.
