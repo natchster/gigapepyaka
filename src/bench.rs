@@ -2369,6 +2369,7 @@ mod tests {
                 decode_tpot_seconds: Some(0.1),
                 detokenization_seconds: 0.0,
                 worker_round_trip_seconds: 0.3,
+                queue_seconds: None,
             },
         }
     }

@@ -21,9 +21,15 @@ use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 use crate::{
+    batch::{BatchRequest, BatchRequestId, BatchResult, BatchSession, BatchToken},
     engine::{DEFAULT_EOS_TOKEN_ID, DEFAULT_PREFILL_CHUNK_SIZE, GigaChat4},
+    speculation::SpeculationMode,
     tokenizer::{DEFAULT_REASONING, LocalTokenizer},
 };
+
+pub const DEFAULT_MAX_BATCH_SIZE: usize = 1;
+pub const DEFAULT_MAX_QUEUE: usize = 8;
+const COALESCING_WINDOW: Duration = Duration::from_millis(2);
 
 const TOOL_CALLS_OPEN: &str = "<｜GCML｜tool_calls>";
 const TOOL_CALLS_CLOSE: &str = "</｜GCML｜tool_calls>";
@@ -38,6 +44,8 @@ pub struct ServeConfig {
     pub model_dir: PathBuf,
     pub host: IpAddr,
     pub port: u16,
+    pub max_batch_size: usize,
+    pub max_queue: usize,
 }
 
 pub fn run(config: ServeConfig) -> Result<()> {
@@ -47,13 +55,20 @@ pub fn run(config: ServeConfig) -> Result<()> {
     if config.port == 0 {
         bail!("port must be between 1 and 65535");
     }
+    if !matches!(config.max_batch_size, 1 | 2 | 4) {
+        bail!("max batch size must be one of 1, 2, or 4");
+    }
+    if config.max_queue == 0 {
+        bail!("max queue must be greater than zero");
+    }
 
-    let (jobs_tx, jobs_rx) = std_mpsc::channel();
+    let (jobs_tx, jobs_rx) = std_mpsc::sync_channel(config.max_queue);
     let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
     let model_dir = config.model_dir.clone();
+    let max_batch_size = config.max_batch_size;
     thread::Builder::new()
         .name("giga-mlx-worker".to_owned())
-        .spawn(move || worker_main(&model_dir, jobs_rx, ready_tx))
+        .spawn(move || worker_main(&model_dir, jobs_rx, ready_tx, max_batch_size))
         .context("could not start the dedicated MLX worker thread")?;
     ready_rx
         .recv()
@@ -627,12 +642,13 @@ trait GenerationBackend: Send + Sync {
 }
 
 struct WorkerHandle {
-    jobs: std_mpsc::Sender<GenerationJob>,
+    jobs: std_mpsc::SyncSender<GenerationJob>,
 }
 
 struct GenerationJob {
     request: GenerationRequest,
     events: mpsc::Sender<WorkerMessage>,
+    enqueued_at: Instant,
 }
 
 impl GenerationBackend for WorkerHandle {
@@ -641,19 +657,24 @@ impl GenerationBackend for WorkerHandle {
         request: GenerationRequest,
     ) -> std::result::Result<mpsc::Receiver<WorkerMessage>, ApiError> {
         let (events_tx, events_rx) = mpsc::channel(32);
-        self.jobs
-            .send(GenerationJob {
-                request,
-                events: events_tx,
-            })
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "local generation worker is unavailable",
-                    "worker_unavailable",
-                )
-            })?;
-        Ok(events_rx)
+        let job = GenerationJob {
+            request,
+            events: events_tx,
+            enqueued_at: Instant::now(),
+        };
+        match self.jobs.try_send(job) {
+            Ok(()) => Ok(events_rx),
+            Err(std_mpsc::TrySendError::Full(_)) => Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local generation queue is full; retry later",
+                "queue_full",
+            )),
+            Err(std_mpsc::TrySendError::Disconnected(_)) => Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "local generation worker is unavailable",
+                "worker_unavailable",
+            )),
+        }
     }
 }
 
@@ -670,6 +691,9 @@ pub struct WorkerTimings {
     pub decode_tpot_seconds: Option<f64>,
     pub detokenization_seconds: f64,
     pub worker_round_trip_seconds: f64,
+    /// Enqueue-to-processing delay, separate from the existing worker round trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_seconds: Option<f64>,
 }
 
 enum WorkerMessage {
@@ -690,6 +714,7 @@ fn worker_main(
     model_dir: &PathBuf,
     jobs: std_mpsc::Receiver<GenerationJob>,
     ready: std_mpsc::SyncSender<std::result::Result<(), String>>,
+    max_batch_size: usize,
 ) {
     let initialized = (|| -> Result<(GigaChat4, LocalTokenizer)> {
         let model = GigaChat4::load(model_dir)
@@ -708,13 +733,60 @@ fn worker_main(
             return;
         }
     };
-    while let Ok(job) = jobs.recv() {
-        run_generation(&model, &tokenizer, job);
+    while let Ok(first) = jobs.recv() {
+        if max_batch_size == 1 {
+            run_generation(&model, &tokenizer, first);
+            continue;
+        }
+
+        let mut cohort = vec![first];
+        let deadline = Instant::now() + COALESCING_WINDOW;
+        while cohort.len() < max_batch_size {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match jobs.recv_timeout(remaining) {
+                Ok(job) => cohort.push(job),
+                Err(std_mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        while cohort.len() < max_batch_size {
+            match jobs.try_recv() {
+                Ok(job) => cohort.push(job),
+                Err(std_mpsc::TryRecvError::Empty) => break,
+                Err(std_mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        run_generation_cohort(&model, &tokenizer, cohort);
     }
 }
 
-fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: GenerationJob) {
-    let GenerationJob { request, events } = job;
+struct PreparedGeneration {
+    request: GenerationRequest,
+    events: mpsc::Sender<WorkerMessage>,
+    enqueued_at: Instant,
+    worker_start: Instant,
+    prompt_ids: Vec<u32>,
+    template_seconds: f64,
+    tokenization_seconds: f64,
+}
+
+struct PreparationFailure {
+    events: mpsc::Sender<WorkerMessage>,
+    error: crate::tokenizer::TokenizerError,
+}
+
+fn prepare_generation(
+    tokenizer: &LocalTokenizer,
+    job: GenerationJob,
+) -> std::result::Result<PreparedGeneration, PreparationFailure> {
+    let GenerationJob {
+        request,
+        events,
+        enqueued_at,
+    } = job;
     let worker_start = Instant::now();
     let tokenized = (|| {
         let template_start = Instant::now();
@@ -730,21 +802,417 @@ fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: Generation
             tokenization_seconds,
         ))
     })();
-    let (prompt_ids, template_seconds, tokenization_seconds) = match tokenized {
-        Ok(tokenized) => tokenized,
-        Err(error) => {
-            let _ = events.blocking_send(WorkerMessage::Failed(bad_request(format!(
-                "could not render or tokenize the request: {error}"
-            ))));
+    match tokenized {
+        Ok((prompt_ids, template_seconds, tokenization_seconds)) => Ok(PreparedGeneration {
+            request,
+            events,
+            enqueued_at,
+            worker_start,
+            prompt_ids,
+            template_seconds,
+            tokenization_seconds,
+        }),
+        Err(error) => Err(PreparationFailure { events, error }),
+    }
+}
+
+fn tokenization_failed(error: crate::tokenizer::TokenizerError) -> WorkerMessage {
+    WorkerMessage::Failed(bad_request(format!(
+        "could not render or tokenize the request: {error}"
+    )))
+}
+
+#[derive(Clone, Copy)]
+enum EventPolicy {
+    Blocking,
+    Nonblocking,
+}
+
+fn send_worker_message(
+    events: &mpsc::Sender<WorkerMessage>,
+    event: WorkerMessage,
+    policy: EventPolicy,
+) -> Result<()> {
+    match policy {
+        EventPolicy::Blocking => events
+            .blocking_send(event)
+            .map_err(|_| anyhow!("streaming client disconnected")),
+        EventPolicy::Nonblocking => events.try_send(event).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => {
+                anyhow!("streaming client cannot accept more events")
+            }
+            mpsc::error::TrySendError::Closed(_) => anyhow!("streaming client disconnected"),
+        }),
+    }
+}
+
+fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: GenerationJob) {
+    let prepared = match prepare_generation(tokenizer, job) {
+        Ok(prepared) => prepared,
+        Err(failure) => {
+            let _ = failure
+                .events
+                .blocking_send(tokenization_failed(failure.error));
             return;
         }
     };
-    if events
+    if prepared
+        .events
         .blocking_send(WorkerMessage::Started {
-            prompt_tokens: prompt_ids.len(),
+            prompt_tokens: prepared.prompt_ids.len(),
         })
         .is_err()
     {
+        return;
+    }
+    run_prepared_generation(model, tokenizer, prepared, EventPolicy::Blocking);
+}
+
+fn run_generation_cohort(model: &GigaChat4, tokenizer: &LocalTokenizer, jobs: Vec<GenerationJob>) {
+    let mut prepared = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if job.events.is_closed() {
+            continue;
+        }
+        match prepare_generation(tokenizer, job) {
+            Ok(job) => {
+                if job
+                    .events
+                    .try_send(WorkerMessage::Started {
+                        prompt_tokens: job.prompt_ids.len(),
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                prepared.push(job);
+            }
+            Err(failure) => {
+                let _ = failure.events.try_send(tokenization_failed(failure.error));
+            }
+        }
+    }
+    if prepared.is_empty() {
+        return;
+    }
+
+    let prompt_lengths = prepared
+        .iter()
+        .map(|job| job.prompt_ids.len())
+        .collect::<Vec<_>>();
+    if !can_pack_prompt_lengths(&prompt_lengths) {
+        for job in prepared {
+            run_prepared_generation(model, tokenizer, job, EventPolicy::Nonblocking);
+        }
+        return;
+    }
+    run_packed_cohort(model, tokenizer, prepared);
+}
+
+fn can_pack_prompt_lengths(lengths: &[usize]) -> bool {
+    let Some((&first, remaining)) = lengths.split_first() else {
+        return false;
+    };
+    remaining.iter().all(|&length| length == first)
+}
+
+struct BatchRequestState {
+    job: PreparedGeneration,
+    output_ids: Vec<u32>,
+    decoded: String,
+    detokenization_elapsed: Duration,
+    parser: OutputParser,
+}
+
+impl BatchRequestState {
+    fn new(job: PreparedGeneration) -> Self {
+        let output_ids = Vec::with_capacity(job.request.max_tokens);
+        let parser = OutputParser::new(job.request.reasoning);
+        Self {
+            job,
+            output_ids,
+            decoded: String::new(),
+            detokenization_elapsed: Duration::ZERO,
+            parser,
+        }
+    }
+}
+
+fn active_slot_ids<T>(slots: &[Option<T>]) -> Vec<BatchRequestId> {
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(request_id, slot)| slot.is_some().then_some(request_id))
+        .collect()
+}
+
+fn take_slot<T>(slots: &mut [Option<T>], request_id: BatchRequestId) -> Option<T> {
+    slots.get_mut(request_id)?.take()
+}
+
+fn run_packed_cohort(
+    model: &GigaChat4,
+    tokenizer: &LocalTokenizer,
+    prepared: Vec<PreparedGeneration>,
+) {
+    let requests = prepared
+        .iter()
+        .map(|job| {
+            BatchRequest::new(
+                job.prompt_ids.clone(),
+                job.request.max_tokens,
+                DEFAULT_EOS_TOKEN_ID,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut slots = prepared
+        .into_iter()
+        .map(|job| Some(BatchRequestState::new(job)))
+        .collect::<Vec<_>>();
+    let mut session = match model.new_batch_session(
+        &requests,
+        DEFAULT_PREFILL_CHUNK_SIZE,
+        SpeculationMode::Off,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            fail_batch_slots(&mut slots, &error);
+            return;
+        }
+    };
+
+    if let Err(error) = cancel_closed_batch_requests(&mut session, &mut slots) {
+        fail_batch_slots(&mut slots, &error);
+        return;
+    }
+    if session.is_finished() {
+        return;
+    }
+    if let Err(error) = session.prefill(model) {
+        fail_batch_slots(&mut slots, &error);
+        return;
+    }
+
+    while !session.is_finished() {
+        if let Err(error) = cancel_closed_batch_requests(&mut session, &mut slots) {
+            fail_batch_slots(&mut slots, &error);
+            return;
+        }
+        if session.is_finished() {
+            break;
+        }
+        let step = match session.decode_step(model) {
+            Ok(step) => step,
+            Err(error) => {
+                fail_batch_slots(&mut slots, &error);
+                return;
+            }
+        };
+
+        for BatchToken { request_id, token } in step.emitted {
+            let Some(state) = slots.get_mut(request_id).and_then(Option::as_mut) else {
+                continue;
+            };
+            let result = append_batch_token(tokenizer, state, token)
+                .and_then(|deltas| emit_batch_deltas(state, deltas));
+            match result {
+                Ok(()) => {}
+                Err(BatchSlotError::Send) => {
+                    if let Err(error) = cancel_batch_slot(&mut session, &mut slots, request_id) {
+                        fail_batch_slots(&mut slots, &error);
+                        return;
+                    }
+                }
+                Err(BatchSlotError::Generation(error)) => {
+                    if let Some(state) = slots.get(request_id).and_then(Option::as_ref) {
+                        let _ = state
+                            .job
+                            .events
+                            .try_send(WorkerMessage::Failed(ApiError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("generation failed: {error:#}"),
+                                "generation_error",
+                            )));
+                    }
+                    if let Err(error) = cancel_batch_slot(&mut session, &mut slots, request_id) {
+                        fail_batch_slots(&mut slots, &error);
+                        return;
+                    }
+                }
+            }
+        }
+        for request_id in step.completed {
+            if slots.get(request_id).is_none_or(Option::is_none) {
+                continue;
+            }
+            let result = session
+                .results()
+                .iter()
+                .find(|result| result.request_id == request_id)
+                .cloned();
+            let Some(result) = result else {
+                let error = anyhow!("batch core completed slot {request_id} without a result");
+                fail_batch_slots(&mut slots, &error);
+                return;
+            };
+            complete_batch_request(&mut slots, request_id, result);
+        }
+    }
+}
+
+fn cancel_closed_batch_requests(
+    session: &mut BatchSession,
+    slots: &mut [Option<BatchRequestState>],
+) -> Result<()> {
+    for request_id in active_slot_ids(slots) {
+        let closed = slots[request_id]
+            .as_ref()
+            .is_none_or(|state| state.job.events.is_closed());
+        if closed {
+            cancel_batch_slot(session, slots, request_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn cancel_batch_slot(
+    session: &mut BatchSession,
+    slots: &mut [Option<BatchRequestState>],
+    request_id: BatchRequestId,
+) -> Result<()> {
+    if session.active_request_ids().contains(&request_id) {
+        session.cancel(request_id)?;
+    }
+    take_slot(slots, request_id);
+    Ok(())
+}
+
+fn append_batch_token(
+    tokenizer: &LocalTokenizer,
+    state: &mut BatchRequestState,
+    token: u32,
+) -> std::result::Result<Vec<ParsedDelta>, BatchSlotError> {
+    state.output_ids.push(token);
+    let detokenization_start = Instant::now();
+    let current = tokenizer
+        .decode(&state.output_ids)
+        .map_err(|error| anyhow!("could not decode generated token IDs: {error}"))
+        .map_err(BatchSlotError::Generation)?;
+    state.detokenization_elapsed += detokenization_start.elapsed();
+    let suffix = current
+        .strip_prefix(&state.decoded)
+        .ok_or_else(|| {
+            anyhow!(
+                "tokenizer output was not incremental at token {}",
+                state.output_ids.len()
+            )
+        })
+        .map_err(BatchSlotError::Generation)?;
+    let deltas = state.parser.push(suffix);
+    state.decoded = current;
+    Ok(deltas)
+}
+
+fn emit_batch_deltas(
+    state: &mut BatchRequestState,
+    deltas: Vec<ParsedDelta>,
+) -> std::result::Result<(), BatchSlotError> {
+    for delta in deltas {
+        state
+            .job
+            .events
+            .try_send(WorkerMessage::Delta(delta))
+            .map_err(|_| BatchSlotError::Send)?;
+    }
+    Ok(())
+}
+
+enum BatchSlotError {
+    Send,
+    Generation(anyhow::Error),
+}
+
+fn complete_batch_request(
+    slots: &mut [Option<BatchRequestState>],
+    request_id: BatchRequestId,
+    result: BatchResult,
+) {
+    let Some(mut state) = take_slot(slots, request_id) else {
+        return;
+    };
+    let final_deltas = state.parser.finish();
+    if emit_batch_deltas(&mut state, final_deltas).is_err() {
+        return;
+    }
+    let output_tokens = state.output_ids.len();
+    let prefill_seconds = result.prefill_seconds.unwrap_or_default();
+    let timings = WorkerTimings {
+        prompt_tokens: state.job.prompt_ids.len(),
+        output_tokens,
+        template_seconds: state.job.template_seconds,
+        tokenization_seconds: state.job.tokenization_seconds,
+        prefill_seconds,
+        ttft_seconds: result
+            .time_to_first_token_seconds
+            .unwrap_or(prefill_seconds),
+        decode_seconds: result.decode_seconds.unwrap_or_default(),
+        decode_tokens_per_second: result.decode_tokens_per_second.unwrap_or_default(),
+        decode_tpot_seconds: result.time_per_output_token_seconds,
+        detokenization_seconds: state.detokenization_elapsed.as_secs_f64(),
+        worker_round_trip_seconds: state.job.worker_start.elapsed().as_secs_f64(),
+        queue_seconds: Some(
+            state
+                .job
+                .worker_start
+                .checked_duration_since(state.job.enqueued_at)
+                .unwrap_or(Duration::ZERO)
+                .as_secs_f64(),
+        ),
+    };
+    let _ = state.job.events.try_send(WorkerMessage::Finished {
+        completion_tokens: output_tokens,
+        stopped_on_eos: result.stopped_on_eos,
+        timings,
+        output_sha256: crate::bench::token_ids_sha256(&state.output_ids),
+    });
+}
+
+fn drain_slots<T>(slots: &mut [Option<T>]) -> Vec<(BatchRequestId, T)> {
+    active_slot_ids(slots)
+        .into_iter()
+        .filter_map(|request_id| take_slot(slots, request_id).map(|slot| (request_id, slot)))
+        .collect()
+}
+
+fn fail_batch_slots(slots: &mut [Option<BatchRequestState>], error: &anyhow::Error) {
+    for (_, state) in drain_slots(slots) {
+        let _ = state
+            .job
+            .events
+            .try_send(WorkerMessage::Failed(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("generation failed: {error:#}"),
+                "generation_error",
+            )));
+    }
+}
+
+fn run_prepared_generation(
+    model: &GigaChat4,
+    tokenizer: &LocalTokenizer,
+    prepared: PreparedGeneration,
+    policy: EventPolicy,
+) {
+    let PreparedGeneration {
+        request,
+        events,
+        enqueued_at,
+        worker_start,
+        prompt_ids,
+        template_seconds,
+        tokenization_seconds,
+    } = prepared;
+    if matches!(policy, EventPolicy::Nonblocking) && events.is_closed() {
         return;
     }
 
@@ -753,10 +1221,11 @@ fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: Generation
     let mut detokenization_elapsed = Duration::ZERO;
     let mut parser = OutputParser::new(request.reasoning);
     let emit = |deltas: Vec<ParsedDelta>| -> Result<()> {
+        if matches!(policy, EventPolicy::Nonblocking) && events.is_closed() {
+            return Err(anyhow!("streaming client disconnected"));
+        }
         for delta in deltas {
-            events
-                .blocking_send(WorkerMessage::Delta(delta))
-                .map_err(|_| anyhow!("streaming client disconnected"))?;
+            send_worker_message(&events, WorkerMessage::Delta(delta), policy)?;
         }
         Ok(())
     };
@@ -803,20 +1272,34 @@ fn run_generation(model: &GigaChat4, tokenizer: &LocalTokenizer, job: Generation
                     .then_some(result.decode_seconds / decode_steps as f64),
                 detokenization_seconds: detokenization_elapsed.as_secs_f64(),
                 worker_round_trip_seconds: worker_start.elapsed().as_secs_f64(),
+                queue_seconds: Some(
+                    worker_start
+                        .checked_duration_since(enqueued_at)
+                        .unwrap_or(Duration::ZERO)
+                        .as_secs_f64(),
+                ),
             };
-            let _ = events.blocking_send(WorkerMessage::Finished {
-                completion_tokens: output_tokens,
-                stopped_on_eos: result.stopped_on_eos,
-                timings,
-                output_sha256: crate::bench::token_ids_sha256(&result.output_ids),
-            });
+            let _ = send_worker_message(
+                &events,
+                WorkerMessage::Finished {
+                    completion_tokens: output_tokens,
+                    stopped_on_eos: result.stopped_on_eos,
+                    timings,
+                    output_sha256: crate::bench::token_ids_sha256(&result.output_ids),
+                },
+                policy,
+            );
         }
         Err(error) => {
-            let _ = events.blocking_send(WorkerMessage::Failed(ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("generation failed: {error:#}"),
-                "generation_error",
-            )));
+            let _ = send_worker_message(
+                &events,
+                WorkerMessage::Failed(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("generation failed: {error:#}"),
+                    "generation_error",
+                )),
+                policy,
+            );
         }
     }
 }
@@ -913,7 +1396,7 @@ impl OutputParser {
         }
     }
 
-    fn finish(mut self) -> Vec<ParsedDelta> {
+    fn finish(&mut self) -> Vec<ParsedDelta> {
         let mut output = Vec::new();
         if let Some(mut buffer) = self.tool_buffer.take() {
             buffer.push_str(&self.pending);
@@ -1137,6 +1620,7 @@ mod tests {
             decode_tpot_seconds: Some(0.05),
             detokenization_seconds: 0.003,
             worker_round_trip_seconds: 0.806,
+            queue_seconds: Some(0.01),
         }
     }
 
@@ -1156,6 +1640,81 @@ mod tests {
     async fn body(response: Response) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn generation_request() -> GenerationRequest {
+        GenerationRequest {
+            messages: Vec::new(),
+            tools: Vec::new(),
+            reasoning: false,
+            max_tokens: 1,
+        }
+    }
+
+    #[test]
+    fn bounded_worker_queue_rejects_overload_and_worker_disconnect() {
+        let (jobs, pending) = std_mpsc::sync_channel(1);
+        let backend = WorkerHandle { jobs };
+        let _first = backend.start(generation_request()).unwrap();
+        let error = match backend.start(generation_request()) {
+            Err(error) => error,
+            Ok(_) => panic!("a full queue must reject admission"),
+        };
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code, "queue_full");
+        drop(pending);
+        let error = match backend.start(generation_request()) {
+            Err(error) => error,
+            Ok(_) => panic!("a disconnected worker must reject admission"),
+        };
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code, "worker_unavailable");
+    }
+
+    #[test]
+    fn cohort_prompt_lengths_select_packed_or_exact_serial_execution() {
+        assert!(can_pack_prompt_lengths(&[19]));
+        assert!(can_pack_prompt_lengths(&[19, 19]));
+        assert!(can_pack_prompt_lengths(&[19, 19, 19, 19]));
+        assert!(!can_pack_prompt_lengths(&[19, 20]));
+        assert!(!can_pack_prompt_lengths(&[19, 19, 20, 19]));
+        assert!(!can_pack_prompt_lengths(&[]));
+    }
+
+    #[test]
+    fn early_completion_removes_only_the_finished_slot() {
+        let mut slots = [Some("first"), Some("second"), Some("third")];
+        assert_eq!(take_slot(&mut slots, 1), Some("second"));
+        assert_eq!(active_slot_ids(&slots), [0, 2]);
+        assert_eq!(take_slot(&mut slots, 1), None);
+        assert_eq!(slots, [Some("first"), None, Some("third")]);
+    }
+
+    #[test]
+    fn cancellation_does_not_disturb_peer_slots() {
+        let mut slots = [Some("first"), Some("second"), Some("third")];
+        assert_eq!(take_slot(&mut slots, 0), Some("first"));
+        assert_eq!(active_slot_ids(&slots), [1, 2]);
+        assert_eq!(slots[1], Some("second"));
+        assert_eq!(slots[2], Some("third"));
+    }
+
+    #[test]
+    fn cohort_failure_drains_only_unresolved_requests() {
+        let mut slots = [Some("active"), None, Some("also active"), None];
+        let failed = drain_slots(&mut slots);
+        assert_eq!(failed, [(0, "active"), (2, "also active")]);
+        assert!(active_slot_ids(&slots).is_empty());
+        slots[1] = Some("later job");
+        assert_eq!(active_slot_ids(&slots), [1]);
+    }
+
+    #[test]
+    fn worker_timings_deserialize_without_queue_seconds() {
+        let mut value = serde_json::to_value(test_timings()).unwrap();
+        value.as_object_mut().unwrap().remove("queue_seconds");
+        let timings: WorkerTimings = serde_json::from_value(value).unwrap();
+        assert_eq!(timings.queue_seconds, None);
     }
 
     #[tokio::test]
@@ -1247,6 +1806,7 @@ mod tests {
         );
         assert_eq!(response["usage"]["total_tokens"], 26);
         assert_eq!(response["giga_timing"]["worker_round_trip_seconds"], 0.806);
+        assert_eq!(response["giga_timing"]["queue_seconds"], 0.01);
         assert_eq!(response["giga_output_sha256"], "abc123");
         let request = backend.request.lock().unwrap();
         let request = request.as_ref().unwrap();

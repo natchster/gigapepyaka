@@ -106,7 +106,9 @@ target/release/giga serve \
 
 Both options are required. `--model` is the logical API-visible name; `--model-dir` selects the local files. The server never interprets them as a repository to fetch. It binds localhost by default and validates paths before binding.
 
-One dedicated OS thread owns the non-Send MLX model and tokenizer. Requests execute serially; Axum/Tokio are confined to the network boundary.
+One dedicated OS thread owns the non-Send MLX model and tokenizer. Requests execute serially by default; Axum/Tokio are confined to the network boundary. `--max-queue 8` bounds waiting work and returns HTTP 503 `queue_full` on overload.
+
+Opt into static cohorts with `--max-batch-size 2` or `--max-batch-size 4`. The worker uses a 2 ms coalescing window, packs only equal tokenized prompt lengths, and falls back to exact serial execution for unequal cohorts. There are no mid-cohort joins. Early EOS, token limits, and disconnected clients remove only the affected request; streaming deltas and completion are emitted independently. Batched event delivery is nonblocking so a slow consumer does not stall peers. Cancellation is checked before prefill and between decode steps, but not between prefill chunks. Batched speculation remains unsupported. `giga_timing.queue_seconds` reports enqueue-to-processing delay separately from existing inference and worker-roundtrip fields.
 
 ### Routes
 
@@ -148,7 +150,7 @@ Generated think text is returned separately as `reasoning_content`.
 
 The local template supports multi-turn text, tool definitions, and prior tool-call/result history. GCML calls are converted to OpenAI `tool_calls`, including JSON-typed parameters. Streaming tool calls are buffered until the complete GCML block is available; normal text and reasoning remain incremental. Malformed or incomplete GCML falls back to raw content instead of failing the request.
 
-Current limitations are greedy-only decoding, text-only content, one model request at a time, and no live certification of model-generated tool calls beyond parser/route tests. Explicit nonzero sampling and penalties are rejected rather than silently ignored.
+Current limitations are greedy-only decoding, text-only content, static equal-length cohorts without mid-cohort joins or inter-chunk prefill cancellation, and no live certification of model-generated tool calls beyond parser/route tests. Explicit nonzero sampling and penalties are rejected rather than silently ignored. Serial mode remains the default.
 
 ## Benchmark local round trips
 

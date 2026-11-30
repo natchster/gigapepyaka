@@ -72,7 +72,7 @@ target/release/giga serve \
   --port 8000
 ```
 
-`--model` is the API-visible name; `--model-dir` selects local files. Both are required. Missing or incompatible files fail without downloading anything. The server binds localhost by default and supports health/readiness, model discovery, and streaming/non-streaming OpenAI chat completions.
+`--model` is the API-visible name; `--model-dir` selects local files. Both are required. Missing or incompatible files fail without downloading anything. The server binds localhost by default and supports health/readiness, model discovery, and streaming/non-streaming OpenAI chat completions. Serial execution remains the default; `--max-batch-size 2|4` opts into bounded static cohorts, with queue and compatibility details in the user guide.
 
 See the [server API, reasoning, tools, curl examples, and current limitations](docs/USER_GUIDE.md#local-http-server).
 
@@ -142,6 +142,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-The engine reproduces the Python reference IDs for the documented Russian instant prompt and substantially beats its prefill throughput. **SGLang has no benchmark result here:** its current Apple MLX path lacks the GigaChat4 architecture and its launch also hits a CUDA-only capability check; see [the exact SGLang blockers](docs/BENCHMARKS.md#sglang-comparison). Qwen parity, universal numerical equivalence, stable worst-case long-context latency, concurrent serving, and non-greedy sampling remain unfinished. Experimental kernels are opt-in unless a measured default is documented.
+The engine reproduces the Python reference IDs for the documented Russian instant prompt and substantially beats its prefill throughput. **SGLang has no benchmark result here:** its current Apple MLX path lacks the GigaChat4 architecture and its launch also hits a CUDA-only capability check; see [the exact SGLang blockers](docs/BENCHMARKS.md#sglang-comparison). Qwen parity, universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Experimental kernels are opt-in unless a measured default is documented.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.

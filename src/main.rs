@@ -161,6 +161,12 @@ enum Command {
         /// TCP port to bind.
         #[arg(long, default_value_t = 8000, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
+        /// Maximum static generation cohort size; batching is opt-in above 1.
+        #[arg(long, default_value_t = serve::DEFAULT_MAX_BATCH_SIZE, value_parser = parse_max_batch_size)]
+        max_batch_size: usize,
+        /// Maximum waiting jobs, excluding the active cohort; overload returns HTTP 503.
+        #[arg(long, default_value_t = serve::DEFAULT_MAX_QUEUE, value_parser = parse_positive_usize)]
+        max_queue: usize,
     },
     /// Run ordinary greedy generation from a local Q8 model.
     #[command(group(
@@ -230,6 +236,16 @@ fn parse_parallel(value: &str) -> std::result::Result<usize, String> {
     Ok(parallel)
 }
 
+fn parse_max_batch_size(value: &str) -> std::result::Result<usize, String> {
+    let size = value
+        .parse::<usize>()
+        .map_err(|_| "max batch size must be one of 1, 2, or 4".to_owned())?;
+    if !matches!(size, 1 | 2 | 4) {
+        return Err("max batch size must be one of 1, 2, or 4".to_owned());
+    }
+    Ok(size)
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inspect { model } => {
@@ -295,11 +311,15 @@ fn main() -> Result<()> {
             model_dir,
             host,
             port,
+            max_batch_size,
+            max_queue,
         } => serve::run(ServeConfig {
             model,
             model_dir,
             host,
             port,
+            max_batch_size,
+            max_queue,
         })?,
         Command::Generate {
             model_dir,
@@ -487,7 +507,12 @@ mod tests {
         ])
         .unwrap();
         let Command::Serve {
-            model, host, port, ..
+            model,
+            host,
+            port,
+            max_batch_size,
+            max_queue,
+            ..
         } = cli.command
         else {
             unreachable!()
@@ -495,6 +520,8 @@ mod tests {
         assert_eq!(model, "local/gigachat");
         assert_eq!(host, "127.0.0.1".parse::<std::net::IpAddr>().unwrap());
         assert_eq!(port, 8000);
+        assert_eq!(max_batch_size, 1);
+        assert_eq!(max_queue, 8);
         assert!(
             Cli::try_parse_from([
                 "giga",
@@ -521,6 +548,67 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn serve_cohorts_are_opt_in_and_queue_is_bounded() {
+        for valid in ["1", "2", "4"] {
+            let cli = Cli::try_parse_from([
+                "giga",
+                "serve",
+                "--model",
+                "local/gigachat",
+                "--model-dir",
+                "model",
+                "--max-batch-size",
+                valid,
+                "--max-queue",
+                "3",
+            ])
+            .unwrap();
+            let Command::Serve {
+                max_batch_size,
+                max_queue,
+                ..
+            } = cli.command
+            else {
+                unreachable!()
+            };
+            assert_eq!(max_batch_size, valid.parse::<usize>().unwrap());
+            assert_eq!(max_queue, 3);
+        }
+        for invalid in ["0", "3", "5", "8", "-1", "not-a-number"] {
+            assert!(
+                Cli::try_parse_from([
+                    "giga",
+                    "serve",
+                    "--model",
+                    "local/gigachat",
+                    "--model-dir",
+                    "model",
+                    "--max-batch-size",
+                    invalid,
+                ])
+                .is_err(),
+                "invalid max batch size {invalid:?} must be rejected"
+            );
+        }
+        for invalid in ["0", "-1", "not-a-number"] {
+            assert!(
+                Cli::try_parse_from([
+                    "giga",
+                    "serve",
+                    "--model",
+                    "local/gigachat",
+                    "--model-dir",
+                    "model",
+                    "--max-queue",
+                    invalid,
+                ])
+                .is_err(),
+                "invalid queue bound {invalid:?} must be rejected"
+            );
+        }
     }
 
     #[test]
