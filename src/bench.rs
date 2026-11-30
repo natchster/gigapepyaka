@@ -770,7 +770,7 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
     let summaries = local_parallel_summaries(&samples);
     let repeatability = local_parallel_repeatability(&prompts, &warmups, &samples);
     let report = LocalParallelBenchmarkReport {
-        schema_version: 3,
+        schema_version: 4,
         mode: "local-parallel-isolated-serial-vs-batched-cohort",
         model_dir: config.model_dir.clone(),
         model_load_seconds,
@@ -2740,6 +2740,11 @@ mod tests {
             consume_seconds: 0.001,
             forward_seconds: 0.09,
             readback_seconds: 0.034,
+            candidate_construction_seconds: 0.002,
+            evaluate_seconds: 0.02,
+            host_copy_seconds: 0.01,
+            candidate_drop_seconds: 0.001,
+            logits_drop_seconds: 0.001,
             active_requests: 2,
             emitted: vec![
                 BatchToken {
@@ -2767,6 +2772,11 @@ mod tests {
                 "consume_seconds": 0.001,
                 "forward_seconds": 0.09,
                 "readback_seconds": 0.034,
+                "candidate_construction_seconds": 0.002,
+                "evaluate_seconds": 0.02,
+                "host_copy_seconds": 0.01,
+                "candidate_drop_seconds": 0.001,
+                "logits_drop_seconds": 0.001,
                 "active_requests": 2,
                 "emitted": [
                     {"request_id": 0, "token": 41},

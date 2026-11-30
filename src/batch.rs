@@ -82,19 +82,35 @@ pub struct BatchStep {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BatchReadbackPhaseDurations {
+    candidate_construction: Duration,
+    evaluate: Duration,
+    host_copy: Duration,
+    candidate_drop: Duration,
+    logits_drop: Duration,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct BatchStepPhaseDurations {
     consume: Duration,
     forward: Duration,
     readback: Duration,
+    readback_breakdown: BatchReadbackPhaseDurations,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BatchStepObservation {
     pub sequence: usize,
+    /// Total observed step time, which can exceed the sum of the phase fields.
     pub elapsed_seconds: f64,
     pub consume_seconds: f64,
     pub forward_seconds: f64,
     pub readback_seconds: f64,
+    pub candidate_construction_seconds: f64,
+    pub evaluate_seconds: f64,
+    pub host_copy_seconds: f64,
+    pub candidate_drop_seconds: f64,
+    pub logits_drop_seconds: f64,
     pub active_requests: usize,
     pub emitted: Vec<BatchToken>,
     pub completed: Vec<BatchRequestId>,
@@ -114,6 +130,14 @@ impl BatchStepObservation {
             consume_seconds: phases.consume.as_secs_f64(),
             forward_seconds: phases.forward.as_secs_f64(),
             readback_seconds: phases.readback.as_secs_f64(),
+            candidate_construction_seconds: phases
+                .readback_breakdown
+                .candidate_construction
+                .as_secs_f64(),
+            evaluate_seconds: phases.readback_breakdown.evaluate.as_secs_f64(),
+            host_copy_seconds: phases.readback_breakdown.host_copy.as_secs_f64(),
+            candidate_drop_seconds: phases.readback_breakdown.candidate_drop.as_secs_f64(),
+            logits_drop_seconds: phases.readback_breakdown.logits_drop.as_secs_f64(),
             active_requests,
             emitted: step.emitted,
             completed: step.completed,
@@ -392,11 +416,16 @@ impl BatchSession {
             },
             |session, logits| {
                 let request_ids = session.active_request_ids();
-                let candidates = BatchGreedyCandidate::new(&logits)?.read(&request_ids)?;
-                for (slot, candidate) in session.active.iter_mut().zip(candidates) {
+                let construction_started = Instant::now();
+                let candidates = BatchGreedyCandidate::new(&logits)?;
+                let candidate_construction = construction_started.elapsed();
+                let (candidate_ids, mut phases) = candidates.read_observed(&request_ids)?;
+                phases.candidate_construction = candidate_construction;
+                phases.logits_drop = time_drop(logits);
+                for (slot, candidate) in session.active.iter_mut().zip(candidate_ids) {
                     slot.candidate = Some(candidate);
                 }
-                Ok(())
+                Ok(phases)
             },
         )
     }
@@ -445,11 +474,17 @@ fn time_decode_phase<T>(work: impl FnOnce() -> Result<T>) -> Result<(T, Duration
     Ok((output, started.elapsed()))
 }
 
+fn time_drop<T>(value: T) -> Duration {
+    let started = Instant::now();
+    drop(value);
+    started.elapsed()
+}
+
 fn run_timed_decode_step<T>(
     session: &mut BatchSession,
     consume: impl FnOnce(&mut BatchSession) -> Result<(BatchStep, Vec<u32>)>,
     forward: impl FnOnce(&mut BatchSession, Vec<u32>) -> Result<T>,
-    readback: impl FnOnce(&mut BatchSession, T) -> Result<()>,
+    readback: impl FnOnce(&mut BatchSession, T) -> Result<BatchReadbackPhaseDurations>,
 ) -> Result<(BatchStep, BatchStepPhaseDurations)> {
     let ((step, continuations), consume) = time_decode_phase(|| consume(session))?;
     let mut phases = BatchStepPhaseDurations {
@@ -462,8 +497,9 @@ fn run_timed_decode_step<T>(
 
     let (logits, forward) = time_decode_phase(|| forward(session, continuations))?;
     phases.forward = forward;
-    let ((), readback) = time_decode_phase(|| readback(session, logits))?;
+    let (readback_breakdown, readback) = time_decode_phase(|| readback(session, logits))?;
     phases.readback = readback;
+    phases.readback_breakdown = readback_breakdown;
     Ok((step, phases))
 }
 
@@ -584,6 +620,44 @@ impl BatchGreedyCandidate {
             }
         }
         Ok(tokens)
+    }
+
+    fn read_observed(
+        self,
+        request_ids: &[BatchRequestId],
+    ) -> Result<(Vec<u32>, BatchReadbackPhaseDurations)> {
+        if request_ids.len() != self.rows {
+            bail!("batch greedy candidate rows do not match active request IDs");
+        }
+        let evaluate_started = Instant::now();
+        transforms::eval([&self.valid, &self.token])?;
+        let evaluate = evaluate_started.elapsed();
+
+        let host_copy_started = Instant::now();
+        let valid = self.valid.contiguous()?.to_vec_exact::<bool>()?;
+        let tokens = self.token.contiguous()?.to_vec_exact::<u32>()?;
+        if valid.len() != self.rows || tokens.len() != self.rows {
+            bail!("batch greedy readback returned an unexpected row count");
+        }
+        for (row, &valid) in valid.iter().enumerate() {
+            if !valid {
+                bail!(
+                    "batch request slot {} produced non-finite logits",
+                    request_ids[row]
+                );
+            }
+        }
+        let host_copy = host_copy_started.elapsed();
+        let candidate_drop = time_drop(self);
+        Ok((
+            tokens,
+            BatchReadbackPhaseDurations {
+                evaluate,
+                host_copy,
+                candidate_drop,
+                ..BatchReadbackPhaseDurations::default()
+            },
+        ))
     }
 }
 
@@ -788,7 +862,7 @@ mod tests {
                 |session, candidates| {
                     assert_eq!(candidates, [12]);
                     session.active[0].candidate = Some(candidates[0]);
-                    Ok(())
+                    Ok(BatchReadbackPhaseDurations::default())
                 },
             )
         })
@@ -801,6 +875,11 @@ mod tests {
             observation.consume_seconds,
             observation.forward_seconds,
             observation.readback_seconds,
+            observation.candidate_construction_seconds,
+            observation.evaluate_seconds,
+            observation.host_copy_seconds,
+            observation.candidate_drop_seconds,
+            observation.logits_drop_seconds,
         ] {
             assert!(elapsed.is_finite() && elapsed >= 0.0);
         }
@@ -809,6 +888,14 @@ mod tests {
                 + observation.forward_seconds
                 + observation.readback_seconds
                 <= observation.elapsed_seconds + f64::EPSILON
+        );
+        assert!(
+            observation.candidate_construction_seconds
+                + observation.evaluate_seconds
+                + observation.host_copy_seconds
+                + observation.candidate_drop_seconds
+                + observation.logits_drop_seconds
+                <= observation.readback_seconds + f64::EPSILON
         );
         assert_eq!(
             observation.emitted,
@@ -835,6 +922,13 @@ mod tests {
                 consume: Duration::from_micros(250),
                 forward: Duration::from_micros(500),
                 readback: Duration::from_micros(750),
+                readback_breakdown: BatchReadbackPhaseDurations {
+                    candidate_construction: Duration::from_micros(100),
+                    evaluate: Duration::from_micros(200),
+                    host_copy: Duration::from_micros(200),
+                    candidate_drop: Duration::from_micros(50),
+                    logits_drop: Duration::from_micros(50),
+                },
             },
             BatchStep::default(),
         );
@@ -842,6 +936,11 @@ mod tests {
         assert_eq!(fixed_duration.consume_seconds, 0.00025);
         assert_eq!(fixed_duration.forward_seconds, 0.0005);
         assert_eq!(fixed_duration.readback_seconds, 0.00075);
+        assert_eq!(fixed_duration.candidate_construction_seconds, 0.0001);
+        assert_eq!(fixed_duration.evaluate_seconds, 0.0002);
+        assert_eq!(fixed_duration.host_copy_seconds, 0.0002);
+        assert_eq!(fixed_duration.candidate_drop_seconds, 0.00005);
+        assert_eq!(fixed_duration.logits_drop_seconds, 0.00005);
     }
 
     #[test]
@@ -854,7 +953,7 @@ mod tests {
                 |_session, _continuations| -> Result<()> {
                     panic!("final step must not construct a forward graph")
                 },
-                |_session, ()| -> Result<()> {
+                |_session, ()| -> Result<BatchReadbackPhaseDurations> {
                     panic!("final step must not evaluate or read candidates")
                 },
             )
@@ -867,9 +966,31 @@ mod tests {
         assert!(observation.elapsed_seconds >= observation.consume_seconds);
         assert_eq!(observation.forward_seconds, 0.0);
         assert_eq!(observation.readback_seconds, 0.0);
+        assert_eq!(observation.candidate_construction_seconds, 0.0);
+        assert_eq!(observation.evaluate_seconds, 0.0);
+        assert_eq!(observation.host_copy_seconds, 0.0);
+        assert_eq!(observation.candidate_drop_seconds, 0.0);
+        assert_eq!(observation.logits_drop_seconds, 0.0);
         assert!(observation.emitted.is_empty());
         assert_eq!(observation.completed, [0]);
         assert!(session.is_finished());
+    }
+
+    #[test]
+    fn observed_drop_timer_completes_drop_before_returning() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct DropProbe(Rc<Cell<bool>>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let dropped = Rc::new(Cell::new(false));
+        let elapsed = time_drop(DropProbe(dropped.clone()));
+        assert!(dropped.get());
+        assert!(elapsed.as_secs_f64().is_finite());
     }
 
     #[test]
