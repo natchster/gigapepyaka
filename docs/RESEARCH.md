@@ -5,7 +5,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 ## Current implementation facts
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
-- MoE prefill performs a second `argsort` to recover the inverse route permutation.
+- MoE prefill performs a second `argsort` to recover the inverse route permutation by default. An exact one-thread-per-slot Metal scatter is available through `GIGA_MOE_INVERSE=scatter`, but remains unpromoted after outlier-inclusive 1K full-prefill regression.
 - Ordinary MoE decode still separates routing, three gathered projections, weighted reduction, and shared-expert addition.
 - GDN prefill defaults to a fused but serial token recurrence. Its sliding-window construction creates a logical 64 MiB BF16 tensor at 1K per GDN layer before other temporaries. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
@@ -76,6 +76,8 @@ restore[order[j]] = j
 Use a zeroed `u32[slots]` array, scatter `arange(slots)` at `order`, or a one-thread-per-slot Metal kernel. Assert exact equality with the second `argsort` for balanced, skewed, repeated-expert, and all-one-expert routes. Require bit-identical MoE output and real hashes.
 
 A fixed 192-bin counting sort is a later experiment, not the starting point.
+
+The one-thread-per-slot `u32` Metal scatter is implemented behind `GIGA_MOE_INVERSE=scatter`; unset or other values retain the second `argsort`. It matches the former inverse exactly for balanced, skewed, repeated-expert, and all-one-expert routes, preserves bit-identical tested MoE outputs and real hashes, and improves isolated route preparation. Full 512/2K prefill is neutral, but outlier-inclusive 1K means regress across 30 samples per arm. It therefore remains opt-in; see `docs/BENCHMARKS.md` for measurements and outliers.
 
 ## 5. Direct GDN convolution and projection layout
 
@@ -157,7 +159,7 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 
 ## Suggested execution order
 
-1. Add allocation/command/memory tracing and land inverse-permutation scatter.
+1. Add allocation/command/memory tracing; inverse-permutation scatter is already available as an unpromoted opt-in.
 2. Implement preallocated MLA/DSA caches.
 3. Compile the M=1 MoE block, then optimize GDN decode convolution and QKVZ layout.
 4. Port non-NAX C=8 GDN prefill behind an opt-in.

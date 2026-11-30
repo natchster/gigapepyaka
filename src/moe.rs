@@ -1376,7 +1376,7 @@ impl GroupedExperts {
             (
                 ids.take_axis(&order, 0)?,
                 token_indices.take_axis(&order, 0)?,
-                Some(ops::argsort_axis(&order, 0)?),
+                Some(inverse_permutation(&order)?),
             )
         } else {
             (ids, token_indices, None)
@@ -1466,6 +1466,60 @@ impl GroupedExperts {
             .collect::<Result<Vec<_>>>()?;
         ops::stack(&outputs, 0)
     }
+}
+
+fn inverse_permutation(order: &Array) -> Result<Array> {
+    static SCATTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let scatter =
+        *SCATTER.get_or_init(|| std::env::var("GIGA_MOE_INVERSE").as_deref() == Ok("scatter"));
+    if scatter {
+        inverse_permutation_scatter(order)
+    } else {
+        ops::argsort_axis(order, 0)
+    }
+}
+
+fn inverse_permutation_scatter(order: &Array) -> Result<Array> {
+    if order.ndim() != 1 || order.dtype() != Dtype::Uint32 {
+        return Err(Exception::custom(
+            "route inverse requires a one-dimensional u32 permutation",
+        ));
+    }
+    let slots = order.shape()[0];
+    if slots == 0 {
+        return Array::zeros::<u32>(&[slots]);
+    }
+    let kernel = MetalKernel::new(
+        "giga_moe_inverse_permutation",
+        &["order"],
+        &["restore"],
+        r#"
+uint slot = thread_position_in_grid.x;
+if (slot < SLOTS) restore[order[slot]] = slot;
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: order is a permutation produced by argsort, so every restore element is written
+        // exactly once and every read/write index is in [0, SLOTS).
+        kernel.apply(
+            &[order],
+            &[MetalKernelOutput {
+                shape: vec![slots],
+                dtype: Dtype::Uint32,
+            }],
+            (slots, 1, 1),
+            (256, 1, 1),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![("SLOTS".into(), TemplateArg::Int(slots))],
+                ..Default::default()
+            },
+        )?
+    };
+    Ok(outputs.remove(0))
 }
 
 fn reduce_sorted_experts(
@@ -2292,6 +2346,69 @@ mod tests {
             } else {
                 assert_eq!(actual, expected);
             }
+        }
+    }
+
+    #[test]
+    fn inverse_permutation_scatter_preserves_route_order_and_expert_outputs() {
+        let routes = [
+            (
+                "balanced",
+                [
+                    [0, 1, 2, 3, 4, 5, 6, 7],
+                    [2, 3, 4, 5, 6, 7, 8, 9],
+                    [0, 2, 4, 6, 8, 1, 3, 5],
+                    [1, 3, 5, 7, 9, 0, 2, 4],
+                ]
+                .concat(),
+            ),
+            (
+                "skewed",
+                [
+                    [0, 1, 2, 3, 4, 5, 6, 7],
+                    [0, 1, 2, 3, 4, 5, 6, 8],
+                    [0, 1, 2, 3, 4, 5, 6, 9],
+                    [0, 1, 2, 3, 4, 5, 7, 8],
+                ]
+                .concat(),
+            ),
+            (
+                "repeated-expert",
+                (0..32).map(|slot| (slot % 2) as u32).collect(),
+            ),
+            ("all-one-expert", vec![0; 32]),
+        ];
+        let (_, grouped, x) = q8_fixture(
+            bf16_array(&[0.0; 10 * 64], &[10, 64]),
+            RouterEpsilon::Legacy,
+        );
+        let x = ops::stack(&vec![x; 4], 0).unwrap();
+        let ExpertStorage::Grouped(experts) = &grouped.experts.storage else {
+            unreachable!()
+        };
+        for (name, ids) in routes {
+            let ids = Array::from_slice(&ids, &[4, EXPERTS_PER_TOKEN as i32]);
+            let order = ops::argsort_axis(&ids.reshape(&[32]).unwrap(), 0).unwrap();
+            let expected = ops::argsort_axis(&order, 0).unwrap();
+            let actual = inverse_permutation_scatter(&order).unwrap();
+            assert_eq!(actual.dtype(), Dtype::Uint32, "{name}");
+            assert_eq!(actual.shape(), expected.shape(), "{name}");
+            assert_eq!(
+                actual.to_vec_cast::<u32>().unwrap(),
+                expected.to_vec_cast::<u32>().unwrap(),
+                "{name}"
+            );
+
+            let unsorted = experts.forward_gather_chunk_impl(&x, &ids, false).unwrap();
+            let (sorted, _) = experts
+                .forward_gather_chunk_ordered(&x, &ids, true)
+                .unwrap();
+            let sorted = sorted
+                .take_axis(&actual, 0)
+                .unwrap()
+                .reshape(&[4, EXPERTS_PER_TOKEN as i32, -1])
+                .unwrap();
+            assert_same_output(&sorted, &unsorted);
         }
     }
 

@@ -222,6 +222,7 @@ The following environment variables select diagnostic fallbacks or experiments; 
 - `GIGA_GDN_PREFILL=fused`: explicitly select the default GPU-resident serial DeltaNet prefill recurrence.
 - `GIGA_GDN_PREFILL=chunked`: enable the experimental non-NAX C=8 simdgroup DeltaNet prefill. It preserves the state layout and cast boundaries but changes reduction order; it is not bitwise-identical and does not preserve the fixed-64 text golden when forced on that short prompt. The default remains serial, and decode/speculative target verification do not use the chunked path. See `docs/BENCHMARKS.md` for tolerances, hashes, and cold/warm results.
 - `GIGA_MOE_PREFILL=unsorted`: disable sorted grouped-MoE prefill.
+- `GIGA_MOE_INVERSE=scatter`: replace the sorted-prefill inverse `argsort` with an exact one-thread-per-slot `u32` Metal scatter. It preserves tested route order, MoE outputs, and real hashes, but is not the default because outlier-inclusive 1K prefill means regressed. Unset or any other value retains the `argsort` fallback.
 - `GIGA_MOE_Q8=mlx`: force stock sorted MLX grouped Q8 instead of custom tiled kernels.
 - `GIGA_DENSE_Q8=tiled`: enable the experimental direct tiled Q8 path for dense, shared-expert, and GDN/MLA prefill projections with at least 128 rows. It is not a measured win and is disabled by default; selected MLPs use their uncompiled fallback. `GIGA_DENSE_Q8=mlx` explicitly selects the default stock behavior. Decode is unaffected.
 - `GIGA_MOE_Q8_PAIR=separate`: disable medium-occupancy gate/up co-scheduling.

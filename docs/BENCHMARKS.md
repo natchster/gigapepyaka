@@ -39,6 +39,30 @@ The reported 512 warm TTFT range is 0.95–1.00 s; the reported 1K range is 1.90
 
 Both fresh 128 warm series were noisier than the unchanged-path control: five-sample means were 0.41 s (315.8 tok/s; range 0.39–0.42 s) and 0.63 s (276.8 tok/s; range 0.39–1.57 s). Their ordinary samples reached the established range, but the means do not replace the `50067b4` core result. The new 128 cold sample was 4.57 s (28.0 tok/s), also without a kernel-path change. New cold 512/1024 TTFT includes the new kernels' first-touch/JIT and is slower than the previous cold core rows; this regression is reported rather than hidden. The earlier `50067b4` 1K repetition also contained a 2.89 s outlier.
 
+## Inverse-permutation scatter experiment
+
+A working tree based on clean, pushed `ea52d76` adds an exact one-thread-per-slot Metal scatter for sorted MoE prefill: `restore[order[j]] = j`. `GIGA_MOE_INVERSE=scatter` selects it; an unset or other value retains the second `argsort` as the default. The restore remains `u32`, and unsorted, legacy, decode, and speculative fallbacks are unchanged.
+
+Unit tests compare scatter exactly with the former second `argsort` for balanced, skewed, repeated-expert, and all-one-expert routes. Sorted expert outputs restored through scatter are bit-identical to the unsorted path for all four patterns. Forced scatter retained the real seven-token acceptance IDs `[9375,10383,2356,3712,783,21900,16]`, fixed64 SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`, and every established 512/1024/2048 one-token hash below.
+
+A temporary route-preparation harness measured the first expert-ID `argsort`, sorted-ID and token-index gathers, and inverse construction together, with synchronized evaluation of all three outputs. Synthetic routes used 192 experts and `(slot * 37 + slot / 8 * 19) % 192`. Each arm had five warmups followed by seven ABBA rounds, giving 14 measured samples per arm and length. The harness was removed after measurement.
+
+| Prompt tokens | Second-argsort route preparation, mean ms | Scatter route preparation, mean ms |
+|---:|---:|---:|
+| 512 | 0.35 | 0.26 |
+| 1024 | 0.44 | 0.28 |
+| 2048 | 0.50 | 0.32 |
+
+Full-prefill timing used the saved clean `ea52d76` executable as control and the scatter candidate, deterministic SplitMix64 seed-zero IDs, grouped QMM, 1024-token chunks, one output token, EOS disabled, and speculation off. The M4 Pro/64 GB reference host was on AC power with `powermode=2`; no concurrent GPU benchmark ran, and thermal state was not independently logged. Every process performed two warmups and five measured samples. Sequential ABBA order ran once at 512/2048 and three times at 1024, giving 10 or 30 measured samples per arm. All outliers are included; throughput is the arithmetic mean of per-run rates.
+
+| Prompt tokens | Samples per arm | Control/candidate mean TTFT, s | Control/candidate mean tok/s | Control TTFT range, s | Candidate TTFT range, s |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 10 | 0.95 / 0.95 | 537.4 / 538.4 | 0.94–0.98 | 0.94–0.98 |
+| 1024 | 30 | 1.96 / 2.11 | 523.4 / 503.0 | 1.81–2.09 | 1.85–4.93 |
+| 2048 | 10 | 3.98 / 3.99 | 514.6 / 514.0 | 3.85–4.06 | 3.78–4.16 |
+
+The 512 and 2048 means are neutral. At 1024, median TTFT is 1.95 s for control and 1.96 s for candidate, but the candidate retains 2.80 s and 4.93 s outliers and its outlier-inclusive mean throughput is 3.9% lower. These measurements do not establish that scatter caused the outliers, but they do not satisfy the no-regression promotion requirement. Scatter therefore remains opt-in, and README core values and default performance targets remain unchanged.
+
 ## 128-token investigation and 2048/2049 coverage
 
 ### Fresh-process distributions
