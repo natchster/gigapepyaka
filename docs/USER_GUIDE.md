@@ -183,6 +183,22 @@ Use exactly one prompt form. The model loads once. `--speculation off|nextn|dfla
 
 Decode uses `N-1` intervals when prefill supplies the first token; round-trip TPS uses all emitted tokens. One-token prefill benchmarks do not measure decode throughput.
 
+For two or four independent local requests, add `--parallel 2` or `--parallel 4` with `--prompt-tokens N`:
+
+```bash
+target/release/giga bench \
+  --model-dir "$MODEL" \
+  --prompt-tokens 128 \
+  --prompt-seed 0 \
+  --parallel 2 \
+  --max-tokens 64 \
+  --eos-token-id 4294967295 \
+  --samples 3 \
+  --warmups 1
+```
+
+Parallel local mode requires deterministic raw prompts and `--speculation off`; text prompts and NextN/DFlash are explicitly rejected. Seeds are derived with checked addition, producing distinct equal-length prefixes. Each warmup/sample runs isolated requests and one fused cohort in alternating ABBA order. Isolated end-to-end latencies also define the serial baseline. The report checks exact IDs and hashes per prompt, records worker TTFT/TPOT and per-request/aggregate output tok/s, and keeps MLX active/cache/peak memory cohort-global. Fused result-availability latency includes detokenization in stable request order; it is not a streamed completion timestamp. Aggregate cohort throughput is not a single-request latency or parity claim.
+
 ## Benchmark real HTTP requests
 
 Start the server separately, then run:

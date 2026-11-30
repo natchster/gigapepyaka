@@ -20,7 +20,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including exact request-group routing and pooled expert gather for cohorts.
 - `src/engine.rs`: full 32-layer model, independent state, single/packed prefill, and single/compacted greedy generation.
 - `src/batch.rs`: bounded ordinary-greedy cohort sessions, stable request IDs, cancellation/EOS/limit removal, exact-output tests, and per-request timing.
-- `src/bench.rs`: repeated local round trips, isolated/serial/concurrent real-HTTP cohorts, per-prompt output hashes, JSON reports, and summaries.
+- `src/bench.rs`: repeated local round trips, isolated-serial/fused local cohorts, isolated/serial/concurrent real-HTTP cohorts, per-prompt output hashes, JSON reports, and summaries.
 - `src/doctor.rs`: Apple Silicon/RAM/macOS/Metal detection and synthetic-profile compatibility tests.
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
 - `src/serve.rs`: local HTTP API, dedicated generation worker, and output parsing.

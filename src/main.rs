@@ -89,9 +89,12 @@ enum Command {
         /// Number of measured runs after warmups.
         #[arg(long, default_value_t = 3, value_parser = parse_positive_usize)]
         samples: usize,
-        /// Number of unmeasured warmup runs.
+        /// Number of unmeasured warmup runs or isolated-serial+fused cohorts.
         #[arg(long, default_value_t = 1)]
         warmups: usize,
+        /// Requests per fused cohort; values above 1 require --prompt-tokens and speculation off.
+        #[arg(long, default_value_t = 1, value_parser = parse_parallel)]
+        parallel: usize,
         /// Save all samples, settings, hashes, and summaries as JSON.
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
@@ -126,7 +129,7 @@ enum Command {
         #[arg(long, value_name = "TEXT")]
         prompt: String,
         /// Concurrent requests per cohort; parallel mode also runs isolated serial baselines.
-        #[arg(long, default_value_t = 1, value_parser = parse_http_parallel)]
+        #[arg(long, default_value_t = 1, value_parser = parse_parallel)]
         parallel: usize,
         /// Number of measured requests or serial+concurrent cohorts after warmups.
         #[arg(long, default_value_t = 3, value_parser = parse_positive_usize)]
@@ -217,7 +220,7 @@ fn parse_prefill_chunk_size(value: &str) -> std::result::Result<usize, String> {
     Ok(size)
 }
 
-fn parse_http_parallel(value: &str) -> std::result::Result<usize, String> {
+fn parse_parallel(value: &str) -> std::result::Result<usize, String> {
     let parallel = value
         .parse::<usize>()
         .map_err(|_| "parallel must be one of 1, 2, or 4".to_owned())?;
@@ -242,6 +245,7 @@ fn main() -> Result<()> {
             prompt_seed,
             samples,
             warmups,
+            parallel,
             output,
             reasoning,
             max_tokens,
@@ -256,6 +260,7 @@ fn main() -> Result<()> {
             prompt_seed: prompt_seed.unwrap_or_default(),
             samples,
             warmups,
+            parallel,
             output,
             reasoning,
             max_tokens,
@@ -550,6 +555,7 @@ mod tests {
         let Command::Bench {
             samples,
             warmups,
+            parallel,
             reasoning,
             max_tokens,
             prefill_chunk_size,
@@ -562,6 +568,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!((samples, warmups, max_tokens), (2, 1, 7));
+        assert_eq!(parallel, 1);
         assert!(!reasoning);
         assert_eq!(prefill_chunk_size, 128);
         assert_eq!(eos_token_id, u32::MAX);
@@ -595,6 +602,99 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn local_benchmark_parallel_is_opt_in_restricted_and_rejects_speculation() {
+        let default = Cli::try_parse_from([
+            "giga",
+            "bench",
+            "--model-dir",
+            "model",
+            "--prompt-tokens",
+            "64",
+        ])
+        .unwrap();
+        let Command::Bench { parallel, .. } = default.command else {
+            unreachable!()
+        };
+        assert_eq!(parallel, 1);
+
+        for valid in ["1", "2", "4"] {
+            let cli = Cli::try_parse_from([
+                "giga",
+                "bench",
+                "--model-dir",
+                "model",
+                "--prompt-tokens",
+                "64",
+                "--parallel",
+                valid,
+            ])
+            .unwrap();
+            let Command::Bench { parallel, .. } = cli.command else {
+                unreachable!()
+            };
+            assert_eq!(parallel, valid.parse::<usize>().unwrap());
+        }
+        for invalid in ["0", "3", "5", "8", "-1", "not-a-number"] {
+            assert!(
+                Cli::try_parse_from([
+                    "giga",
+                    "bench",
+                    "--model-dir",
+                    "model",
+                    "--prompt-tokens",
+                    "64",
+                    "--parallel",
+                    invalid,
+                ])
+                .is_err(),
+                "invalid local parallel count {invalid:?} must be rejected"
+            );
+        }
+
+        for speculation in ["nextn", "dflash"] {
+            let cli = Cli::try_parse_from([
+                "giga",
+                "bench",
+                "--model-dir",
+                "model",
+                "--prompt-tokens",
+                "64",
+                "--parallel",
+                "2",
+                "--speculation",
+                speculation,
+            ])
+            .unwrap();
+            let Command::Bench {
+                parallel,
+                speculation,
+                ..
+            } = cli.command
+            else {
+                unreachable!()
+            };
+            let config = LocalBenchmarkConfig {
+                model_dir: PathBuf::from("unused"),
+                prompt: None,
+                prompt_tokens: Some(64),
+                prompt_seed: 0,
+                samples: 1,
+                warmups: 0,
+                parallel,
+                output: None,
+                reasoning: false,
+                max_tokens: 4,
+                prefill_chunk_size: DEFAULT_PREFILL_CHUNK_SIZE,
+                eos_token_id: DEFAULT_EOS_TOKEN_ID,
+                moe_backend: MoeBackend::GatherQmm,
+                speculation: speculation.into(),
+            };
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("only --speculation off"), "{error}");
+        }
     }
 
     #[test]
