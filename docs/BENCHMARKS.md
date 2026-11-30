@@ -154,7 +154,7 @@ Timing used the saved clean `9302575` executable as control and the final uninst
 | Round-trip output tok/s | 41.2 | 40.8 |
 | Active/cache/peak MLX memory, GiB | 37.30 / 1.30 / 37.39 | 37.30 / 1.30 / 37.39 |
 
-The two control-process decode means were 43.5 and 43.4 tok/s; both candidate-process means were 43.0 tok/s. Combined decode ranges were 43.3–43.5 control and 42.8–43.1 candidate. The candidate's mean decode throughput regressed by 1.0%, TPOT increased by 1.0%, and round-trip output throughput regressed by 1.0%. The fresh control corroborates the current 43.5 tok/s core result; it does not replace that established distribution.
+The two control-process decode means were 43.5 and 43.4 tok/s; both candidate-process means were 43.0 tok/s. Combined decode ranges were 43.3–43.5 control and 42.8–43.1 candidate. The candidate's mean decode throughput regressed by 1.0%, TPOT increased by 1.0%, and round-trip output throughput regressed by 1.0%. The fresh control corroborates the then-current 43.5 tok/s core result; it does not replace that established distribution.
 
 Four additional fresh processes ran cold fixed64 in ABBA order with one sample and no warmups:
 
@@ -200,6 +200,56 @@ Four additional fresh processes ran cold fixed64 in ABBA order with one sample a
 | Peak MLX memory, GiB | 37.38 | 37.39 |
 
 Cold decode regressed by 1.7% and cold round-trip output throughput by 1.6%; mean model load was 8.49 s control and 8.73 s candidate. Every warmup and measured sample in both phases retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. The candidate is exact on the tested fixtures but slower warm and cold, so it remains opt-in and unpromoted. README core tables and default performance targets remain unchanged.
+
+## Post-selection M=1 router fusion promotion
+
+A working tree based on clean, pushed `7e1c720` adds post-selection raw-score gather/normalization fusion for ordinary M=1 decode. The existing corrected-score MLX `argpartition` still produces IDs and their exact order/ties, and the unbiased FP32 sigmoid scores are returned unchanged. The custom kernel reproduces MLX all-reduce's two four-value partials followed by SIMD reduction, then retains the legacy `(score * 2.5) / denominator` and official `(score / (denominator + 1e-20)) * 2.5` operation order. One-value-per-lane SIMD and scalar summation were rejected during development after real-router comparisons exposed one-ULP weight differences. Unset or `GIGA_MOE_DECODE=router` selects the fused default; `eager` retains the original gather/sum/divide operations. Compiled, packed, occupancy, legacy-host, and prefill paths are separate.
+
+Focused tests cover 192 experts with exact ties, FP32-epsilon-scale near ties, diverse scores, saturated positive/negative inputs, and both epsilon policies. Scores, ordered IDs, and FP32 weights match eager bitwise, including legacy NaNs and official zero weights at zero denominators. The shared real-model fixture now checks ordinary greedy and DFlash seven-token IDs/text and fixed64 hash in one model load. Default/router generation returns `[9375,10383,2356,3712,783,21900,16]` and retains SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` for every warmup/sample below. The final full release suite passes all 149 library and seven binary tests; the explicit eager fallback passes the same real golden fixture.
+
+Timing compared explicit `eager` and `router` modes in the same final executable, using the 19-token Russian instant prompt, 64 output tokens, EOS disabled, grouped QMM, 1024-token prefill chunks, and speculation off. The reference M4 Pro/64 GB ran macOS 27.0 on AC power with `powermode=2`; no concurrent GPU benchmark ran, and thermal state was not independently logged. Two independent warm ABBA rounds each used four fresh sequential processes, two warmups and five measured samples per process, giving 20 samples per arm after pooling. All outliers are included and means are arithmetic means of per-sample values.
+
+| Warm fixed64 metric | Eager fallback | Fused router default |
+|---|---:|---:|
+| Decode tok/s | 43.5 | **43.6** |
+| TPOT, ms | 23.00 | **22.94** |
+| TTFT, s | 0.10 | 0.10 |
+| Round trip, s | 1.55 | 1.55 |
+| Round-trip output tok/s | 41.3 | **41.4** |
+| Active/cache/peak MLX memory, GiB | 37.30 / 1.29 / 37.38 | 37.30 / 1.29 / 37.38 |
+
+Pooled unrounded decode and round-trip output means improve by 0.28% and 0.27%. The separate rounds improve decode by 0.35% and 0.22%; each of the four candidate process means exceeds every control process mean. Combined decode ranges are 43.3–43.6 eager and 43.3–44.0 router, so the claim rests on repeated process means rather than a best sample or nonoverlapping per-sample range. This result updates the ordinary core values but does not establish Qwen parity.
+
+Four additional fresh processes ran cold fixed64 in ABBA order with one sample and no warmups:
+
+| Cold fixed64 metric | Eager fallback | Fused router |
+|---|---:|---:|
+| Decode tok/s | 17.9 | 18.2 |
+| TPOT, ms | 55.92 | 55.06 |
+| TTFT, s | 4.34 | 4.25 |
+| Round trip, s | 7.87 | 7.72 |
+| Round-trip output tok/s | 8.1 | 8.3 |
+
+Both cold pairs favor router for decode and round trip, with unchanged golden hashes and 37.38 GiB peak memory at displayed precision. This is a small no-regression win, not evidence that every prompt or machine improves. Raw reports are under `target/moe-decode-m1-7e1c720/`.
+
+## M=1 down/combine occupancy experiment
+
+The same working tree adds `GIGA_MOE_DECODE=occupancy`. One threadgroup per output column contains eight simdgroups, one per selected expert. Each simdgroup performs the grouped affine-Q8 down dot with FP32 accumulation, rounds its expert result to BF16, and the threadgroup applies ordered FP32 routed products/sum and BF16 output rounding. Shared-expert addition remains the following unchanged operation. Gate/up, SwiGLU, routing, prefill, and fallback execution are unchanged.
+
+Small exact/near-tie/extreme fixtures retain one-BF16-ULP expert-row parity and two-ULP routed/shared-output parity, including legacy NaNs and official zero weights. At the real 192-expert, `K=768`, `H=2560` shape, rows use `4 + 5%|expected|` absolute-or-relative tolerance and routed output uses `1 + 5%|expected|`, matching the existing custom grouped-Q8 test convention. The different dot-reduction order changes real fixed64 SHA-256 to `001177bbeb40186e46df99b9485b35a99902846d1d550bec9318b869ea86679d`; seven-token IDs remain `[9375,10383,2356,3712,783,21900,16]`. This is an intentional rejected numerical variant, not a golden update.
+
+Timing used the same executable, fixture, host, power, warm ABBA, and cold ABBA conditions as router fusion. All occupancy warmups/samples retained its changed hash, while eager controls retained the established hash. All outliers are included.
+
+| Fixed64 metric | Warm eager | Warm occupancy | Cold eager | Cold occupancy |
+|---|---:|---:|---:|---:|
+| Decode tok/s | 43.4 | 42.6 | 17.3 | 13.7 |
+| TPOT, ms | 23.04 | 23.49 | 57.98 | 76.76 |
+| TTFT, s | 0.10 | 0.10 | 4.45 | 4.28 |
+| Round trip, s | 1.55 | 1.58 | 8.11 | 9.12 |
+| Round-trip output tok/s | 41.2 | 40.5 | 7.9 | 7.1 |
+| Peak MLX memory, GiB | 37.38 | 37.39 | 37.38 | 37.39 |
+
+Warm decode regresses by 1.9% and round-trip output throughput by 1.8%. The two cold occupancy decode values are 10.7 and 16.6 tok/s, including a large first-touch cost; neither establishes a win. Occupancy therefore remains an unpromoted diagnostic arm, and no core value comes from this series.
 
 ## Inverse-permutation scatter experiment
 
@@ -570,9 +620,9 @@ The HTTP benchmark uses real TCP/HTTP requests and distinguishes client latency 
 |---|---:|---:|---|
 | 1K prefill | 530.2 tok/s | 779.2 tok/s | 68.0%; parity not reached |
 | 1K TTFT | 1.94 s | 1.35 s target | Target not reached |
-| Ordinary decode, speculation off | 43.5 tok/s | 53.7 tok/s | 81.0%; parity not reached |
+| Ordinary decode, speculation off | 43.6 tok/s | 53.7 tok/s | 81.2%; parity not reached |
 | One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than its off control; opt-in |
-| Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than current off; opt-in |
+| Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than its 43.5 tok/s off control; opt-in |
 | 4K decode | Not cleanly measured | 45.3 tok/s | Open |
 | 8K decode | Not cleanly measured | 37.9 tok/s | Open |
 
@@ -683,7 +733,7 @@ target/release/giga bench \
   --warmups 2
 ```
 
-For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). For DFlash use `--speculation dflash` and ABBA order (`off`, `dflash`, `dflash`, `off`). For the unpromoted decode-packing arm, prefix the same benchmark command with `GIGA_MOE_DECODE=packed`; leave it unset for the eager control and use fresh ABBA processes for warm or cold comparisons. Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. `generate` accepts all three speculation modes; `serve` has no speculation option and remains off.
+For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). For DFlash use `--speculation dflash` and ABBA order (`off`, `dflash`, `dflash`, `off`). For the eager decode fallback, prefix the benchmark with `GIGA_MOE_DECODE=eager`; leave it unset or use `router` for the default fused normalization. Use `GIGA_MOE_DECODE=packed` or `occupancy` for those unpromoted experiments, and use fresh ABBA processes for warm or cold comparisons. Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. `generate` accepts all three speculation modes; `serve` has no speculation option and remains off.
 
 With a separately running server:
 

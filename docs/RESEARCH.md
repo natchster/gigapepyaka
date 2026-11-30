@@ -6,7 +6,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
 - MoE prefill performs a second `argsort` to recover the inverse route permutation by default. An exact one-thread-per-slot Metal scatter is available through `GIGA_MOE_INVERSE=scatter`, but remains unpromoted after outlier-inclusive 1K full-prefill regression.
-- Ordinary MoE decode separates routing, three gathered projections, weighted reduction, and shared-expert addition by default. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing through one stock grouped Q8 call is available through `GIGA_MOE_DECODE=packed`, but also remains unpromoted after warm and cold fixed64 regressions.
+- Ordinary MoE decode fuses post-selection router normalization by default, while gathered projections, weighted reduction, and shared-expert addition remain separate. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing and custom M=1 down/combine occupancy are available through `GIGA_MOE_DECODE=packed` and `occupancy`, but remain unpromoted after warm and cold fixed64 regressions.
 - GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
 - MLA decode concatenates complete K/V/index histories on every token; prefill concatenates once per chunk.
@@ -109,17 +109,21 @@ A decode-specific kernel can fuse score gathering and normalization, initially l
 
 Relevant small-scale evidence: [Rapid-MLX PR #5962](https://github.com/raullenchai/Rapid-MLX/pull/5962), [PR #5974](https://github.com/raullenchai/Rapid-MLX/pull/5974), and [oMLX PR #5315](https://github.com/jundot/omlx/pull/5315).
 
+The M=1 implementation fuses only post-selection raw-score gathering and normalization. It reproduces MLX all-reduce's two four-value partials followed by SIMD reduction; simpler one-value-per-lane and scalar reductions were rejected after real-router comparisons exposed one-ULP weight differences. Exact/near-tie/diverse/extreme tests are bitwise for scores, IDs/order, and weights at 192 experts. Two warm ABBA rounds improve fixed64 from 43.5 to 43.6 decode tok/s and from 41.3 to 41.4 round-trip output tok/s; two cold ABBA pairs also show no regression. The fused router is now the default, with `GIGA_MOE_DECODE=eager` for the original operations.
+
 ### Decode-only projection packing
 
 Pack routed gate/up along the output axis for one M=1 stock grouped call. This is not a rerun of rejected multi-row packing. [Rapid-MLX PR #5965](https://github.com/raullenchai/Rapid-MLX/pull/5965) found same-input projection packing worthwhile on M5 Max with bit-identical output. Only pack projections with compatible Q8 formats; do not quantize sensitive BF16 projections to enable packing.
 
-The decode-only implementation is available behind `GIGA_MOE_DECODE=packed`. Packed weights, scales, and biases are shared with contiguous gate/up views for unchanged prefill/fallback execution, avoiding a retained duplicate allocation. Exact/near-tie IDs, both epsilon policies, tested BF16 outputs, prefill outputs, seven-token IDs, and fixed64 hash match the eager path. Nevertheless, warm ABBA means regress from 43.4 to 43.2 decode tok/s and from 41.2 to 41.0 round-trip output tok/s; cold fixed64 also regresses. It therefore remains opt-in, with full conditions in `docs/BENCHMARKS.md`. Router-normalization fusion and custom M=1 down/combine occupancy remain separate untested arms.
+The decode-only implementation is available behind `GIGA_MOE_DECODE=packed`. Packed weights, scales, and biases are shared with contiguous gate/up views for unchanged prefill/fallback execution, avoiding a retained duplicate allocation. Exact/near-tie IDs, both epsilon policies, tested BF16 outputs, prefill outputs, seven-token IDs, and fixed64 hash match the eager path. Nevertheless, warm ABBA means regress from 43.4 to 43.2 decode tok/s and from 41.2 to 41.0 round-trip output tok/s; cold fixed64 also regresses. It therefore remains opt-in, with full conditions in `docs/BENCHMARKS.md`. Router-normalization fusion and custom M=1 down/combine occupancy are now evaluated separately.
 
 ### M=1 grouped GEMV/down-combine occupancy
 
 [MLX issue #4509](https://github.com/ml-explore/mlx/issues/4509) found stock M=1 gathered experts achieved much lower effective bandwidth than M=4 on M3 Ultra. [oMLX PR #4055](https://github.com/jundot/omlx/pull/4055) changed only down/combine occupancy and gained 2.3% on M5 Ultra. That setting is not an M4 Pro recommendation, but it is a concrete initial arm.
 
 Preserve per-row Q8 arithmetic, FP32 routed product/sum, BF16 rounding, and the shared-expert addition point.
+
+The `GIGA_MOE_DECODE=occupancy` experiment assigns one eight-simdgroup threadgroup to each output column, with one simdgroup per selected expert, BF16 row rounding, and ordered FP32 weighting/reduction in the same launch. Shared-expert addition remains outside. Synthetic small-shape rows stay within one BF16 ULP and combined/shared outputs within two ULPs; the real K=768 shape uses the established `4 + 5%|expected|` row and `1 + 5%|expected|` routed tolerances. Its different dot-reduction order changes the real fixed64 hash. Warm ABBA regresses from 43.4 to 42.6 decode tok/s and from 41.2 to 40.5 round-trip output tok/s; cold also regresses. It remains an unpromoted diagnostic arm rather than an M4 Pro win.
 
 ## 7. Qualify a newer MLX backend separately
 
@@ -169,9 +173,8 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 2. Implement preallocated MLA/DSA caches.
 3. Optimize GDN decode convolution and QKVZ layout; the full compiled M=1 MoE block is already an unpromoted opt-in.
 4. Port non-NAX C=8 GDN prefill behind an opt-in.
-5. Test decode-specific router fusion; projection packing is implemented but unpromoted after warm/cold regressions.
-6. Build the custom M=1 grouped-Q8 down/combine experiment.
-7. Evaluate a newer MLX backend separately, followed by bounded async prefill and fused SDPA.
+5. Decode-specific router fusion is promoted after repeated warm and cold no-regression; projection packing and custom M=1 down/combine occupancy remain unpromoted after warm/cold regressions.
+6. Evaluate a newer MLX backend separately, followed by bounded async prefill and fused SDPA.
 
 Every experiment requires release tests, real acceptance IDs, the fixed 64-token output hash, per-operation/state checks, cold/warm separation, and repeated interleaved measurements. Follow the documentation display convention: at most two digits after the decimal for times and one for tok/s. Raw JSON and pinned external references retain their original precision.
 

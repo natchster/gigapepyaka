@@ -1050,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn real_dflash_matches_seven_token_ids_and_fixed_64_hash() {
+    fn real_greedy_and_dflash_match_seven_token_ids_and_fixed_64_hash() {
         use std::path::PathBuf;
 
         use crate::{engine::GigaChat4, speculation::SpeculationMode, tokenizer::LocalTokenizer};
@@ -1075,27 +1075,33 @@ mod tests {
             1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
             24039, 128000, 128014, 128015, 127825,
         ];
-        let result = model
+        let ordinary = model
+            .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::Off)
+            .unwrap();
+        let dflash = model
             .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
             .unwrap();
         let expected_prefix = [9375, 10383, 2356, 3712, 783, 21900, 16];
-        assert_eq!(result.output_ids[..7], expected_prefix);
         let tokenizer = LocalTokenizer::load(model.package()).unwrap();
-        assert_eq!(
-            tokenizer.decode(&result.output_ids[..7]).unwrap(),
-            "Столица России — Москва."
-        );
-        let bytes = result
-            .output_ids
-            .iter()
-            .flat_map(|token| token.to_le_bytes())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
-            "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d"
-        );
-        assert_eq!(result.output_ids.len(), 64);
-        assert!(result.speculation.is_some());
+        for result in [&ordinary, &dflash] {
+            assert_eq!(result.output_ids[..7], expected_prefix);
+            assert_eq!(
+                tokenizer.decode(&result.output_ids[..7]).unwrap(),
+                "Столица России — Москва."
+            );
+            let bytes = result
+                .output_ids
+                .iter()
+                .flat_map(|token| token.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&bytes)),
+                "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d"
+            );
+            assert_eq!(result.output_ids.len(), 64);
+        }
+        assert!(ordinary.speculation.is_none());
+        assert!(dflash.speculation.is_some());
     }
 
     #[test]

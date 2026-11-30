@@ -102,11 +102,11 @@ Real instant Russian prompt, 19 input tokens, 64 output tokens, EOS disabled. Cu
 | Original Python | Cold/first run | 11.9 | — |
 | Original Python | Warm/second run | 25.4 | — |
 | Rust baseline `6ca3b41` | Warm, one warmup/three samples | 35.5 | 32.6 |
-| Current Rust, speculation off | Warm ABBA, ten samples | **43.5** | **41.3** |
+| Current Rust, speculation off | Warm ABBA, twenty samples | **43.6** | **41.4** |
 | Current Rust, `--speculation nextn` | Prior warm ABBA, ten samples | 36.4 | 34.8 |
 | Current Rust, `--speculation dflash` | Warm ABBA, ten samples | 33.0 | 31.8 |
 
-The Qwen reference is **53.7 decode tok/s**. Current ordinary decode is 81.0% of that reference; parity is not achieved. NextN accepted 56.1% of proposals but was 15.8% slower than its 43.2 tok/s ordinary control. DFlash accepted 14.4% and was 24.1% slower than the current off control. Both speculative modes remain opt-in and are not demonstrated wins. Every current off/DFlash warmup/sample and the prior NextN series retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
+The Qwen reference is **53.7 decode tok/s**. Current ordinary decode is 81.2% of that reference; parity is not achieved. NextN accepted 56.1% of proposals but was 15.8% slower than its 43.2 tok/s ordinary control. DFlash accepted 14.4% and was 24.1% slower than its 43.5 tok/s off control. Both speculative modes remain opt-in and are not demonstrated wins. Every current off/DFlash warmup/sample and the prior NextN series retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
 
 Raw Qwen parity is a stretch goal. Architecture-normalized planning scenarios are **about 670–740 prefill tok/s at 1K** and **46–48 decode tok/s**, based on active bytes, FLOPs, cache/state traffic, and expert reuse. These are estimates, not measured replacements for the public reference; see [the normalization analysis](docs/RESEARCH.md#architecture-normalized-qwen-comparison).
 

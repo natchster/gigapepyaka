@@ -55,6 +55,19 @@ impl Router {
 
     /// Routes one token, retaining both device IDs and unmodified sigmoid scores.
     pub fn route(&self, x: &Array) -> Result<Routing> {
+        self.route_impl(x, false)
+    }
+
+    #[cfg(test)]
+    fn route_eager(&self, x: &Array) -> Result<Routing> {
+        self.route_impl(x, false)
+    }
+
+    fn route_fused(&self, x: &Array) -> Result<Routing> {
+        self.route_impl(x, true)
+    }
+
+    fn route_impl(&self, x: &Array, fused_normalization: bool) -> Result<Routing> {
         let logits = x
             .as_dtype(Dtype::Float32)?
             .matmul(self.weight.as_dtype(Dtype::Float32)?.t())?;
@@ -63,12 +76,17 @@ impl Router {
             scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;
         let partitioned = ops::argpartition(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32)?;
         let ids = partitioned.try_index(..EXPERTS_PER_TOKEN as i32)?;
-        let selected_scores = ops::indexing::take_along_axis(&scores, &ids, 0)?;
-        let denominator = selected_scores.sum_axis(-1, true)?;
-        let weights = match self.epsilon {
-            RouterEpsilon::Legacy => (selected_scores * ROUTED_SCALING_FACTOR) / denominator,
-            RouterEpsilon::Official => {
-                (selected_scores / (denominator + OFFICIAL_ROUTER_EPSILON)) * ROUTED_SCALING_FACTOR
+        let weights = if fused_normalization {
+            fused_route_weights(&scores, &ids, self.epsilon)?
+        } else {
+            let selected_scores = ops::indexing::take_along_axis(&scores, &ids, 0)?;
+            let denominator = selected_scores.sum_axis(-1, true)?;
+            match self.epsilon {
+                RouterEpsilon::Legacy => (selected_scores * ROUTED_SCALING_FACTOR) / denominator,
+                RouterEpsilon::Official => {
+                    (selected_scores / (denominator + OFFICIAL_ROUTER_EPSILON))
+                        * ROUTED_SCALING_FACTOR
+                }
             }
         };
 
@@ -120,6 +138,64 @@ pub struct Routing {
     pub ids: Array,
     /// FP32 selected sigmoid scores normalized to a total scale of 2.5.
     pub weights: Array,
+}
+
+fn fused_route_weights(scores: &Array, ids: &Array, epsilon: RouterEpsilon) -> Result<Array> {
+    if scores.ndim() != 1
+        || scores.dtype() != Dtype::Float32
+        || ids.shape() != [EXPERTS_PER_TOKEN as i32]
+        || ids.dtype() != Dtype::Uint32
+    {
+        return Err(Exception::custom(
+            "fused routing requires FP32 scores and eight u32 IDs",
+        ));
+    }
+    let kernel = MetalKernel::new(
+        "giga_moe_m1_route_weights",
+        &["scores", "ids"],
+        &["weights"],
+        r#"
+uint lane = thread_index_in_simdgroup;
+float selected = lane < 8 ? scores[ids[lane]] : 0.0f;
+float subtotal = 0.0f;
+if (lane < 2) {
+    for (int i = 0; i < 4; ++i) subtotal = scores[ids[lane * 4 + i]] + subtotal;
+}
+float denominator = simd_broadcast(simd_sum(subtotal), 0);
+if (lane < 8) {
+    if (OFFICIAL) {
+        weights[lane] = (selected / (denominator + 1e-20f)) * 2.5f;
+    } else {
+        weights[lane] = (selected * 2.5f) / denominator;
+    }
+}
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: the existing argpartition supplies eight in-bounds expert IDs; only lanes 0–7
+        // write weights, and lanes 0–1 reproduce MLX's four-value partials before its SIMD sum.
+        kernel.apply(
+            &[scores, ids],
+            &[MetalKernelOutput {
+                shape: vec![EXPERTS_PER_TOKEN as i32],
+                dtype: Dtype::Float32,
+            }],
+            (32, 1, 1),
+            (32, 1, 1),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![(
+                    "OFFICIAL".into(),
+                    TemplateArg::Bool(epsilon == RouterEpsilon::Official),
+                )],
+                ..Default::default()
+            },
+        )?
+    };
+    Ok(outputs.remove(0))
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1290,6 +1366,145 @@ for (int n0 = 0; n0 < H; n0 += BN) {
         Ok(outputs.remove(0))
     }
 
+    fn gather_m1_combine_outputs(
+        &self,
+        hidden: &Array,
+        ids: &Array,
+        weights: &Array,
+        write_rows: bool,
+    ) -> Result<Vec<Array>> {
+        if hidden.ndim() != 3
+            || hidden.shape()[0] != EXPERTS_PER_TOKEN as i32
+            || hidden.shape()[1] != 1
+            || hidden.dtype() != Dtype::Bfloat16
+            || ids.shape() != [EXPERTS_PER_TOKEN as i32]
+            || ids.dtype() != Dtype::Uint32
+            || weights.shape() != [EXPERTS_PER_TOKEN as i32]
+            || weights.dtype() != Dtype::Float32
+        {
+            return Err(Exception::custom(
+                "M=1 down/combine requires eight BF16 rows, u32 IDs, and FP32 weights",
+            ));
+        }
+        let inputs = hidden.shape()[2];
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        if self.weight.ndim() != 3
+            || self.weight.shape()[2] * 4 != inputs
+            || inputs % 64 != 0
+            || self.scales.shape() != [experts, outputs, inputs / 64]
+            || self.biases.shape() != self.scales.shape()
+            || self.scales.dtype() != Dtype::Bfloat16
+            || self.biases.dtype() != Dtype::Bfloat16
+        {
+            return Err(Exception::custom(
+                "invalid grouped affine Q8 shapes for M=1 down/combine",
+            ));
+        }
+        let kernel = MetalKernel::new(
+            "giga_moe_m1_down_combine",
+            &["hidden", "w", "scales", "biases", "ids", "route_weights"],
+            &["out", "rows"],
+            r#"
+#pragma METAL fp math_mode(safe)
+const uint lane = thread_index_in_simdgroup;
+const uint slot = simdgroup_index_in_threadgroup;
+const uint column = threadgroup_position_in_grid.x;
+const uint expert = ids[slot];
+const size_t weight_row = size_t(expert) * H + column;
+const device uint* row = w + weight_row * (K / 4);
+float total = 0.0f;
+for (uint k = lane * 4; k < K; k += 128) {
+    uint q = row[k / 4];
+    float scale = float(scales[weight_row * (K / 64) + k / 64]);
+    float bias = float(biases[weight_row * (K / 64) + k / 64]);
+    bfloat4 value = bfloat4(float4(
+        float(q & 0xff),
+        float((q >> 8) & 0xff),
+        float((q >> 16) & 0xff),
+        float(q >> 24)) * scale + bias);
+    bfloat4 input = *(device const bfloat4*)(hidden + slot * K + k);
+    volatile float product = float(input.x) * float(value.x);
+    total = product + total;
+    product = float(input.y) * float(value.y);
+    total = product + total;
+    product = float(input.z) * float(value.z);
+    total = product + total;
+    product = float(input.w) * float(value.w);
+    total = product + total;
+}
+bfloat expert_value = bfloat(simd_sum(total));
+if (WRITE_ROWS && lane == 0) rows[slot * H + column] = expert_value;
+threadgroup bfloat selected[8];
+if (lane == 0) selected[slot] = expert_value;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (thread_index_in_threadgroup == 0) {
+    volatile float product = float(selected[0]) * route_weights[0];
+    float routed = product;
+    for (int i = 1; i < 8; ++i) {
+        product = float(selected[i]) * route_weights[i];
+        routed = product + routed;
+    }
+    out[column] = bfloat(routed);
+}
+"#,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let kernel_outputs = unsafe {
+            // SAFETY: each threadgroup owns one output column and eight valid selected experts.
+            // SIMD lanes read only k < K at four-element alignment, and one lane writes each row.
+            kernel.apply(
+                &[
+                    hidden,
+                    &self.weight,
+                    &self.scales,
+                    &self.biases,
+                    ids,
+                    weights,
+                ],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![outputs],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: if write_rows {
+                            vec![EXPERTS_PER_TOKEN as i32, outputs]
+                        } else {
+                            vec![1]
+                        },
+                        dtype: Dtype::Bfloat16,
+                    },
+                ],
+                (outputs * 256, 1, 1),
+                (256, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("H".into(), TemplateArg::Int(outputs)),
+                        ("WRITE_ROWS".into(), TemplateArg::Bool(write_rows)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(kernel_outputs)
+    }
+
+    fn gather_m1_combine(
+        &self,
+        hidden: &Array,
+        ids: &Array,
+        weights: &Array,
+        write_rows: bool,
+    ) -> Result<Array> {
+        let mut outputs = self.gather_m1_combine_outputs(hidden, ids, weights, write_rows)?;
+        Ok(outputs.remove(usize::from(write_rows)))
+    }
+
     fn forward_one(&self, x: &Array, id: i32) -> Result<Array> {
         Ok(ops::quantized_matmul(
             x,
@@ -1385,7 +1600,7 @@ impl GroupedExperts {
         })
     }
 
-    fn forward_gather(&self, x: &Array, ids: &Array) -> Result<Array> {
+    fn gather_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
         let input = x.reshape(&[1, 1, x.size() as i32])?;
         let (gate, up) = if let Some(gate_up_proj) = &self.gate_up_proj {
             let gate_up = gate_up_proj
@@ -1406,11 +1621,20 @@ impl GroupedExperts {
                     .reshape(&[EXPERTS_PER_TOKEN as i32, -1])?,
             )
         };
-        let hidden = clipped_swiglu(&gate, &up)?;
-        let hidden = hidden.reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
+        clipped_swiglu(&gate, &up)?.reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])
+    }
+
+    fn forward_gather(&self, x: &Array, ids: &Array) -> Result<Array> {
+        let hidden = self.gather_hidden(x, ids)?;
         self.down_proj
             .gather(&hidden, ids, None, false)?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
+    }
+
+    fn forward_gather_occupancy(&self, x: &Array, routing: &Routing) -> Result<Array> {
+        let hidden = self.gather_hidden(x, &routing.ids)?;
+        self.down_proj
+            .gather_m1_combine(&hidden, &routing.ids, &routing.weights, false)
     }
 
     fn forward_gather_graph(&self, x: &Array, ids: &Array) -> Result<Array> {
@@ -1718,6 +1942,15 @@ impl RoutedExperts {
         }
     }
 
+    fn forward_gather_occupancy(&self, x: &Array, routing: &Routing) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "M=1 occupancy dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.forward_gather_occupancy(x, routing),
+        }
+    }
+
     fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
         match &self.storage {
             ExpertStorage::Separate(_) => Err(Exception::custom(
@@ -1810,6 +2043,20 @@ fn packed_moe_decode_enabled() -> bool {
     *PACKED.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() == Ok("packed"))
 }
 
+fn router_moe_decode_enabled() -> bool {
+    static ROUTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ROUTER.get_or_init(|| match std::env::var("GIGA_MOE_DECODE") {
+        Ok(value) => value == "router",
+        Err(std::env::VarError::NotPresent) => true,
+        Err(std::env::VarError::NotUnicode(_)) => false,
+    })
+}
+
+fn occupancy_moe_decode_enabled() -> bool {
+    static OCCUPANCY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OCCUPANCY.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() == Ok("occupancy"))
+}
+
 /// Eight selected routed experts plus GigaChat4's always-active shared expert.
 #[derive(Debug, Clone)]
 pub struct Moe {
@@ -1849,7 +2096,15 @@ impl Moe {
     }
 
     fn forward_eager(&self, x: &Array) -> Result<Array> {
-        let routing = self.router.route(x)?;
+        let routing = if self.backend == MoeBackend::GatherQmm && router_moe_decode_enabled() {
+            self.router.route_fused(x)?
+        } else {
+            self.router.route(x)?
+        };
+        if self.backend == MoeBackend::GatherQmm && occupancy_moe_decode_enabled() {
+            let routed = self.experts.forward_gather_occupancy(x, &routing)?;
+            return routed.add(self.shared_expert.forward(x)?);
+        }
         let experts = match self.backend {
             MoeBackend::Legacy => {
                 let host_ids = routing
@@ -2171,6 +2426,25 @@ mod tests {
         }
     }
 
+    fn assert_bf16_parity(actual: &Array, expected: &Array, max_ulps: i32) {
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.dtype(), Dtype::Bfloat16);
+        assert_eq!(expected.dtype(), Dtype::Bfloat16);
+        let actual = actual.to_vec_cast::<f32>().unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            if actual.is_nan() && expected.is_nan() {
+                continue;
+            }
+            let actual_bits = i32::from(bf16::from_f32(actual).to_bits());
+            let expected_bits = i32::from(bf16::from_f32(expected).to_bits());
+            assert!(
+                (actual_bits - expected_bits).abs() <= max_ulps,
+                "element {index}: got {actual}, expected {expected}"
+            );
+        }
+    }
+
     fn assert_same_f32(actual: &Array, expected: &Array) {
         assert_eq!(actual.shape(), expected.shape());
         assert_eq!(actual.dtype(), Dtype::Float32);
@@ -2180,6 +2454,21 @@ mod tests {
         for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
             assert!(
                 (actual - expected).abs() <= 2e-6 || (actual.is_nan() && expected.is_nan()),
+                "element {index}: got {actual}, expected {expected}"
+            );
+        }
+    }
+
+    fn assert_same_f32_bits(actual: &Array, expected: &Array) {
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.dtype(), Dtype::Float32);
+        assert_eq!(expected.dtype(), Dtype::Float32);
+        let actual = actual.to_vec_cast::<f32>().unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
                 "element {index}: got {actual}, expected {expected}"
             );
         }
@@ -2679,6 +2968,182 @@ mod tests {
                 &eager.forward_chunk(&chunk).unwrap(),
             );
         }
+    }
+
+    #[test]
+    fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
+        let zero_weight = bf16_array(&[0.0; 192 * 64], &[192, 64]);
+        let saturated_weight = bf16_array(&[1000.0; 192 * 64], &[192, 64]);
+        let zero_bias = Array::from_slice(&[0.0_f32; 192], &[192]);
+        let mut near_tie = vec![0.0_f32; 192];
+        for (index, value) in near_tie.iter_mut().take(5).enumerate() {
+            *value = (index as i32 - 2) as f32 * f32::EPSILON;
+        }
+        let near_tie_bias = Array::from_slice(&near_tie, &[192]);
+        let diverse_weight = bf16_array(
+            &(0..192 * 64)
+                .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
+                .collect::<Vec<_>>(),
+            &[192, 64],
+        );
+        let diverse_bias = Array::from_slice(
+            &(0..192)
+                .map(|index| (index % 11) as f32 * 0.03125 - 0.15625)
+                .collect::<Vec<_>>(),
+            &[192],
+        );
+        let input = bf16_array(
+            &(0..64)
+                .map(|index| (index % 17) as f32 * 0.125 - 1.0)
+                .collect::<Vec<_>>(),
+            &[64],
+        );
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            for (name, weight, bias) in [
+                ("exact ties", zero_weight.clone(), zero_bias.clone()),
+                ("near ties", zero_weight.clone(), near_tie_bias.clone()),
+                ("saturated", saturated_weight.clone(), zero_bias.clone()),
+                ("diverse", diverse_weight.clone(), diverse_bias.clone()),
+            ] {
+                let router = Router::new(weight, bias).with_epsilon(epsilon);
+                for input in [
+                    input.clone(),
+                    bf16_array(&[-1000.0; 64], &[64]),
+                    bf16_array(&[1000.0; 64], &[64]),
+                ] {
+                    let expected = router.route_eager(&input).unwrap();
+                    let actual = router.route_fused(&input).unwrap();
+                    assert_eq!(
+                        actual.ids.to_vec_cast::<u32>().unwrap(),
+                        expected.ids.to_vec_cast::<u32>().unwrap(),
+                        "{name}, {epsilon:?}"
+                    );
+                    assert_same_f32_bits(&actual.scores, &expected.scores);
+                    assert_same_f32_bits(&actual.weights, &expected.weights);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m1_down_combine_preserves_rows_routing_and_shared_addition() {
+        let zero_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
+        let saturated_weight = bf16_array(&[1000.0; 10 * 64], &[10, 64]);
+        let zero_bias = Array::from_slice(&[0.0_f32; 10], &[10]);
+        let near_tie_bias = Array::from_slice(
+            &[
+                0.0,
+                f32::EPSILON,
+                -f32::EPSILON,
+                2.0 * f32::EPSILON,
+                -2.0 * f32::EPSILON,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            &[10],
+        );
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            for (name, weight, bias) in [
+                ("exact ties", zero_weight.clone(), zero_bias.clone()),
+                ("near ties", zero_weight.clone(), near_tie_bias.clone()),
+                ("saturated", saturated_weight.clone(), zero_bias.clone()),
+            ] {
+                let (_, mut grouped, x) = q8_fixture(weight, epsilon);
+                grouped.router.e_score_correction_bias = bias;
+                let ExpertStorage::Grouped(experts) = &grouped.experts.storage else {
+                    unreachable!()
+                };
+                for input in [
+                    x.clone(),
+                    bf16_array(&[-1000.0; 64], &[64]),
+                    bf16_array(&[1000.0; 64], &[64]),
+                ] {
+                    let routing = grouped.router.route_eager(&input).unwrap();
+                    let hidden = experts.gather_hidden(&input, &routing.ids).unwrap();
+                    let expected_rows = experts
+                        .down_proj
+                        .gather_mlx(&hidden, &routing.ids, None, false)
+                        .unwrap()
+                        .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
+                        .unwrap();
+                    let actual_rows = experts
+                        .down_proj
+                        .gather_m1_combine(&hidden, &routing.ids, &routing.weights, true)
+                        .unwrap();
+                    assert_bf16_close(
+                        &actual_rows,
+                        &expected_rows.to_vec_cast::<f32>().unwrap(),
+                        1,
+                    );
+                    let expected_routed = expected_rows
+                        .as_dtype(Dtype::Float32)
+                        .unwrap()
+                        .multiply(routing.weights.try_index((.., NewAxis)).unwrap())
+                        .unwrap()
+                        .sum_axis(0, false)
+                        .unwrap()
+                        .as_dtype(Dtype::Bfloat16)
+                        .unwrap();
+                    let actual_routed = experts.forward_gather_occupancy(&input, &routing).unwrap();
+                    assert_bf16_parity(&actual_routed, &expected_routed, 2);
+                    assert_bf16_parity(
+                        &actual_routed
+                            .add(grouped.shared_expert.forward(&input).unwrap())
+                            .unwrap(),
+                        &grouped.forward_eager(&input).unwrap(),
+                        2,
+                    );
+
+                    let fused_routing = grouped.router.route_fused(&input).unwrap();
+                    assert_eq!(
+                        fused_routing.ids.to_vec_cast::<u32>().unwrap(),
+                        routing.ids.to_vec_cast::<u32>().unwrap(),
+                        "{name}, {epsilon:?}"
+                    );
+                    let fused = experts
+                        .forward_gather_occupancy(&input, &fused_routing)
+                        .unwrap()
+                        .add(grouped.shared_expert.forward(&input).unwrap())
+                        .unwrap();
+                    assert_bf16_parity(&fused, &grouped.forward_eager(&input).unwrap(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m1_down_combine_matches_stock_at_gigachat_shape() {
+        let down = grouped_q8_linear(192, 2560, 768);
+        let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
+        let weights = Array::from_slice(&[0.3125_f32; 8], &[8]);
+        let values = (0..8 * 768)
+            .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let hidden = bf16_array(&values, &[8, 1, 768]);
+        let expected_rows = down
+            .gather_mlx(&hidden, &ids, None, false)
+            .unwrap()
+            .reshape(&[8, 2560])
+            .unwrap();
+        let mut actual = down
+            .gather_m1_combine_outputs(&hidden, &ids, &weights, true)
+            .unwrap();
+        let actual_rows = actual.remove(1);
+        let actual_routed = actual.remove(0);
+        assert_grouped_close(&actual_rows, &expected_rows, 4.0);
+        let expected_routed = expected_rows
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .multiply(weights.try_index((.., NewAxis)).unwrap())
+            .unwrap()
+            .sum_axis(0, false)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        assert_grouped_close(&actual_routed, &expected_routed, 1.0);
     }
 
     #[test]
