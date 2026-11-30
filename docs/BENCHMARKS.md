@@ -673,6 +673,8 @@ Fixed64 end-to-end cohorts:
 
 The exact mean ratios are +2.4%/+4.7% at 128 and −14.2%/−2.8% at 512. B=2/512 contains a 10.55 s batched tail versus a 5.46 s median; it is retained. B=4/512 also has an 11.78 s isolated-serial tail. The 512 path is therefore not a promoted speedup.
 
+A separate 128-token fixed64 scenario shares the first 64 raw IDs and retains distinct seeded suffixes. With one warmup and two samples, mean isolated-serial/batched aggregate ratios are 1.03x at B=2 and 1.07x at B=4 (+2.6%/+7.2%), with all exact-output checks passing. This is `shared-prefix-no-prefix-cache`, not a cache-hit or reuse measurement, and its small preliminary sample is not merged into the distinct-prefix table. Raw reports are under `target/shared-ada3a33/`.
+
 One-token prefill cohorts:
 
 | Tokens | Batch | Serial mean, s | Batched mean, s | Batched aggregate prefill tok/s | Mean ratio | Median ratio |

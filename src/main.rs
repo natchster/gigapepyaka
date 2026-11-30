@@ -95,6 +95,9 @@ enum Command {
         /// Requests per batched cohort; values above 1 require --prompt-tokens and speculation off.
         #[arg(long, default_value_t = 1, value_parser = parse_parallel)]
         parallel: usize,
+        /// Initial raw token IDs shared by every local parallel request; must be less than --prompt-tokens.
+        #[arg(long, value_parser = parse_positive_usize)]
+        shared_prefix: Option<usize>,
         /// Save all samples, settings, hashes, and summaries as JSON.
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
@@ -262,6 +265,7 @@ fn main() -> Result<()> {
             samples,
             warmups,
             parallel,
+            shared_prefix,
             output,
             reasoning,
             max_tokens,
@@ -277,6 +281,7 @@ fn main() -> Result<()> {
             samples,
             warmups,
             parallel,
+            shared_prefix,
             output,
             reasoning,
             max_tokens,
@@ -644,6 +649,7 @@ mod tests {
             samples,
             warmups,
             parallel,
+            shared_prefix,
             reasoning,
             max_tokens,
             prefill_chunk_size,
@@ -657,6 +663,7 @@ mod tests {
         };
         assert_eq!((samples, warmups, max_tokens), (2, 1, 7));
         assert_eq!(parallel, 1);
+        assert_eq!(shared_prefix, None);
         assert!(!reasoning);
         assert_eq!(prefill_chunk_size, 128);
         assert_eq!(eos_token_id, u32::MAX);
@@ -703,10 +710,16 @@ mod tests {
             "64",
         ])
         .unwrap();
-        let Command::Bench { parallel, .. } = default.command else {
+        let Command::Bench {
+            parallel,
+            shared_prefix,
+            ..
+        } = default.command
+        else {
             unreachable!()
         };
         assert_eq!(parallel, 1);
+        assert_eq!(shared_prefix, None);
 
         for valid in ["1", "2", "4"] {
             let cli = Cli::try_parse_from([
@@ -772,6 +785,7 @@ mod tests {
                 samples: 1,
                 warmups: 0,
                 parallel,
+                shared_prefix: None,
                 output: None,
                 reasoning: false,
                 max_tokens: 4,
@@ -782,6 +796,59 @@ mod tests {
             };
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains("only --speculation off"), "{error}");
+        }
+    }
+
+    #[test]
+    fn local_benchmark_shared_prefix_cli_parsing() {
+        for parallel in ["2", "4"] {
+            let cli = Cli::try_parse_from([
+                "giga",
+                "bench",
+                "--model-dir",
+                "model",
+                "--prompt-tokens",
+                "64",
+                "--parallel",
+                parallel,
+                "--shared-prefix",
+                "32",
+            ])
+            .unwrap();
+            let Command::Bench {
+                parallel,
+                shared_prefix,
+                ..
+            } = cli.command
+            else {
+                unreachable!()
+            };
+            assert!(matches!(parallel, 2 | 4));
+            assert_eq!(shared_prefix, Some(32));
+        }
+
+        for invalid in [
+            "0",
+            "-1",
+            "not-a-number",
+            "999999999999999999999999999999999999",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "giga",
+                    "bench",
+                    "--model-dir",
+                    "model",
+                    "--prompt-tokens",
+                    "64",
+                    "--parallel",
+                    "2",
+                    "--shared-prefix",
+                    invalid,
+                ])
+                .is_err(),
+                "invalid shared prefix {invalid:?} must be rejected"
+            );
         }
     }
 

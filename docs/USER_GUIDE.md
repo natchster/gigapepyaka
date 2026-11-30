@@ -199,7 +199,22 @@ target/release/giga bench \
   --warmups 1
 ```
 
-Parallel local mode requires deterministic raw prompts and `--speculation off`; text prompts and NextN/DFlash are explicitly rejected. Seeds are derived with checked addition, producing distinct equal-length prefixes. Each warmup/sample runs isolated requests and one batched cohort in alternating ABBA order. Isolated end-to-end latencies also define the serial baseline. The report checks exact IDs and hashes per prompt, records worker TTFT/TPOT and per-request/aggregate output tok/s, and keeps MLX active/cache/peak memory cohort-global. Batched result-availability latency includes detokenization in stable request order; it is not a streamed completion timestamp. Aggregate cohort throughput is not a single-request latency or parity claim.
+Parallel local mode requires deterministic raw prompts and `--speculation off`; text prompts and NextN/DFlash are explicitly rejected. By default, seeds are derived with checked addition, producing distinct equal-length prefixes and full prompts. Each warmup/sample runs isolated requests and one batched cohort in alternating ABBA order. Isolated end-to-end latencies also define the serial baseline. The report checks exact IDs and hashes per prompt, records worker TTFT/TPOT and per-request/aggregate output tok/s, and keeps MLX active/cache/peak memory cohort-global. Batched result-availability latency includes detokenization in stable request order; it is not a streamed completion timestamp. Aggregate cohort throughput is not a single-request latency or parity claim.
+
+For a separate shared-prefix workload, add `--shared-prefix N` to `--parallel 2` or `--parallel 4`:
+
+```bash
+target/release/giga bench \
+  --model-dir "$MODEL" \
+  --prompt-tokens 128 \
+  --prompt-seed 0 \
+  --parallel 2 \
+  --shared-prefix 64 \
+  --max-tokens 64 \
+  --eos-token-id 4294967295
+```
+
+`N` must be positive and strictly less than `--prompt-tokens`; the option is rejected without local parallel mode. The benchmark first builds the normal checked distinct-seed prompts, then copies request 1's first `N` raw token IDs into every request. It verifies that all suffixes and complete prompts remain distinct. The isolated-serial/batched execution and exact-output oracle checks are unchanged. JSON settings record `shared_prefix` (`null` in the default distinct-prefix mode) and `cache_scenario`, using `shared-prefix-no-prefix-cache` or `distinct-prefix-no-prefix-cache`. There is no prefix cache: this scenario does not measure or claim cache hits or prefix reuse.
 
 ## Benchmark real HTTP requests
 

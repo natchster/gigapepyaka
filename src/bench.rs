@@ -33,6 +33,7 @@ pub struct LocalBenchmarkConfig {
     pub samples: usize,
     pub warmups: usize,
     pub parallel: usize,
+    pub shared_prefix: Option<usize>,
     pub output: Option<PathBuf>,
     pub reasoning: bool,
     pub max_tokens: usize,
@@ -46,6 +47,7 @@ impl LocalBenchmarkConfig {
     pub fn validate(&self) -> Result<()> {
         validate_sample_count(self.samples)?;
         validate_parallel_count(self.parallel)?;
+        validate_shared_prefix(self.parallel, self.prompt_tokens, self.shared_prefix)?;
         if self.parallel > 1 {
             if self.speculation != SpeculationMode::Off {
                 bail!(
@@ -478,6 +480,8 @@ struct LocalParallelSettings {
     #[serde(flatten)]
     common: BenchmarkSettings,
     parallel: usize,
+    shared_prefix: Option<usize>,
+    cache_scenario: &'static str,
     execution_order: &'static str,
     serial_wall_definition: &'static str,
     input_timing: &'static str,
@@ -706,6 +710,7 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
             .expect("validated parallel prompt length"),
         config.prompt_seed,
         config.parallel,
+        config.shared_prefix,
     )?;
     let load_start = Instant::now();
     let model = GigaChat4::load_with_speculation(
@@ -760,34 +765,7 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
         model_active_memory_bytes: model_memory.active_bytes,
         model_cache_memory_bytes: model_memory.cache_bytes,
         model_peak_memory_bytes: model_memory.peak_bytes,
-        settings: LocalParallelSettings {
-            common: BenchmarkSettings {
-                prompt: None,
-                prompt_tokens: config.prompt_tokens,
-                prompt_seed: Some(config.prompt_seed),
-                samples: config.samples,
-                warmups: config.warmups,
-                reasoning: config.reasoning,
-                max_tokens: config.max_tokens,
-                prefill_chunk_size: Some(config.prefill_chunk_size),
-                eos_token_id: Some(config.eos_token_id),
-                moe_backend: Some(
-                    match config.moe_backend {
-                        MoeBackend::Legacy => "legacy",
-                        MoeBackend::GatherQmm => "gather-qmm",
-                    }
-                    .to_owned(),
-                ),
-                speculation: Some(SpeculationMode::Off),
-            },
-            parallel: config.parallel,
-            execution_order: "ABBA over combined warmups and measured samples",
-            serial_wall_definition: "sum of independently observed one-request-alone end-to-end latencies, including detokenization",
-            input_timing: "raw deterministic prompts are built once before timing; template and tokenization seconds are zero; walls include BatchRequest preparation and detokenization",
-            end_to_end_definition: "isolated latency covers one request from preparation through its detokenization; batched latency covers the shared cohort start through each request's detokenization in stable request order after the batch returns",
-            memory_scope: "process-global MLX active/cache/peak after each cohort; peak is reset at cohort start; no per-request memory is reported",
-            requests: prompts,
-        },
+        settings: local_parallel_settings(&config, prompts),
         warmups,
         samples,
         summaries,
@@ -797,11 +775,54 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
     save_report(&report, config.output.as_deref())
 }
 
+fn local_parallel_settings(
+    config: &LocalBenchmarkConfig,
+    requests: Vec<LocalParallelPrompt>,
+) -> LocalParallelSettings {
+    LocalParallelSettings {
+        common: BenchmarkSettings {
+            prompt: None,
+            prompt_tokens: config.prompt_tokens,
+            prompt_seed: Some(config.prompt_seed),
+            samples: config.samples,
+            warmups: config.warmups,
+            reasoning: config.reasoning,
+            max_tokens: config.max_tokens,
+            prefill_chunk_size: Some(config.prefill_chunk_size),
+            eos_token_id: Some(config.eos_token_id),
+            moe_backend: Some(
+                match config.moe_backend {
+                    MoeBackend::Legacy => "legacy",
+                    MoeBackend::GatherQmm => "gather-qmm",
+                }
+                .to_owned(),
+            ),
+            speculation: Some(SpeculationMode::Off),
+        },
+        parallel: config.parallel,
+        shared_prefix: config.shared_prefix,
+        cache_scenario: if config.shared_prefix.is_some() {
+            "shared-prefix-no-prefix-cache"
+        } else {
+            "distinct-prefix-no-prefix-cache"
+        },
+        execution_order: "ABBA over combined warmups and measured samples",
+        serial_wall_definition: "sum of independently observed one-request-alone end-to-end latencies, including detokenization",
+        input_timing: "raw deterministic prompts are built once before timing; template and tokenization seconds are zero; walls include BatchRequest preparation and detokenization",
+        end_to_end_definition: "isolated latency covers one request from preparation through its detokenization; batched latency covers the shared cohort start through each request's detokenization in stable request order after the batch returns",
+        memory_scope: "process-global MLX active/cache/peak after each cohort; peak is reset at cohort start; no per-request memory is reported",
+        requests,
+    }
+}
+
 fn local_parallel_prompts(
     prompt_tokens: usize,
     prompt_seed: u64,
     parallel: usize,
+    shared_prefix: Option<usize>,
 ) -> Result<Vec<LocalParallelPrompt>> {
+    validate_parallel_count(parallel)?;
+    validate_shared_prefix(parallel, Some(prompt_tokens), shared_prefix)?;
     let mut prefixes = BTreeSet::new();
     let mut complete_prompts = BTreeSet::new();
     let mut prompts = Vec::with_capacity(parallel);
@@ -833,6 +854,31 @@ fn local_parallel_prompts(
             prompt_sha256: token_ids_sha256(&prompt_ids),
             prompt_ids,
         });
+    }
+    if let Some(shared_prefix) = shared_prefix {
+        let shared_ids = prompts[0].prompt_ids[..shared_prefix].to_vec();
+        let mut suffixes = BTreeSet::new();
+        let mut complete_prompts = BTreeSet::new();
+        for prompt in &mut prompts {
+            prompt.prompt_ids[..shared_prefix].copy_from_slice(&shared_ids);
+            if !suffixes.insert(prompt.prompt_ids[shared_prefix..].to_vec()) {
+                bail!(
+                    "parallel request {} has a duplicate deterministic prompt suffix; choose another --prompt-seed",
+                    prompt.request
+                );
+            }
+            if !complete_prompts.insert(prompt.prompt_ids.clone()) {
+                bail!(
+                    "parallel request {} has duplicate shared-prefix prompt IDs; choose another --prompt-seed",
+                    prompt.request
+                );
+            }
+            prompt.prompt_prefix_ids = prompt.prompt_ids
+                [..prompt.prompt_ids.len().min(LOCAL_PARALLEL_PREFIX_TOKENS)]
+                .to_vec();
+            prompt.prompt_prefix_sha256 = token_ids_sha256(&prompt.prompt_prefix_ids);
+            prompt.prompt_sha256 = token_ids_sha256(&prompt.prompt_ids);
+        }
     }
     Ok(prompts)
 }
@@ -1209,6 +1255,10 @@ fn local_parallel_repeatability(
 fn print_local_parallel_report(report: &LocalParallelBenchmarkReport) {
     println!("mode: {}", report.mode);
     println!("parallel requests: {}", report.settings.parallel);
+    println!("cache scenario: {}", report.settings.cache_scenario);
+    if let Some(shared_prefix) = report.settings.shared_prefix {
+        println!("shared prefix: {shared_prefix} raw token IDs");
+    }
     println!("execution order: {}", report.settings.execution_order);
     println!("serial wall: {}", report.settings.serial_wall_definition);
     println!("speculation: off");
@@ -2138,6 +2188,29 @@ fn validate_parallel_count(parallel: usize) -> Result<()> {
     Ok(())
 }
 
+fn validate_shared_prefix(
+    parallel: usize,
+    prompt_tokens: Option<usize>,
+    shared_prefix: Option<usize>,
+) -> Result<()> {
+    let Some(shared_prefix) = shared_prefix else {
+        return Ok(());
+    };
+    if parallel == 1 {
+        bail!("--shared-prefix requires --parallel 2 or 4");
+    }
+    if shared_prefix == 0 {
+        bail!("--shared-prefix must be greater than zero");
+    }
+    let Some(prompt_tokens) = prompt_tokens else {
+        bail!("--shared-prefix requires --prompt-tokens");
+    };
+    if shared_prefix >= prompt_tokens {
+        bail!("--shared-prefix must be strictly less than --prompt-tokens");
+    }
+    Ok(())
+}
+
 pub fn deterministic_prompt(tokens: usize, seed: u64) -> Vec<u32> {
     let mut state = seed;
     (0..tokens)
@@ -2267,6 +2340,7 @@ mod tests {
             samples: 1,
             warmups: 1,
             parallel,
+            shared_prefix: None,
             output: None,
             reasoning: false,
             max_tokens: 4,
@@ -2325,7 +2399,7 @@ mod tests {
         isolated_outputs: &[Vec<u32>],
         batched_outputs: &[Vec<u32>],
     ) -> (Vec<LocalParallelPrompt>, LocalParallelSample) {
-        let prompts = local_parallel_prompts(8, 10, isolated_outputs.len()).unwrap();
+        let prompts = local_parallel_prompts(8, 10, isolated_outputs.len(), None).unwrap();
         let isolated = isolated_outputs
             .iter()
             .zip(&prompts)
@@ -2412,7 +2486,7 @@ mod tests {
 
     #[test]
     fn local_parallel_prompts_have_distinct_seeds_prefixes_ids_and_hashes() {
-        let prompts = local_parallel_prompts(32, u64::MAX - 1, 2).unwrap();
+        let prompts = local_parallel_prompts(32, u64::MAX - 1, 2, None).unwrap();
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[0].seed, u64::MAX - 1);
         assert_eq!(prompts[1].seed, u64::MAX);
@@ -2432,7 +2506,89 @@ mod tests {
             deterministic_prompt(32, u64::MAX - 1)
         );
         assert_eq!(prompts[1].prompt_ids, deterministic_prompt(32, u64::MAX));
-        assert!(local_parallel_prompts(32, u64::MAX, 2).is_err());
+        assert!(local_parallel_prompts(32, u64::MAX, 2, None).is_err());
+    }
+
+    #[test]
+    fn local_parallel_shared_prefixes_preserve_distinct_seeded_suffixes() {
+        let prompts = local_parallel_prompts(32, 40, 4, Some(20)).unwrap();
+        let shared = &prompts[0].prompt_ids[..20];
+        for prompt in &prompts {
+            let original = deterministic_prompt(32, prompt.seed);
+            assert_eq!(&prompt.prompt_ids[..20], shared);
+            assert_eq!(&prompt.prompt_ids[20..], &original[20..]);
+            assert_eq!(prompt.prompt_prefix_ids, prompts[0].prompt_prefix_ids);
+            assert_eq!(
+                prompt.prompt_prefix_sha256,
+                token_ids_sha256(&prompt.prompt_prefix_ids)
+            );
+            assert_eq!(prompt.prompt_sha256, token_ids_sha256(&prompt.prompt_ids));
+        }
+        assert_eq!(prompts[0].prompt_ids, deterministic_prompt(32, 40));
+        assert_eq!(
+            prompts
+                .iter()
+                .map(|prompt| &prompt.prompt_ids[20..])
+                .collect::<BTreeSet<_>>()
+                .len(),
+            4
+        );
+        assert_eq!(
+            prompts
+                .iter()
+                .map(|prompt| &prompt.prompt_ids)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            4
+        );
+    }
+
+    #[test]
+    fn local_parallel_shared_prefix_validation_rejects_invalid_ranges_and_combinations() {
+        let mut config = test_local_config(2);
+        config.shared_prefix = Some(31);
+        assert!(config.validate().is_ok());
+        for invalid in [0, 32, 33, usize::MAX] {
+            config.shared_prefix = Some(invalid);
+            assert!(
+                config.validate().is_err(),
+                "shared prefix {invalid} must be rejected"
+            );
+        }
+        assert!(local_parallel_prompts(32, 0, 2, Some(32)).is_err());
+
+        let mut single = test_local_config(1);
+        single.shared_prefix = Some(1);
+        let error = single.validate().unwrap_err().to_string();
+        assert!(error.contains("requires --parallel 2 or 4"), "{error}");
+
+        let mut missing_length = test_local_config(2);
+        missing_length.prompt_tokens = None;
+        missing_length.shared_prefix = Some(1);
+        let error = missing_length.validate().unwrap_err().to_string();
+        assert!(error.contains("requires --prompt-tokens"), "{error}");
+    }
+
+    #[test]
+    fn local_parallel_settings_label_shared_and_distinct_no_cache_scenarios() {
+        let mut config = test_local_config(2);
+        config.shared_prefix = Some(20);
+        let prompts = local_parallel_prompts(32, config.prompt_seed, 2, Some(20)).unwrap();
+        let shared = serde_json::to_value(local_parallel_settings(&config, prompts)).unwrap();
+        assert_eq!(shared["shared_prefix"].as_u64(), Some(20));
+        assert_eq!(
+            shared["cache_scenario"].as_str(),
+            Some("shared-prefix-no-prefix-cache")
+        );
+
+        config.shared_prefix = None;
+        let prompts = local_parallel_prompts(32, config.prompt_seed, 2, None).unwrap();
+        let distinct = serde_json::to_value(local_parallel_settings(&config, prompts)).unwrap();
+        assert!(distinct["shared_prefix"].is_null());
+        assert_eq!(
+            distinct["cache_scenario"].as_str(),
+            Some("distinct-prefix-no-prefix-cache")
+        );
     }
 
     #[test]
@@ -2504,7 +2660,7 @@ mod tests {
 
     #[test]
     fn local_parallel_aggregation_uses_serial_sum_and_batched_wall() {
-        let prompts = local_parallel_prompts(12, 20, 2).unwrap();
+        let prompts = local_parallel_prompts(12, 20, 2, None).unwrap();
         let isolated = vec![
             test_local_request(&prompts[0], vec![1, 2], 0.25),
             test_local_request(&prompts[1], vec![3, 4, 5], 0.75),
