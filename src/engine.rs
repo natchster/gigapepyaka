@@ -85,11 +85,16 @@ impl DecoderLayer {
         Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
     }
 
-    fn forward_chunk(&self, x: &Array, state: &mut LayerState) -> Result<Array> {
+    fn forward_chunk(
+        &self,
+        x: &Array,
+        state: &mut LayerState,
+        prompt_tokens: usize,
+    ) -> Result<Array> {
         let normalized = self.input_layernorm.forward(x)?;
         let attention = match (&self.attention, state) {
             (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
-                attention.prefill_chunk(&normalized, state)?
+                attention.prefill_chunk(&normalized, state, prompt_tokens)?
             }
             (Attention::Mla(attention), LayerState::Mla(state)) => {
                 attention.prefill_chunk(&normalized, state)?
@@ -405,6 +410,7 @@ impl GigaChat4 {
         tokens: &[u32],
         state: &mut GenerationState,
         capture_features: bool,
+        prompt_tokens: usize,
     ) -> Result<(Array, Vec<Array>)> {
         if tokens.is_empty() {
             bail!("token chunk must contain at least one token ID");
@@ -419,7 +425,7 @@ impl GigaChat4 {
         let mut x = self.embeddings.take_axis(&index, 0)?;
         let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
         for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
-            x = layer.forward_chunk(&x, layer_state)?;
+            x = layer.forward_chunk(&x, layer_state, prompt_tokens)?;
             if capture_features && DFLASH_TARGET_LAYERS.contains(&index) {
                 features.push(x.clone());
             }
@@ -471,8 +477,12 @@ impl GigaChat4 {
         let mut previous_hidden = None;
         for range in chunk_ranges(prompt_ids.len(), chunk_size)? {
             let capture_features = matches!(draft_state.as_deref(), Some(DraftState::DFlash(_)));
-            let (hidden, features) =
-                self.forward_hidden_chunk(&prompt_ids[range.clone()], state, capture_features)?;
+            let (hidden, features) = self.forward_hidden_chunk(
+                &prompt_ids[range.clone()],
+                state,
+                capture_features,
+                prompt_ids.len(),
+            )?;
             evaluate_prefill_boundary(&hidden, state)?;
             match draft_state.as_deref_mut() {
                 Some(DraftState::NextN(draft_state)) => {

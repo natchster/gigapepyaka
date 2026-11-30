@@ -1,13 +1,13 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **530.8 warm prefill tok/s at 1K** and **43.5 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **530.2 warm prefill tok/s at 1K** and **43.5 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
 
 ## Current implementation facts
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
 - MoE prefill performs a second `argsort` to recover the inverse route permutation by default. An exact one-thread-per-slot Metal scatter is available through `GIGA_MOE_INVERSE=scatter`, but remains unpromoted after outlier-inclusive 1K full-prefill regression.
 - Ordinary MoE decode separates routing, three gathered projections, weighted reduction, and shared-expert addition by default. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression.
-- GDN prefill defaults to a fused but serial token recurrence. Its sliding-window construction creates a logical 64 MiB BF16 tensor at 1K per GDN layer before other temporaries. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains.
+- GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
 - MLA decode concatenates complete K/V/index histories on every token; prefill concatenates once per chunk.
 - Ordinary decode already has one-step-ahead asynchronous evaluation.
@@ -96,6 +96,8 @@ Replace the token-slice/stack loop with one depthwise causal-convolution kernel 
 ### QKVZ row layout
 
 Repack `in_proj_qkvz` rows once at load into `[mixed Q/K/V in convolution order, Z]`, applying the same permutation to packed weights, scales, and biases. Projection then splits once into mixed and Z, eliminating repeated Q/K/V split/concatenation. Row-independent output should remain bitwise-identical.
+
+Direct prefill convolution is implemented with total-prompt and chunk-length dispatch; QKVZ repacking is not implemented. Tests establish bitwise output/history parity at the real channel width, including nonzero prefixes and ragged partitions, and all real hashes match. The initial all-shape experiment reached 331.9/545.0/536.3/514.8 warm tok/s at 128/512/1K/2K, but cold 2K regressed from 217.6 to 204.7 tok/s. Direct fixed64 decode also regressed from 43.4 to 43.0 warm and 18.4 to 18.2 cold. The promoted dispatch therefore uses direct prefill only through 1024 total/chunk tokens, retains legacy decode and 2K, and provides `GIGA_GDN_CONV=legacy`; see `docs/BENCHMARKS.md` for the follow-up ABBA evidence.
 
 ## 6. Decode-specific grouped-Q8 MoE work
 
@@ -239,7 +241,7 @@ GigaChat prefill tok/s = 779.2 × 6.0833 / 6.73
                        = 704.3 tok/s
 ```
 
-This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 3.57 TFLOP/s for current GigaChat. Current GigaChat reaches 75.4% of this simple compute-normalized reference, compared with 68.1% of raw Qwen throughput.
+This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 3.57 TFLOP/s for current GigaChat. Current GigaChat reaches 75.3% of this simple compute-normalized reference, compared with 68.0% of raw Qwen throughput.
 
 Expert reuse differs substantially at 1K:
 
@@ -257,7 +259,7 @@ Two sensitivity scenarios:
 1. If GigaChat's average 42.67-row range is padded to 48 rows, routed work rises 12.5%. Since routed experts are 43.5% of active-linear work, the normalized result becomes approximately **668.0 tok/s** and **1.53 s TTFT**.
 2. Adding causal attention-score/value estimates moves the equal-compute result to approximately **734–742 tok/s**. GDN recurrence, elementwise work, dispatch, and kernel efficiency remain uncounted.
 
-A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. Reaching the band from 530.8 tok/s requires about 26–40% more throughput, versus about 47% for raw 779.2 parity.
+A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. Reaching the band from 530.2 tok/s requires about 26–40% more throughput, versus about 47% for raw 779.2 parity.
 
 ### Required validation
 

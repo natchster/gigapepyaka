@@ -9,6 +9,16 @@ use mlx_rs::{
 use crate::ops::{Linear, RMS_EPSILON, silu};
 
 pub const GDN_CONV_KERNEL_SIZE: i32 = 4;
+const DIRECT_CONVOLUTION_MAX_TOKENS: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConvolutionOperation {
+    Decode,
+    Prefill {
+        prompt_tokens: usize,
+        chunk_tokens: usize,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatedDeltaNetShape {
@@ -175,11 +185,20 @@ impl GatedDeltaNet {
         let z = qkvz.remove(0);
 
         let mixed = ops::concatenate(&[&q, &k, &v], 0)?;
-        let (conv, convolution_history) = convolution_step(
-            &state.convolution_history,
-            &mixed,
-            &self.weights.conv1d_weight,
-        )?;
+        let (conv, convolution_history) =
+            if use_direct_convolution(ConvolutionOperation::Decode, legacy_convolution_enabled()) {
+                direct_convolution_step(
+                    &state.convolution_history,
+                    &mixed,
+                    &self.weights.conv1d_weight,
+                )?
+            } else {
+                convolution_step(
+                    &state.convolution_history,
+                    &mixed,
+                    &self.weights.conv1d_weight,
+                )?
+            };
         let mut conv = conv.split_at_indices(
             &[
                 self.shape.num_key_heads * self.shape.head_dim,
@@ -228,7 +247,12 @@ impl GatedDeltaNet {
         Ok(output)
     }
 
-    pub fn prefill_chunk(&self, x: &Array, state: &mut GatedDeltaNetState) -> Result<Array> {
+    pub fn prefill_chunk(
+        &self,
+        x: &Array,
+        state: &mut GatedDeltaNetState,
+        prompt_tokens: usize,
+    ) -> Result<Array> {
         assert_eq!(x.ndim(), 2);
         assert_eq!(x.shape()[1], self.shape.hidden_size);
         assert_eq!(x.dtype(), Dtype::Bfloat16);
@@ -249,6 +273,7 @@ impl GatedDeltaNet {
 
         let tokens = x.shape()[0];
         assert!(tokens > 0, "prefill_chunk requires at least one token");
+        assert!(prompt_tokens >= tokens as usize);
         let qkvz = self.weights.in_proj_qkvz.forward(x)?.reshape(&[
             tokens,
             self.shape.num_key_heads,
@@ -272,11 +297,25 @@ impl GatedDeltaNet {
         let z = qkvz.remove(0);
 
         let mixed = ops::concatenate(&[&q, &k, &v], 1)?;
-        let (conv, convolution_history) = convolution_chunk(
-            &state.convolution_history,
-            &mixed,
-            &self.weights.conv1d_weight,
-        )?;
+        let (conv, convolution_history) = if use_direct_convolution(
+            ConvolutionOperation::Prefill {
+                prompt_tokens,
+                chunk_tokens: tokens as usize,
+            },
+            legacy_convolution_enabled(),
+        ) {
+            direct_convolution_chunk(
+                &state.convolution_history,
+                &mixed,
+                &self.weights.conv1d_weight,
+            )?
+        } else {
+            convolution_chunk(
+                &state.convolution_history,
+                &mixed,
+                &self.weights.conv1d_weight,
+            )?
+        };
         let mut conv = conv.split_at_indices(
             &[
                 self.shape.num_key_heads * self.shape.head_dim,
@@ -389,6 +428,25 @@ fn assert_linear_shape(name: &str, linear: &Linear, outputs: i32, inputs: i32) {
     assert_eq!(actual, [outputs, inputs], "invalid shape for {name}");
 }
 
+fn legacy_convolution_enabled() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("legacy"))
+}
+
+fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool {
+    match operation {
+        ConvolutionOperation::Decode => false,
+        ConvolutionOperation::Prefill {
+            prompt_tokens,
+            chunk_tokens,
+        } => {
+            !legacy
+                && prompt_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
+                && chunk_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
+        }
+    }
+}
+
 fn convolution_step(
     history: &Array,
     mixed: &Array,
@@ -425,6 +483,142 @@ fn convolution_chunk(
             .sum_axis(1, false)?,
     )?;
     let history = buffer.try_index(tokens..)?;
+    Ok((conv, history))
+}
+
+fn direct_convolution_step(
+    history: &Array,
+    mixed: &Array,
+    conv1d_weight: &Array,
+) -> Result<(Array, Array)> {
+    let channels = mixed.shape()[0];
+    assert_eq!(history.shape(), [GDN_CONV_KERNEL_SIZE - 1, channels]);
+    assert_eq!(mixed.dtype(), Dtype::Bfloat16);
+    assert_eq!(history.dtype(), Dtype::Bfloat16);
+    assert_eq!(conv1d_weight.shape(), [channels, 1, GDN_CONV_KERNEL_SIZE]);
+    assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
+    let kernel = MetalKernel::new(
+        "giga_gdn_direct_convolution_step",
+        &["history_in", "mixed", "weight"],
+        &["conv", "history_out"],
+        r#"
+#pragma METAL fp math_mode(safe)
+const uint channel = thread_position_in_grid.x;
+const int channels = mixed_shape[0];
+bfloat x = bfloat(0.0f);
+for (int tap = 0; tap < 4; ++tap) {
+    bfloat value = tap < 3
+        ? history_in[tap * channels + channel]
+        : mixed[channel];
+    bfloat product = value * weight[channel * 4 + tap];
+    x = product + x;
+}
+bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+bfloat sigmoid = x < 0 ? y : bfloat(1.0f) - y;
+conv[channel] = x * sigmoid;
+history_out[channel] = history_in[channels + channel];
+history_out[channels + channel] = history_in[2 * channels + channel];
+history_out[2 * channels + channel] = mixed[channel];
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: each channel owns one convolution result and three disjoint history elements.
+        kernel.apply(
+            &[history, mixed, conv1d_weight],
+            &[
+                MetalKernelOutput {
+                    shape: vec![channels],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![GDN_CONV_KERNEL_SIZE - 1, channels],
+                    dtype: Dtype::Bfloat16,
+                },
+            ],
+            (channels, 1, 1),
+            (channels.min(32), 1, 1),
+            Default::default(),
+        )?
+    };
+    let history = outputs.remove(1);
+    let conv = outputs.remove(0);
+    Ok((conv, history))
+}
+
+fn direct_convolution_chunk(
+    history: &Array,
+    mixed: &Array,
+    conv1d_weight: &Array,
+) -> Result<(Array, Array)> {
+    let tokens = mixed.shape()[0];
+    let channels = mixed.shape()[1];
+    assert!(tokens > 0);
+    assert_eq!(history.shape(), [GDN_CONV_KERNEL_SIZE - 1, channels]);
+    assert_eq!(mixed.dtype(), Dtype::Bfloat16);
+    assert_eq!(history.dtype(), Dtype::Bfloat16);
+    assert_eq!(conv1d_weight.shape(), [channels, 1, GDN_CONV_KERNEL_SIZE]);
+    assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
+    let kernel = MetalKernel::new(
+        "giga_gdn_direct_convolution_chunk",
+        &["history_in", "mixed", "weight"],
+        &["conv", "history_out"],
+        r#"
+#pragma METAL fp math_mode(safe)
+const uint channel = thread_position_in_grid.x;
+const int token = thread_position_in_grid.y;
+const int tokens = mixed_shape[0];
+const int channels = mixed_shape[1];
+bfloat x = bfloat(0.0f);
+for (int tap = 0; tap < 4; ++tap) {
+    int source = token + tap;
+    bfloat value = source < 3
+        ? history_in[source * channels + channel]
+        : mixed[(source - 3) * channels + channel];
+    bfloat product = value * weight[channel * 4 + tap];
+    x = product + x;
+}
+bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+bfloat sigmoid = x < 0 ? y : bfloat(1.0f) - y;
+conv[token * channels + channel] = x * sigmoid;
+if (token == tokens - 1) {
+    for (int row = 0; row < 3; ++row) {
+        int source = tokens + row;
+        history_out[row * channels + channel] = source < 3
+            ? history_in[source * channels + channel]
+            : mixed[(source - 3) * channels + channel];
+    }
+}
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: output elements are disjoint; only the last token writes each history element.
+        kernel.apply(
+            &[history, mixed, conv1d_weight],
+            &[
+                MetalKernelOutput {
+                    shape: vec![tokens, channels],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![GDN_CONV_KERNEL_SIZE - 1, channels],
+                    dtype: Dtype::Bfloat16,
+                },
+            ],
+            (channels, tokens, 1),
+            (channels.min(32), 1, 1),
+            Default::default(),
+        )?
+    };
+    let history = outputs.remove(1);
+    let conv = outputs.remove(0);
     Ok((conv, history))
 }
 
@@ -1036,6 +1230,19 @@ mod tests {
         }
     }
 
+    fn diverse_values(len: usize, mut state: u64) -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_add(0x9e3779b97f4a7c15);
+                let mut value = state;
+                value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+                value ^= value >> 31;
+                round_bf16((value >> 40) as f32 * (16.0 / 16_777_216.0) - 8.0)
+            })
+            .collect()
+    }
+
     fn values(len: usize, stride: usize, offset: usize, scale: f32) -> Vec<f32> {
         (0..len)
             .map(|index| round_bf16(((index * stride + offset) % 17) as f32 * scale - 8.0 * scale))
@@ -1288,6 +1495,261 @@ mod tests {
             next.to_vec_cast::<f32>().unwrap(),
             [5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
         );
+    }
+
+    #[test]
+    fn direct_convolution_dispatch_excludes_decode_long_prompts_and_legacy_fallback() {
+        for legacy in [false, true] {
+            assert!(!use_direct_convolution(
+                ConvolutionOperation::Decode,
+                legacy
+            ));
+        }
+
+        for (prompt_tokens, chunk_tokens) in [
+            (1, 1),
+            (19, 19),
+            (128, 128),
+            (512, 512),
+            (1024, 512),
+            (1024, 1024),
+        ] {
+            assert!(
+                use_direct_convolution(
+                    ConvolutionOperation::Prefill {
+                        prompt_tokens,
+                        chunk_tokens,
+                    },
+                    false,
+                ),
+                "prompt {prompt_tokens}, chunk {chunk_tokens}"
+            );
+            assert!(
+                !use_direct_convolution(
+                    ConvolutionOperation::Prefill {
+                        prompt_tokens,
+                        chunk_tokens,
+                    },
+                    true,
+                ),
+                "legacy fallback at prompt {prompt_tokens}, chunk {chunk_tokens}"
+            );
+        }
+
+        for (prompt_tokens, chunk_tokens) in [
+            (1025, 1),
+            (1025, 1024),
+            (2048, 512),
+            (2048, 1024),
+            (2048, 2048),
+            (4096, 128),
+            (1024, 1025),
+        ] {
+            assert!(
+                !use_direct_convolution(
+                    ConvolutionOperation::Prefill {
+                        prompt_tokens,
+                        chunk_tokens,
+                    },
+                    false,
+                ),
+                "prompt {prompt_tokens}, chunk {chunk_tokens}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_convolution_step_matches_fallback_history_and_output_exactly() {
+        let channels = 64_i32;
+        let history = bf16_array(&values(3 * channels as usize, 7, 3, 0.5), &[3, channels]);
+        let weights = bf16_array(
+            &values(channels as usize * 4, 11, 5, 0.25),
+            &[channels, 1, 4],
+        );
+        let mut expected_history = history.clone();
+        let mut actual_history = history;
+
+        for step in 0..6 {
+            let mixed = bf16_array(
+                &values(channels as usize, 3 + step, 2 * step + 1, 0.75),
+                &[channels],
+            );
+            let (expected_conv, next_expected) =
+                convolution_step(&expected_history, &mixed, &weights).unwrap();
+            let (actual_conv, next_actual) =
+                direct_convolution_step(&actual_history, &mixed, &weights).unwrap();
+
+            assert_eq!(actual_conv.dtype(), Dtype::Bfloat16);
+            assert_eq!(next_actual.dtype(), Dtype::Bfloat16);
+            assert_eq!(
+                actual_conv.to_vec_cast::<f32>().unwrap(),
+                expected_conv.to_vec_cast::<f32>().unwrap(),
+                "convolution output at step {step}"
+            );
+            assert_eq!(
+                next_actual.to_vec_cast::<f32>().unwrap(),
+                next_expected.to_vec_cast::<f32>().unwrap(),
+                "next history at step {step}"
+            );
+            assert!(
+                actual_conv
+                    .to_vec_cast::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
+            assert!(
+                next_actual
+                    .to_vec_cast::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
+            expected_history = next_expected;
+            actual_history = next_actual;
+        }
+    }
+
+    #[test]
+    fn direct_convolution_chunk_matches_fallback_at_boundaries_and_ragged_lengths() {
+        let channels = 64_i32;
+        let history = bf16_array(&values(3 * channels as usize, 7, 3, 0.5), &[3, channels]);
+        assert!(
+            history
+                .to_vec_cast::<f32>()
+                .unwrap()
+                .iter()
+                .any(|value| *value != 0.0)
+        );
+        let weights = bf16_array(
+            &values(channels as usize * 4, 11, 5, 0.25),
+            &[channels, 1, 4],
+        );
+
+        for tokens in [1, 2, 3, 4, 5, 7, 8, 9, 17] {
+            let mixed = bf16_array(
+                &values(tokens as usize * channels as usize, 5, 1, 0.5),
+                &[tokens, channels],
+            );
+            let (expected_conv, expected_history) =
+                convolution_chunk(&history, &mixed, &weights).unwrap();
+            let (actual_conv, actual_history) =
+                direct_convolution_chunk(&history, &mixed, &weights).unwrap();
+
+            assert_eq!(actual_conv.shape(), [tokens, channels]);
+            assert_eq!(actual_history.shape(), [3, channels]);
+            assert_eq!(actual_conv.dtype(), Dtype::Bfloat16);
+            assert_eq!(actual_history.dtype(), Dtype::Bfloat16);
+            assert_eq!(
+                actual_conv.to_vec_cast::<f32>().unwrap(),
+                expected_conv.to_vec_cast::<f32>().unwrap(),
+                "convolution output for {tokens} tokens"
+            );
+            assert_eq!(
+                actual_history.to_vec_cast::<f32>().unwrap(),
+                expected_history.to_vec_cast::<f32>().unwrap(),
+                "history for {tokens} tokens"
+            );
+            assert!(
+                actual_conv
+                    .to_vec_cast::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
+            assert!(
+                actual_history
+                    .to_vec_cast::<f32>()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value.is_finite())
+            );
+        }
+    }
+
+    #[test]
+    fn direct_convolution_matches_fallback_with_diverse_gigachat_width_values() {
+        let channels = GatedDeltaNetShape::GIGACHAT4.mixed_size();
+        let history = bf16_array(&diverse_values(3 * channels as usize, 1), &[3, channels]);
+        let weights = bf16_array(&diverse_values(channels as usize * 4, 2), &[channels, 1, 4]);
+        let mixed = bf16_array(&diverse_values(channels as usize, 3), &[channels]);
+        let (expected_conv, expected_history) =
+            convolution_step(&history, &mixed, &weights).unwrap();
+        let (actual_conv, actual_history) =
+            direct_convolution_step(&history, &mixed, &weights).unwrap();
+        let expected = expected_conv.to_vec_cast::<f32>().unwrap();
+        let actual = actual_conv.to_vec_cast::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "decode output element {index}");
+        }
+        assert_eq!(
+            actual_history.to_vec_cast::<f32>().unwrap(),
+            expected_history.to_vec_cast::<f32>().unwrap()
+        );
+
+        for tokens in [1, 2, 3, 19] {
+            let mixed = bf16_array(
+                &diverse_values(tokens as usize * channels as usize, tokens as u64 + 4),
+                &[tokens, channels],
+            );
+            let (expected_conv, expected_history) =
+                convolution_chunk(&history, &mixed, &weights).unwrap();
+            let (actual_conv, actual_history) =
+                direct_convolution_chunk(&history, &mixed, &weights).unwrap();
+            let expected = expected_conv.to_vec_cast::<f32>().unwrap();
+            let actual = actual_conv.to_vec_cast::<f32>().unwrap();
+            for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(actual, expected, "prefill length {tokens}, element {index}");
+            }
+            assert_eq!(
+                actual_history.to_vec_cast::<f32>().unwrap(),
+                expected_history.to_vec_cast::<f32>().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_convolution_matches_fallback_across_outer_chunk_partitions() {
+        let channels = 32_i32;
+        let tokens = 19_i32;
+        let history = bf16_array(&values(3 * channels as usize, 7, 3, 0.5), &[3, channels]);
+        let weights = bf16_array(
+            &values(channels as usize * 4, 11, 5, 0.25),
+            &[channels, 1, 4],
+        );
+        let mixed = bf16_array(
+            &values(tokens as usize * channels as usize, 5, 1, 0.5),
+            &[tokens, channels],
+        );
+        let (expected_conv, expected_history) =
+            convolution_chunk(&history, &mixed, &weights).unwrap();
+
+        for partition in [&[19_i32][..], &[8, 8, 3][..], &[1, 7, 9, 2][..]] {
+            let mut state = history.clone();
+            let mut outputs = Vec::new();
+            let mut offset = 0;
+            for &length in partition {
+                let (output, next) = direct_convolution_chunk(
+                    &state,
+                    &mixed.try_index((offset..offset + length, ..)).unwrap(),
+                    &weights,
+                )
+                .unwrap();
+                outputs.push(output);
+                state = next;
+                offset += length;
+            }
+            assert_eq!(offset, tokens);
+            let actual = ops::concatenate(&outputs.iter().collect::<Vec<_>>(), 0).unwrap();
+            assert_eq!(
+                actual.to_vec_cast::<f32>().unwrap(),
+                expected_conv.to_vec_cast::<f32>().unwrap()
+            );
+            assert_eq!(
+                state.to_vec_cast::<f32>().unwrap(),
+                expected_history.to_vec_cast::<f32>().unwrap()
+            );
+        }
     }
 
     #[test]
@@ -1865,7 +2327,9 @@ mod tests {
             &tokens[..chunk_len].concat(),
             &[chunk_len as i32, shape.hidden_size],
         );
-        let actual_output = layer.prefill_chunk(&input, &mut actual_state).unwrap();
+        let actual_output = layer
+            .prefill_chunk(&input, &mut actual_state, chunk_len)
+            .unwrap();
 
         assert_eq!(actual_output.dtype(), Dtype::Bfloat16);
         assert_eq!(actual_output.shape(), [chunk_len as i32, shape.hidden_size]);

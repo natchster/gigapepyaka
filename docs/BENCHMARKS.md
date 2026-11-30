@@ -15,13 +15,13 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation: working tree based on clean, pushed `9d00082`, with vectorized BK=64 and per-expert static 32/48/64-row grouped-Q8 loops. The inference path is unchanged; the working tree adds benchmark-only memory and median reporting. The 512 warm row retains two warmups and five samples, and the reported 1K warm row retains three warmups and seven samples. The 128 row retains the established `50067b4` result because it remains on stock MLX. The new 2048 warm row pools 25 samples from five fresh processes, each with two warmups and five samples; all outliers are included. New cold rows are separate processes with one sample and no warmup. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation: working tree based on clean, pushed `aee2310`, with vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. Decode and longer prompts retain the original convolution. The 128/512/1K rows pool the two identical-direct-kernel ABBA rounds below: 20 warm samples and four fresh-process cold samples per size. The unchanged 2048 warm row retains 25 samples from five fresh processes, each with two warmups and five samples. All outliers are included. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.39 | 326.1 | 0.39 | 4.03 | 31.8 | 4.03 |
-| 512 | 0.96 | 532.8 | 0.96 | 5.05 | 101.3 | 5.05 |
-| 1024 | 1.93 | 530.8 | 1.93 | 5.47 | 187.3 | 5.47 |
+| 128 | 0.39 | 332.0 | 0.39 | 3.90 | 32.8 | 3.90 |
+| 512 | 0.95 | 541.8 | 0.95 | 4.46 | 114.8 | 4.46 |
+| 1024 | 1.94 | 530.2 | 1.94 | 4.87 | 210.5 | 4.87 |
 | 2048 | 4.91 | 454.2 | 4.91 | 9.97 | 205.5 | 9.97 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
@@ -35,9 +35,105 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-The reported 512 warm TTFT range is 0.95–1.00 s; the reported 1K range is 1.90–2.01 s. A preceding final-default 1K series with two warmups and five samples measured 3.62 s mean TTFT over 1.93–5.99 s (346.6 tok/s). Its outliers are retained here rather than deleted. The clean seven-sample series is corroborated by the same-process ABBA comparison below, not selected as an isolated best-of result.
+The pooled direct-path warm TTFT ranges are 0.38–0.39 s at 128, 0.93–1.08 s at 512, and 1.77–2.35 s at 1K; cold ranges are 3.80–3.98, 4.31–4.59, and 4.69–5.05 s. The 512 warm range retains a 1.08 s outlier, and the 1K warm range retains a 2.35 s outlier from the final dispatch round. The fresh ABBA tables below remain separate from these pooled core values so every contributing sample and process count is visible. The 2K path and its established distribution are unchanged.
 
-Both fresh 128 warm series were noisier than the unchanged-path control: five-sample means were 0.41 s (315.8 tok/s; range 0.39–0.42 s) and 0.63 s (276.8 tok/s; range 0.39–1.57 s). Their ordinary samples reached the established range, but the means do not replace the `50067b4` core result. The new 128 cold sample was 4.57 s (28.0 tok/s), also without a kernel-path change. New cold 512/1024 TTFT includes the new kernels' first-touch/JIT and is slower than the previous cold core rows; this regression is reported rather than hidden. The earlier `50067b4` 1K repetition also contained a 2.89 s outlier.
+## Direct GDN convolution experiment
+
+A working tree based on clean, pushed `aee2310` adds `GIGA_GDN_CONV=direct`. Decode uses one Metal kernel for the implicit history append, four BF16 products with per-tap BF16 accumulation, stabilized BF16 SiLU, and the next `[3,channels]` history. Prefill uses one depthwise causal-convolution kernel over `[tokens,channels]`, reading history and earlier in-chunk values directly and writing the final three history rows in its epilogue. It does not construct the token-slice/window stack. Unset, `legacy`, or any other value retains the exact original convolution path. QKVZ projection rows and recurrent/attention state layouts are unchanged.
+
+Focused tests compare direct output and history bitwise with the fallback across sequential decode, nonzero prefixes, lengths 1/2/3/4/5/7/8/9/17, and outer partitions 19, 8+8+3, and 1+7+9+2. Diverse SplitMix64 values at the real 8,192-channel width cover decode and 1/2/3/19-token prefill, guarding the BF16 accumulation and sigmoid rounding points. Outputs/history are finite. The full GDN suite also passes with direct mode forced. The real seven-token IDs and all established 128/512/1024/2048 one-token hashes match; every fixed64 warmup/sample retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
+
+Timing used the saved clean `aee2310` executable as control and the final candidate with `GIGA_GDN_CONV=direct`, deterministic SplitMix64 seed-zero IDs, grouped QMM, 1024-token outer chunks, one output token, EOS disabled, and speculation off. The reference M4 Pro/64 GB ran macOS 27.0 on AC power with `powermode=2`; no concurrent GPU benchmark ran, and thermal state was not independently logged. Warm arms used sequential ABBA processes, two warmups and five measured samples per process, for ten samples per arm. Cold arms were fresh processes with no warmup and one sample, twice per arm. All outliers are included. TTFT and throughput means are computed over per-sample values.
+
+| Prompt tokens | Control/direct warm TTFT, s | Control/direct warm tok/s | Control warm TTFT range, s | Direct warm TTFT range, s |
+|---:|---:|---:|---:|---:|
+| 128 | 0.39 / 0.39 | 329.2 / 331.9 | 0.39–0.39 | 0.38–0.39 |
+| 512 | 0.95 / 0.94 | 537.4 / 545.0 | 0.94–0.99 | 0.93–0.99 |
+| 1024 | 2.12 / 1.92 | 499.1 / 536.3 | 1.89–3.50 | 1.77–2.11 |
+| 2048 | 4.47 / 3.98 | 486.7 / 514.8 | 3.83–8.78 | 3.84–4.06 |
+
+The warm 1K control mean retains a 3.50 s outlier, and warm 2K retains an 8.78 s outlier. The two direct 2K process means are 513.5 and 516.2 tok/s; controls are 453.5 and 519.9. Thus the candidate is stable in that series, but the pooled control comparison is outlier-sensitive and does not replace the established core distribution.
+
+| Prompt tokens | Control/direct cold TTFT, s | Control/direct cold tok/s | Control cold TTFT range, s | Direct cold TTFT range, s |
+|---:|---:|---:|---:|---:|
+| 128 | 3.96 / 3.87 | 32.3 / 33.1 | 3.92–4.01 | 3.80–3.94 |
+| 512 | 4.50 / 4.35 | 113.8 / 117.7 | 4.46–4.54 | 4.31–4.39 |
+| 1024 | 4.97 / 4.80 | 205.9 / 213.6 | 4.93–5.01 | 4.69–4.90 |
+| 2048 | 9.41 / 10.02 | 217.6 / 204.7 | 9.32–9.51 | 9.60–10.45 |
+
+Cold 2K regresses in both ABBA pairs: direct process rates are 196.0 and 213.4 tok/s against controls of 215.3 and 219.9. This is a repeatable first-touch regression despite the warm gains.
+
+Warm active/cache/peak MLX memory means were:
+
+| Prompt tokens | Control active/cache/peak, GiB | Direct active/cache/peak, GiB |
+|---:|---:|---:|
+| 128 | 37.30 / 1.25 / 37.57 | 37.30 / 1.18 / 37.52 |
+| 512 | 37.29 / 2.05 / 38.27 | 37.29 / 1.82 / 37.98 |
+| 1024 | 37.29 / 2.70 / 38.68 | 37.29 / 2.44 / 38.42 |
+| 2048 | 37.29 / 3.29 / 39.01 | 37.29 / 3.01 / 38.68 |
+
+The fixed64 text fixture used the same ABBA process counts, with 64 output tokens and EOS disabled. Warm and cold results were:
+
+| Fixed64 metric | Warm control | Warm direct | Cold control | Cold direct |
+|---|---:|---:|---:|---:|
+| Decode tok/s | 43.4 | 43.0 | 18.4 | 18.2 |
+| TPOT, ms | 23.06 | 23.26 | 54.27 | 55.07 |
+| TTFT, s | 0.10 | 0.10 | 4.19 | 4.19 |
+| Round trip, s | 1.55 | 1.57 | 7.61 | 7.66 |
+| Round-trip output tok/s | 41.2 | 40.8 | 8.4 | 8.4 |
+| Peak MLX memory, GiB | 37.39 | 37.38 | 37.38 | 37.38 |
+
+Direct decode regresses by 0.8% warm and 1.5% cold. The initial candidate was numerically exact on the tested fixtures and reduced warm allocator cache/peak, but the repeatable cold 2K prefill and fixed64 decode regressions blocked all-shape promotion. The shape-limited follow-up below removes direct decode and 2K prefill from dispatch while retaining the original prefill fallback.
+
+## Shape-limited direct GDN prefill promotion
+
+The follow-up working tree retains the direct depthwise prefill kernel but removes direct convolution from ordinary decode dispatch. Direct prefill is the default only when both total prompt length and current chunk length are at most 1024 tokens. Thus a 2K prompt remains on the original path even when divided into two 1024-token chunks. `GIGA_GDN_CONV=legacy` forces the original prefill implementation; unset, `direct`, and other values select the shape-limited default. Total prompt length is passed through the engine's chunk loop so the decision cannot change between chunks of one request.
+
+A pure dispatch test covers decode under both fallback settings, 19/128/512/1024-token prompts, partitioned 1K prefill, the 1024/1025 boundary, 2K with 512/1024/2048-token chunks, a longer prompt with small chunks, an over-limit chunk, and the legacy fallback at every selected shape. The earlier bitwise direct-versus-fallback output/history tests remain. Both default and forced-legacy GDN suites pass, as do the full release suite and real seven-token acceptance fixture.
+
+The final timing comparison uses the same saved clean `aee2310` control and the shape-limited candidate with defaults, deterministic SplitMix64 seed-zero IDs, grouped QMM, 1024-token outer chunks, one output token, EOS disabled, and speculation off. The reference M4 Pro/64 GB ran macOS 27.0 on AC power with `powermode=2`; no concurrent GPU benchmark ran, and thermal state was not independently logged. Warm arms used sequential ABBA processes, two warmups and five measured samples per process, for ten samples per arm. Cold arms were fresh processes with no warmup and one sample, twice per arm. All outliers are included. TTFT and throughput means are computed over per-sample values. Raw reports are under `target/gdn-conv-dispatch-aee2310/`.
+
+Every warmup and measured sample retained the established 128/512/1024/2048 hashes. The real acceptance IDs remain `[9375,10383,2356,3712,783,21900,16]`.
+
+| Prompt tokens | Control/candidate warm TTFT, s | Control/candidate warm tok/s | Control warm TTFT range, s | Candidate warm TTFT range, s |
+|---:|---:|---:|---:|---:|
+| 128 | 0.39 / 0.39 | 329.1 / 332.2 | 0.39–0.40 | 0.38–0.39 |
+| 512 | 0.95 / 0.95 | 537.8 / 538.6 | 0.94–0.98 | 0.93–1.08 |
+| 1024 | 1.94 / 1.97 | 527.7 / 524.0 | 1.89–2.02 | 1.79–2.35 |
+| 2048 | 4.11 / 3.94 | 500.6 / 520.3 | 3.85–4.93 | 3.82–4.05 |
+
+The final 512 candidate mean retains its 1.08 s outlier; its median TTFT is 0.93 s versus 0.95 s for control. The final 1K candidate mean retains its 2.35 s outlier; median TTFT is 1.90 s versus 1.93 s, while median per-sample throughput is 538.8 versus 529.5 tok/s. At 2K both arms dispatch the original convolution and have identical displayed memory. Their warm difference is therefore run variability, not evidence of a new 2K kernel benefit, and does not replace the established 25-sample core distribution.
+
+| Prompt tokens | Control/candidate cold TTFT, s | Control/candidate cold tok/s | Control cold TTFT range, s | Candidate cold TTFT range, s |
+|---:|---:|---:|---:|---:|
+| 128 | 4.02 / 3.93 | 31.9 / 32.6 | 3.99–4.05 | 3.88–3.98 |
+| 512 | 4.23 / 4.57 | 121.0 / 112.0 | 4.22–4.24 | 4.55–4.59 |
+| 1024 | 4.86 / 4.94 | 210.6 / 207.3 | 4.82–4.91 | 4.83–5.05 |
+| 2048 | 9.67 / 9.57 | 211.8 / 214.1 | 9.58–9.76 | 9.45–9.69 |
+
+The final cold 512 candidate is slower, reversing the initial experiment's small positive cold 512 mean; the final cold 1K mean is also slightly lower. These two-sample movements are retained rather than hidden or presented as repeatable kernel regressions. The current 128/512/1K core rows pool both identical-direct-kernel rounds for 20 warm and four cold samples per size, producing 332.0/541.8/530.2 warm tok/s and 32.8/114.8/210.5 cold tok/s. The initial round used no decode step for these one-output-token benchmarks, so its direct prefill work is identical to the promoted dispatch.
+
+Warm active/cache/peak MLX memory means were:
+
+| Prompt tokens | Control active/cache/peak, GiB | Candidate active/cache/peak, GiB |
+|---:|---:|---:|
+| 128 | 37.30 / 1.25 / 37.57 | 37.30 / 1.18 / 37.52 |
+| 512 | 37.29 / 2.05 / 38.27 | 37.29 / 1.81 / 37.98 |
+| 1024 | 37.29 / 2.70 / 38.68 | 37.29 / 2.44 / 38.42 |
+| 2048 | 37.29 / 3.29 / 39.01 | 37.29 / 3.29 / 39.01 |
+
+The fixed64 text fixture used the same ABBA process counts, 19 input tokens, 64 output tokens, and EOS disabled. Its candidate performs direct short-prefill convolution but legacy decode throughout. Every warmup/sample retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
+
+| Fixed64 metric | Warm control | Warm candidate | Cold control | Cold candidate |
+|---|---:|---:|---:|---:|
+| Decode tok/s | 43.4 | 43.4 | 19.0 | 18.7 |
+| TPOT, ms | 23.04 | 23.05 | 52.62 | 53.62 |
+| TTFT, s | 0.10 | 0.10 | 4.16 | 4.27 |
+| Round trip, s | 1.55 | 1.55 | 7.47 | 7.65 |
+| Round-trip output tok/s | 41.2 | 41.2 | 8.6 | 8.4 |
+| Peak MLX memory, GiB | 37.39 | 37.38 | 37.38 | 37.38 |
+
+Warm decode differs by less than 0.1% between arms and round-trip means are identical at displayed precision; the earlier direct-decode regression is gone. Two cold processes per arm retain lower candidate decode/round-trip means, but both arms use the same legacy decode and this small distribution does not establish a code-path regression. The established 43.5 decode and 41.3 round-trip tok/s core values remain unchanged. Direct prefill is promoted only through 1024 total/chunk tokens; decode and 2K stay legacy, and `GIGA_GDN_CONV=legacy` preserves the original prefill fallback.
 
 ## Compiled M=1 MoE decode experiment
 
@@ -109,7 +205,7 @@ All runs below used deterministic SplitMix64 seed-zero IDs, one output token, EO
 | 1024 | 20 | 2.13 | 1.92 | 1.81–4.65 | 503.2 | 532.2 | 2.13 | 30.3% |
 | 2048 | 25 | 4.91 | 4.05 | 3.84–9.44 | 454.2 | 505.2 | 4.91 | 36.2% |
 
-The fresh 128 distribution corroborates the established 326.1 tok/s core result. At 1K, the fresh median of 532.2 tok/s corroborates 530.8, while the outlier-inclusive mean rate is lower. At 2048, token count divided by pooled mean TTFT is 416.8 tok/s; the table instead follows the benchmark's arithmetic mean of per-run rates. Every warmup and measured sample retained the corresponding hash. The large warm outliers are not hidden or relabeled as JIT: they occur after warmups and their cause is not established by these measurements.
+The fresh 128 distribution corroborates the then-established 326.1 tok/s core result. At 1K, the fresh median of 532.2 tok/s corroborates the then-current 530.8, while the outlier-inclusive mean rate is lower. At 2048, token count divided by pooled mean TTFT is 416.8 tok/s; the table instead follows the benchmark's arithmetic mean of per-run rates. Every warmup and measured sample retained the corresponding hash. The large warm outliers are not hidden or relabeled as JIT: they occur after warmups and their cause is not established by these measurements.
 
 Separate cold processes, without warmups, produced:
 
@@ -325,7 +421,7 @@ The isolated interleaved kernel benchmark used 8192 sorted slots, 192 experts, B
 
 The real-model same-process ABBA comparison used one model load, two warmups per side, and 24 measured generations per side at 1K. Control mean/median TTFT was 2.09/2.07 s (490.8 tok/s from the mean); candidate mean/median was 1.96/1.95 s (523.2 tok/s). Candidate range was 1.83–2.06 s versus 2.03–2.29 s for the control. Every generation retained the 1K output hash. The temporary environment-switching harness was removed before the final default measurements.
 
-Rejected inner-loop variants are not retained: plain non-vectorized BK=64 was slower end-to-end; mixed BF16-input/FP32-accumulator MMA was neutral; two-buffer BK=32 pipelining reached 8.44/8.75 ms but remained slower than vectorized BK=64; two-buffer BK=64 required 36,872 bytes of threadgroup memory, above the 32,768-byte limit; and dynamic fragment pruning regressed to 10.12/10.31 ms. Static BM=48 won on balanced ranges but was slower than adaptive selection on the real imbalanced ranges. The final 1K warm mean is 530.8 tok/s, 4.60% above the established 507.34 but still below 779.20; grouped-MoE execution and first-touch/JIT remain bottlenecks.
+Rejected inner-loop variants are not retained: plain non-vectorized BK=64 was slower end-to-end; mixed BF16-input/FP32-accumulator MMA was neutral; two-buffer BK=32 pipelining reached 8.44/8.75 ms but remained slower than vectorized BK=64; two-buffer BK=64 required 36,872 bytes of threadgroup memory, above the 32,768-byte limit; and dynamic fragment pruning regressed to 10.12/10.31 ms. Static BM=48 won on balanced ranges but was slower than adaptive selection on the real imbalanced ranges. The then-final 1K warm mean was 530.8 tok/s, 4.60% above the established 507.3 but still below 779.2; grouped-MoE execution and first-touch/JIT remain bottlenecks.
 
 ### Direct dense/shared/attention Q8 probe
 
@@ -440,8 +536,8 @@ The HTTP benchmark uses real TCP/HTTP requests and distinguishes client latency 
 
 | Metric | Current GigaChat | Qwen reference | Status |
 |---|---:|---:|---|
-| 1K prefill | 530.8 tok/s | 779.2 tok/s | 68.1%; parity not reached |
-| 1K TTFT | 1.93 s | 1.35 s target | Target not reached |
+| 1K prefill | 530.2 tok/s | 779.2 tok/s | 68.0%; parity not reached |
+| 1K TTFT | 1.94 s | 1.35 s target | Target not reached |
 | Ordinary decode, speculation off | 43.5 tok/s | 53.7 tok/s | 81.0%; parity not reached |
 | One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than current off; opt-in |
