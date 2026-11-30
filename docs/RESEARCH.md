@@ -159,6 +159,10 @@ Evaluate [MLX fused scaled-dot-product attention](https://ml-explore.github.io/m
 
 Compare attention output, final state, DSA sets, and real IDs. Do not combine this change with cache preallocation in one experiment.
 
+The `GIGA_MLA_SDPA=fast` experiment preserves FP32 accumulation/output and the original path under unset or `legacy`. MLX 0.32.2's vector kernel supports the actual QK=192/V=128 shape for M=1 and sparse selections, but full prefill over eight query rows falls back to ordinary MLX operations at this mismatched width. Lower-right causal alignment requires slicing K/V to `position + query_rows` before the call, especially when a mixed dense/sparse chunk contains a suffix beyond the dense queries.
+
+Synthetic dense, causal-partition, and 2048/2049 DSA probes are finite and match within `2e-6`; MLA histories and ordered DSA indices are bitwise unchanged. Seven-token real output also matches. However, forced-fast fixed64 changes SHA-256 from `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` to `2ef4af747dee9b74c6b40fcc78b44cf8d3a7c4bbdcd4019eb6a21bce8fbd9b73`, first diverging at token 10. It therefore remains an unpromoted diagnostic, with no ABBA timing or performance claim. Full tolerances, shapes, and release-test evidence are in `docs/BENCHMARKS.md`.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.

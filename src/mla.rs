@@ -145,6 +145,22 @@ pub enum AttentionMode {
     Sparse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttentionBackend {
+    Legacy,
+    FastSdpa,
+}
+
+impl AttentionBackend {
+    fn from_env() -> Self {
+        if std::env::var("GIGA_MLA_SDPA").as_deref() == Ok("fast") {
+            Self::FastSdpa
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
 /// Per-layer, per-sequence history. Arrays remain independent values so a later
 /// implementation can replace concatenation with preallocated storage.
 #[derive(Debug, Clone)]
@@ -208,6 +224,7 @@ pub struct Mla {
     pub config: MlaConfig,
     pub weights: MlaWeights,
     frequencies: Array,
+    attention_backend: AttentionBackend,
 }
 
 impl Mla {
@@ -217,6 +234,7 @@ impl Mla {
             config,
             weights,
             frequencies: yarn_frequencies()?,
+            attention_backend: AttentionBackend::from_env(),
         })
     }
 
@@ -295,11 +313,12 @@ impl Mla {
                 (keys.clone(), values.clone(), AttentionMode::Dense, None)
             };
 
-        let attended = attention(
+        let attended = attention_with_backend(
             &selected_keys,
             &selected_values,
             &q,
             attention_scale(self.config.num_heads, self.config.qk_head_dim()),
+            self.attention_backend,
         )?;
         let output = self.gated_output(x, &attended)?;
 
@@ -387,12 +406,13 @@ impl Mla {
         let scale = attention_scale(heads, self.config.qk_head_dim());
         let dense = if dense_tokens > 0 {
             Some(
-                causal_attention(
+                causal_attention_with_backend(
                     &keys,
                     &values,
                     &q.try_index(0..dense_tokens)?,
                     position,
                     scale,
+                    self.attention_backend,
                 )?
                 .reshape(&[dense_tokens, self.config.attention_size()])?,
             )
@@ -416,11 +436,12 @@ impl Mla {
                     &prefix_index_keys,
                     position + token,
                 )?;
-                attended.push(attention(
+                attended.push(attention_with_backend(
                     &selected_keys,
                     &selected_values,
                     &q.try_index(token)?,
                     scale,
+                    self.attention_backend,
                 )?);
                 last_mode = AttentionMode::Sparse;
                 last_selected = Some(selected_indices);
@@ -612,6 +633,19 @@ pub fn select_dsa_indices(relevance: &Array, top_k: i32) -> Result<Array> {
     partitioned.try_index(0..top_k)
 }
 
+fn attention_with_backend(
+    keys: &Array,
+    values: &Array,
+    query: &Array,
+    scale: f32,
+    backend: AttentionBackend,
+) -> Result<Array> {
+    match backend {
+        AttentionBackend::Legacy => attention(keys, values, query, scale),
+        AttentionBackend::FastSdpa => fast_attention(keys, values, query, scale),
+    }
+}
+
 fn attention(keys: &Array, values: &Array, query: &Array, scale: f32) -> Result<Array> {
     let scores = keys
         .as_dtype(Dtype::Float32)?
@@ -624,6 +658,44 @@ fn attention(keys: &Array, values: &Array, query: &Array, scale: f32) -> Result<
         .multiply(values)?
         .sum_axis(0, false)?
         .reshape(&[-1])
+}
+
+fn fast_attention(keys: &Array, values: &Array, query: &Array, scale: f32) -> Result<Array> {
+    let heads = query.shape()[0];
+    let query = query
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[1, heads, 1, query.shape()[1]])?;
+    let keys = keys
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    let values = values
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    fast::scaled_dot_product_attention(
+        query,
+        keys,
+        values,
+        scale,
+        None::<fast::ScaledDotProductAttentionMask<'_>>,
+        None,
+    )?
+    .reshape(&[-1])
+}
+
+fn causal_attention_with_backend(
+    keys: &Array,
+    values: &Array,
+    queries: &Array,
+    position: i32,
+    scale: f32,
+    backend: AttentionBackend,
+) -> Result<Array> {
+    match backend {
+        AttentionBackend::Legacy => causal_attention(keys, values, queries, position, scale),
+        AttentionBackend::FastSdpa => fast_causal_attention(keys, values, queries, position, scale),
+    }
 }
 
 fn causal_attention(
@@ -650,6 +722,43 @@ fn causal_attention(
         .as_dtype(Dtype::Float32)?
         .transpose_axes(&[1, 0, 2])?;
     probabilities.matmul(values)?.transpose_axes(&[1, 0, 2])
+}
+
+fn fast_causal_attention(
+    keys: &Array,
+    values: &Array,
+    queries: &Array,
+    position: i32,
+    scale: f32,
+) -> Result<Array> {
+    let tokens = queries.shape()[0];
+    let heads = queries.shape()[1];
+    let value_width = values.shape()[2];
+    let history_len = position + tokens;
+    let keys = keys.try_index(0..history_len)?;
+    let values = values.try_index(0..history_len)?;
+    let queries = queries
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    let keys = keys
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    let values = values
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    fast::scaled_dot_product_attention(
+        queries,
+        keys,
+        values,
+        scale,
+        Some(fast::ScaledDotProductAttentionMask::Causal),
+        None,
+    )?
+    .transpose_axes(&[0, 2, 1, 3])?
+    .reshape(&[tokens, heads, value_width])
 }
 
 fn rank_scale(hidden_size: i32, rank: i32) -> f32 {
@@ -856,7 +965,7 @@ mod tests {
     }
 
     fn values(array: &Array) -> Vec<f32> {
-        array.to_vec_cast::<f32>().unwrap()
+        array.contiguous().unwrap().to_vec_cast::<f32>().unwrap()
     }
 
     fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
@@ -867,6 +976,10 @@ mod tests {
                 "element {index}: got {actual}, expected {expected}, tolerance {tolerance}"
             );
         }
+    }
+
+    fn assert_finite(values: &[f32]) {
+        assert!(values.iter().all(|value| value.is_finite()));
     }
 
     #[test]
@@ -977,6 +1090,169 @@ mod tests {
         assert_eq!(actual.dtype(), Dtype::Float32);
         assert_eq!(actual.shape(), [4]);
         assert_close(&values(&actual), &expected, 2e-6);
+    }
+
+    #[test]
+    fn fast_sdpa_matches_dense_decode_at_gigachat_head_widths() {
+        let config = MlaConfig::gigachat4();
+        let heads = config.num_heads;
+        let key_width = config.qk_head_dim();
+        let value_width = config.v_head_dim;
+        let query = bf16_array(
+            &pattern((heads * key_width) as usize, 7, 3),
+            &[heads, key_width],
+        );
+        let scale = attention_scale(heads, key_width);
+
+        for history_len in [1, 2, 7, 33, 129, 2048] {
+            let keys = bf16_array(
+                &pattern((history_len * heads * key_width) as usize, 5, 2),
+                &[history_len, heads, key_width],
+            );
+            let history_values = bf16_array(
+                &pattern((history_len * heads * value_width) as usize, 3, 7),
+                &[history_len, heads, value_width],
+            );
+            let expected = attention(&keys, &history_values, &query, scale).unwrap();
+            let actual = fast_attention(&keys, &history_values, &query, scale).unwrap();
+
+            assert_eq!(actual.shape(), [heads * value_width]);
+            assert_eq!(actual.dtype(), Dtype::Float32);
+            assert_finite(&values(&actual));
+            assert_finite(&values(&expected));
+            assert_close(&values(&actual), &values(&expected), 2e-6);
+        }
+    }
+
+    #[test]
+    fn fast_sdpa_preserves_selected_sparse_history_at_gigachat_head_widths() {
+        let config = MlaConfig::gigachat4();
+        let heads = config.num_heads;
+        let key_width = config.qk_head_dim();
+        let value_width = config.v_head_dim;
+        let history_len = 2049;
+        let keys = bf16_array(
+            &pattern((history_len * heads * key_width) as usize, 5, 2),
+            &[history_len, heads, key_width],
+        );
+        let history_values = bf16_array(
+            &pattern((history_len * heads * value_width) as usize, 3, 7),
+            &[history_len, heads, value_width],
+        );
+        let query = bf16_array(
+            &pattern((heads * key_width) as usize, 7, 3),
+            &[heads, key_width],
+        );
+        let relevance = Array::from_slice(
+            &(0..history_len)
+                .map(|index| index as f32)
+                .collect::<Vec<_>>(),
+            &[history_len],
+        );
+        let selected = select_dsa_indices(&relevance, config.index_topk).unwrap();
+        let expected_indices = selected.to_vec_exact::<u32>().unwrap();
+        let selected_keys = keys.take_axis(&selected, 0).unwrap();
+        let selected_values = history_values.take_axis(&selected, 0).unwrap();
+        let scale = attention_scale(heads, key_width);
+
+        let expected = attention(&selected_keys, &selected_values, &query, scale).unwrap();
+        let actual = fast_attention(&selected_keys, &selected_values, &query, scale).unwrap();
+
+        assert_eq!(selected.to_vec_exact::<u32>().unwrap(), expected_indices);
+        assert_eq!(expected_indices.len(), config.index_topk as usize);
+        assert_eq!(
+            expected_indices.iter().copied().collect::<BTreeSet<_>>(),
+            (1..history_len as u32).collect()
+        );
+        assert_finite(&values(&actual));
+        assert_close(&values(&actual), &values(&expected), 2e-6);
+    }
+
+    #[test]
+    fn fast_sdpa_matches_lower_right_causal_prefill_and_chunk_partitions() {
+        let config = MlaConfig::gigachat4();
+        let heads = config.num_heads;
+        let key_width = config.qk_head_dim();
+        let value_width = config.v_head_dim;
+        let scale = attention_scale(heads, key_width);
+
+        for (prefix, tokens, partitions) in [
+            (3, 5, vec![vec![5], vec![1, 2, 2]]),
+            (5, 9, vec![vec![9], vec![4, 5], vec![1, 1, 7]]),
+        ] {
+            let keys = bf16_array(
+                &pattern(((prefix + tokens) * heads * key_width) as usize, 5, 2),
+                &[prefix + tokens, heads, key_width],
+            );
+            let history_values = bf16_array(
+                &pattern(((prefix + tokens) * heads * value_width) as usize, 3, 7),
+                &[prefix + tokens, heads, value_width],
+            );
+            let queries = bf16_array(
+                &pattern((tokens * heads * key_width) as usize, 7, 3),
+                &[tokens, heads, key_width],
+            );
+            let expected =
+                causal_attention(&keys, &history_values, &queries, prefix, scale).unwrap();
+            let actual =
+                fast_causal_attention(&keys, &history_values, &queries, prefix, scale).unwrap();
+            assert_eq!(actual.shape(), [tokens, heads, value_width]);
+            assert_eq!(actual.dtype(), Dtype::Float32);
+            assert_finite(&values(&actual));
+            assert_finite(&values(&expected));
+            assert_close(&values(&actual), &values(&expected), 2e-6);
+
+            let dense_tokens = tokens - 2;
+            let dense_queries = queries.try_index(0..dense_tokens).unwrap();
+            let expected_dense =
+                causal_attention(&keys, &history_values, &dense_queries, prefix, scale).unwrap();
+            let actual_dense =
+                fast_causal_attention(&keys, &history_values, &dense_queries, prefix, scale)
+                    .unwrap();
+            assert_finite(&values(&actual_dense));
+            assert_close(&values(&actual_dense), &values(&expected_dense), 2e-6);
+
+            for partition in partitions {
+                let mut position = prefix;
+                let mut offset = 0;
+                let mut legacy_chunks = Vec::new();
+                let mut fast_chunks = Vec::new();
+                for length in partition {
+                    let end = offset + length;
+                    let history_end = position + length;
+                    let chunk_keys = keys.try_index(0..history_end).unwrap();
+                    let chunk_values = history_values.try_index(0..history_end).unwrap();
+                    let chunk_queries = queries.try_index(offset..end).unwrap();
+                    legacy_chunks.push(
+                        causal_attention(
+                            &chunk_keys,
+                            &chunk_values,
+                            &chunk_queries,
+                            position,
+                            scale,
+                        )
+                        .unwrap(),
+                    );
+                    fast_chunks.push(
+                        fast_causal_attention(
+                            &chunk_keys,
+                            &chunk_values,
+                            &chunk_queries,
+                            position,
+                            scale,
+                        )
+                        .unwrap(),
+                    );
+                    position = history_end;
+                    offset = end;
+                }
+                let legacy = ops::concatenate(&legacy_chunks, 0).unwrap();
+                let fast = ops::concatenate(&fast_chunks, 0).unwrap();
+                assert_finite(&values(&fast));
+                assert_close(&values(&fast), &values(&expected), 2e-6);
+                assert_close(&values(&legacy), &values(&expected), 2e-6);
+            }
+        }
     }
 
     fn reference_linear(x: &[f32], weight: &Array, rows: usize, columns: usize) -> Vec<f32> {
@@ -1466,6 +1742,24 @@ mod tests {
         assert_eq!(selected_indices(actual), selected_indices(expected));
     }
 
+    fn assert_history_identical(actual: &MlaState, expected: &MlaState) {
+        assert_eq!(values(&actual.keys), values(&expected.keys));
+        assert_eq!(values(&actual.values), values(&expected.values));
+        assert_eq!(values(&actual.index_keys), values(&expected.index_keys));
+        assert_eq!(actual.last_attention_mode, expected.last_attention_mode);
+        match (
+            &actual.last_selected_indices,
+            &expected.last_selected_indices,
+        ) {
+            (Some(actual), Some(expected)) => assert_eq!(
+                actual.to_vec_exact::<u32>().unwrap(),
+                expected.to_vec_exact::<u32>().unwrap()
+            ),
+            (None, None) => {}
+            _ => panic!("attention mode and sparse selection differ"),
+        }
+    }
+
     fn assert_prefill_partitions_match_decode(
         mla: &Mla,
         prefix: &[[f32; 4]],
@@ -1554,6 +1848,57 @@ mod tests {
             &tokens[1..],
             &[&[7], &[1, 1, 1, 1, 1, 1, 1], &[2, 1, 3, 1]],
         );
+    }
+
+    #[test]
+    fn fast_sdpa_preserves_mla_histories_and_ordered_dsa_indices() {
+        let mut config = mini_config();
+        config.num_heads = 32;
+        config.qk_nope_head_dim = 128;
+        config.qk_rope_head_dim = 64;
+        config.v_head_dim = 128;
+        config.index_topk = 3;
+        let legacy = Mla::new(config, mini_weights(&config, true)).unwrap();
+        let mut fast = legacy.clone();
+        fast.attention_backend = AttentionBackend::FastSdpa;
+        let tokens = test_tokens(8);
+        let mut legacy_state = MlaState::new(&legacy.config).unwrap();
+        let mut fast_state = MlaState::new(&fast.config).unwrap();
+
+        for token in &tokens[..2] {
+            let expected = legacy
+                .decode_token(&bf16_array(token, &[4]), &mut legacy_state)
+                .unwrap();
+            let actual = fast
+                .decode_token(&bf16_array(token, &[4]), &mut fast_state)
+                .unwrap();
+            assert_finite(&values(&actual));
+            assert_close(&values(&actual), &values(&expected), 0.0625);
+            assert_history_identical(&fast_state, &legacy_state);
+        }
+
+        for partition in [&[6][..], &[2, 1, 3][..], &[1, 1, 1, 1, 1, 1][..]] {
+            let mut expected_state = legacy_state.clone();
+            let mut actual_state = fast_state.clone();
+            let mut expected_chunks = Vec::new();
+            let mut actual_chunks = Vec::new();
+            let mut offset = 0;
+            for &length in partition {
+                let chunk = token_batch(&tokens[2 + offset..2 + offset + length]);
+                expected_chunks.push(legacy.prefill_chunk(&chunk, &mut expected_state).unwrap());
+                actual_chunks.push(fast.prefill_chunk(&chunk, &mut actual_state).unwrap());
+                offset += length;
+            }
+            let expected = ops::concatenate(&expected_chunks, 0).unwrap();
+            let actual = ops::concatenate(&actual_chunks, 0).unwrap();
+            assert_finite(&values(&actual));
+            assert_close(&values(&actual), &values(&expected), 0.0625);
+            assert_history_identical(&actual_state, &expected_state);
+            assert_eq!(
+                actual_state.last_attention_mode,
+                Some(AttentionMode::Sparse)
+            );
+        }
     }
 
     #[test]
