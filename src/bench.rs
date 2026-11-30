@@ -4,6 +4,8 @@ use std::{
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
+    sync::Barrier,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -48,6 +50,7 @@ pub struct HttpBenchmarkConfig {
     pub output: Option<PathBuf>,
     pub reasoning: bool,
     pub max_tokens: usize,
+    pub parallel: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -443,9 +446,18 @@ struct HttpBenchmarkReport {
 
 pub fn run_http(config: HttpBenchmarkConfig) -> Result<()> {
     validate_sample_count(config.samples)?;
+    validate_parallel_count(config.parallel)?;
     if config.model.trim().is_empty() {
         bail!("HTTP benchmark model ID must not be empty");
     }
+    if config.parallel == 1 {
+        run_http_serial(config)
+    } else {
+        run_http_parallel(config)
+    }
+}
+
+fn run_http_serial(config: HttpBenchmarkConfig) -> Result<()> {
     let endpoint = HttpEndpoint::parse(&config.url)?;
     let body = serde_json::to_vec(&serde_json::json!({
         "model": config.model,
@@ -616,6 +628,496 @@ fn print_http_report(report: &HttpBenchmarkReport) {
     print_repeatability(&report.repeatability);
 }
 
+#[derive(Debug, Serialize)]
+struct HttpParallelRequestSample {
+    request: usize,
+    http_status: u16,
+    client_round_trip_seconds: f64,
+    client_output_tokens_per_second: f64,
+    client_overhead_seconds: f64,
+    output_tokens: usize,
+    output_sha256: String,
+    worker: WorkerTimings,
+}
+
+#[derive(Debug, Serialize)]
+struct HttpParallelCohort {
+    wall_seconds: f64,
+    request_round_trip_sum_seconds: f64,
+    total_output_tokens: usize,
+    aggregate_output_tokens_per_second: f64,
+    requests: Vec<HttpParallelRequestSample>,
+}
+
+impl HttpParallelCohort {
+    fn new(wall_seconds: f64, requests: Vec<HttpParallelRequestSample>) -> Self {
+        let request_round_trip_sum_seconds = requests
+            .iter()
+            .map(|request| request.client_round_trip_seconds)
+            .sum();
+        let total_output_tokens = requests.iter().map(|request| request.output_tokens).sum();
+        Self {
+            wall_seconds,
+            request_round_trip_sum_seconds,
+            total_output_tokens,
+            aggregate_output_tokens_per_second: rate(total_output_tokens, wall_seconds),
+            requests,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct HttpParallelSample {
+    sample: usize,
+    serial: HttpParallelCohort,
+    concurrent: HttpParallelCohort,
+    latency_ratio_concurrent_over_serial: f64,
+    throughput_ratio_concurrent_over_serial: f64,
+}
+
+impl HttpParallelSample {
+    fn new(sample: usize, serial: HttpParallelCohort, concurrent: HttpParallelCohort) -> Self {
+        let latency_ratio_concurrent_over_serial =
+            ratio(concurrent.wall_seconds, serial.wall_seconds);
+        let throughput_ratio_concurrent_over_serial = ratio(
+            concurrent.aggregate_output_tokens_per_second,
+            serial.aggregate_output_tokens_per_second,
+        );
+        Self {
+            sample,
+            serial,
+            concurrent,
+            latency_ratio_concurrent_over_serial,
+            throughput_ratio_concurrent_over_serial,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct HttpParallelSettings {
+    #[serde(flatten)]
+    common: BenchmarkSettings,
+    parallel: usize,
+    request_prefixes: Vec<String>,
+    request_prompts: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct HttpPromptRepeatability {
+    request: usize,
+    prefix: String,
+    prompt: String,
+    repeatability: Repeatability,
+}
+
+#[derive(Debug, Serialize)]
+struct HttpParallelBenchmarkReport {
+    schema_version: u32,
+    mode: &'static str,
+    url: String,
+    model: String,
+    settings: HttpParallelSettings,
+    warmups: Vec<HttpParallelSample>,
+    samples: Vec<HttpParallelSample>,
+    summaries: BTreeMap<String, MetricSummary>,
+    repeatability: Vec<HttpPromptRepeatability>,
+}
+
+fn run_http_parallel(config: HttpBenchmarkConfig) -> Result<()> {
+    let endpoint = HttpEndpoint::parse(&config.url)?;
+    let (prefixes, prompts, bodies) = parallel_request_bodies(&config)?;
+    let mut expected_hashes = vec![None; config.parallel];
+    let mut warmups = Vec::with_capacity(config.warmups);
+    for warmup in 0..config.warmups {
+        let label = format!("HTTP parallel warmup {}", warmup + 1);
+        let sample = http_parallel_sample(&endpoint, &bodies, warmup + 1, warmup % 2 == 1)
+            .with_context(|| format!("{label} failed"))?;
+        validate_parallel_sample(&sample, &prefixes, &prompts, &label, &mut expected_hashes)?;
+        warmups.push(sample);
+    }
+    let mut samples = Vec::with_capacity(config.samples);
+    for sample in 0..config.samples {
+        let label = format!("HTTP parallel sample {}", sample + 1);
+        let sample = http_parallel_sample(
+            &endpoint,
+            &bodies,
+            sample + 1,
+            (config.warmups + sample) % 2 == 1,
+        )
+        .with_context(|| format!("{label} failed"))?;
+        validate_parallel_sample(&sample, &prefixes, &prompts, &label, &mut expected_hashes)?;
+        samples.push(sample);
+    }
+    let summaries = http_parallel_summaries(&samples);
+    let repeatability = http_parallel_repeatability(&prefixes, &prompts, &warmups, &samples);
+    let report = HttpParallelBenchmarkReport {
+        schema_version: 1,
+        mode: "parallel-http-serialized-or-batched-worker",
+        url: config.url.clone(),
+        model: config.model.clone(),
+        settings: HttpParallelSettings {
+            common: BenchmarkSettings {
+                prompt: Some(config.prompt.clone()),
+                prompt_tokens: None,
+                prompt_seed: None,
+                samples: config.samples,
+                warmups: config.warmups,
+                reasoning: config.reasoning,
+                max_tokens: config.max_tokens,
+                prefill_chunk_size: None,
+                eos_token_id: None,
+                moe_backend: None,
+                speculation: None,
+            },
+            parallel: config.parallel,
+            request_prefixes: prefixes,
+            request_prompts: prompts,
+        },
+        warmups,
+        samples,
+        summaries,
+        repeatability,
+    };
+    print_http_parallel_report(&report);
+    save_report(&report, config.output.as_deref())
+}
+
+fn parallel_request_bodies(
+    config: &HttpBenchmarkConfig,
+) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>)> {
+    let mut prefixes = Vec::with_capacity(config.parallel);
+    let mut prompts = Vec::with_capacity(config.parallel);
+    let mut bodies = Vec::with_capacity(config.parallel);
+    for request in 0..config.parallel {
+        let prefix = format!("[giga-request-{request:02}] ");
+        let prompt = format!("{prefix}{}", config.prompt);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": config.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "chat_template_kwargs": {"reasoning": config.reasoning},
+            "max_tokens": config.max_tokens,
+            "stream": false,
+        }))?;
+        prefixes.push(prefix);
+        prompts.push(prompt);
+        bodies.push(body);
+    }
+    Ok((prefixes, prompts, bodies))
+}
+
+fn http_parallel_sample(
+    endpoint: &HttpEndpoint,
+    bodies: &[Vec<u8>],
+    sample: usize,
+    reverse: bool,
+) -> Result<HttpParallelSample> {
+    let run_serial = || -> Result<HttpParallelCohort> {
+        let serial_start = Instant::now();
+        let mut serial_requests = Vec::with_capacity(bodies.len());
+        for (request, body) in bodies.iter().enumerate() {
+            serial_requests.push(
+                http_parallel_request(endpoint, body, request)
+                    .with_context(|| format!("isolated serial request {} failed", request + 1))?,
+            );
+        }
+        Ok(HttpParallelCohort::new(
+            serial_start.elapsed().as_secs_f64(),
+            serial_requests,
+        ))
+    };
+    let run_concurrent = || -> Result<HttpParallelCohort> {
+        let (requests, wall_seconds) = concurrent_http_requests(endpoint, bodies)?;
+        Ok(HttpParallelCohort::new(wall_seconds, requests))
+    };
+    let (serial, concurrent) = if reverse {
+        let concurrent = run_concurrent()?;
+        let serial = run_serial()?;
+        (serial, concurrent)
+    } else {
+        let serial = run_serial()?;
+        let concurrent = run_concurrent()?;
+        (serial, concurrent)
+    };
+    validate_parallel_prompt_tokens(&serial, &concurrent)?;
+    Ok(HttpParallelSample::new(sample, serial, concurrent))
+}
+
+fn http_parallel_request(
+    endpoint: &HttpEndpoint,
+    body: &[u8],
+    request: usize,
+) -> Result<HttpParallelRequestSample> {
+    let sample = http_sample(endpoint, body, request + 1)?;
+    Ok(HttpParallelRequestSample {
+        request: sample.sample,
+        http_status: sample.http_status,
+        client_round_trip_seconds: sample.client_round_trip_seconds,
+        client_output_tokens_per_second: sample.client_output_tokens_per_second,
+        client_overhead_seconds: sample.client_overhead_seconds,
+        output_tokens: sample.worker.output_tokens,
+        output_sha256: sample.output_sha256,
+        worker: sample.worker,
+    })
+}
+
+fn concurrent_http_requests(
+    endpoint: &HttpEndpoint,
+    bodies: &[Vec<u8>],
+) -> Result<(Vec<HttpParallelRequestSample>, f64)> {
+    let barrier = Barrier::new(bodies.len() + 1);
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bodies.len());
+        for (request, body) in bodies.iter().enumerate() {
+            let barrier = &barrier;
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                http_parallel_request(endpoint, body, request)
+                    .with_context(|| format!("concurrent request {} failed", request + 1))
+            }));
+        }
+        let start = Instant::now();
+        barrier.wait();
+        let mut requests = Vec::with_capacity(handles.len());
+        for (request, handle) in handles.into_iter().enumerate() {
+            let result = handle
+                .join()
+                .map_err(|_| anyhow!("concurrent request {} panicked", request + 1))?;
+            requests.push(result?);
+        }
+        Ok((requests, start.elapsed().as_secs_f64()))
+    })
+}
+
+fn validate_parallel_prompt_tokens(
+    serial: &HttpParallelCohort,
+    concurrent: &HttpParallelCohort,
+) -> Result<()> {
+    let prompt_tokens = serial
+        .requests
+        .iter()
+        .chain(&concurrent.requests)
+        .map(|request| request.worker.prompt_tokens)
+        .collect::<BTreeSet<_>>();
+    if prompt_tokens.len() <= 1 {
+        return Ok(());
+    }
+    let observed = serial
+        .requests
+        .iter()
+        .map(|request| {
+            format!(
+                "serial request {}={}",
+                request.request, request.worker.prompt_tokens
+            )
+        })
+        .chain(concurrent.requests.iter().map(|request| {
+            format!(
+                "concurrent request {}={}",
+                request.request, request.worker.prompt_tokens
+            )
+        }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!(
+        "parallel HTTP benchmark requires equal WorkerTimings.prompt_tokens across the primary cohort; observed {observed}; provide an explicitly supported equal-length option or report this as an invalid workload"
+    )
+}
+
+fn validate_parallel_sample(
+    sample: &HttpParallelSample,
+    prefixes: &[String],
+    prompts: &[String],
+    label: &str,
+    expected_hashes: &mut [Option<String>],
+) -> Result<()> {
+    for request in 0..sample.serial.requests.len() {
+        let serial = &sample.serial.requests[request];
+        let concurrent = &sample.concurrent.requests[request];
+        if serial.output_sha256 != concurrent.output_sha256 {
+            bail!(
+                "HTTP output hash mismatch for request {} (prefix {:?}, prompt {:?}) during {label}: concurrent hash {} does not match corresponding exact-prompt isolated serial hash {}",
+                request + 1,
+                prefixes[request],
+                prompts[request],
+                concurrent.output_sha256,
+                serial.output_sha256
+            );
+        }
+        if let Some(expected) = &expected_hashes[request] {
+            if expected != &serial.output_sha256 {
+                bail!(
+                    "HTTP output hash repeatability mismatch for request {} (prefix {:?}, prompt {:?}) during {label}: expected isolated serial hash {}, got {}",
+                    request + 1,
+                    prefixes[request],
+                    prompts[request],
+                    expected,
+                    serial.output_sha256
+                );
+            }
+        } else {
+            expected_hashes[request] = Some(serial.output_sha256.clone());
+        }
+    }
+    Ok(())
+}
+
+fn http_parallel_summaries(samples: &[HttpParallelSample]) -> BTreeMap<String, MetricSummary> {
+    let mut summaries = BTreeMap::new();
+    insert_summary(
+        &mut summaries,
+        "serial_wall_seconds",
+        samples.iter().map(|sample| sample.serial.wall_seconds),
+    );
+    insert_summary(
+        &mut summaries,
+        "serial_request_round_trip_sum_seconds",
+        samples
+            .iter()
+            .map(|sample| sample.serial.request_round_trip_sum_seconds),
+    );
+    insert_summary(
+        &mut summaries,
+        "serial_aggregate_output_tokens_per_second",
+        samples
+            .iter()
+            .map(|sample| sample.serial.aggregate_output_tokens_per_second),
+    );
+    insert_summary(
+        &mut summaries,
+        "concurrent_wall_seconds",
+        samples.iter().map(|sample| sample.concurrent.wall_seconds),
+    );
+    insert_summary(
+        &mut summaries,
+        "concurrent_request_round_trip_sum_seconds",
+        samples
+            .iter()
+            .map(|sample| sample.concurrent.request_round_trip_sum_seconds),
+    );
+    insert_summary(
+        &mut summaries,
+        "concurrent_aggregate_output_tokens_per_second",
+        samples
+            .iter()
+            .map(|sample| sample.concurrent.aggregate_output_tokens_per_second),
+    );
+    insert_summary(
+        &mut summaries,
+        "latency_ratio_concurrent_over_serial",
+        samples
+            .iter()
+            .map(|sample| sample.latency_ratio_concurrent_over_serial),
+    );
+    insert_summary(
+        &mut summaries,
+        "throughput_ratio_concurrent_over_serial",
+        samples
+            .iter()
+            .map(|sample| sample.throughput_ratio_concurrent_over_serial),
+    );
+    summaries
+}
+
+fn http_parallel_repeatability(
+    prefixes: &[String],
+    prompts: &[String],
+    warmups: &[HttpParallelSample],
+    samples: &[HttpParallelSample],
+) -> Vec<HttpPromptRepeatability> {
+    prefixes
+        .iter()
+        .zip(prompts)
+        .enumerate()
+        .map(|(request, (prefix, prompt))| {
+            let mut warmup_hashes = Vec::new();
+            let mut measured_hashes = Vec::new();
+            for sample in warmups {
+                warmup_hashes.push(sample.serial.requests[request].output_sha256.clone());
+                warmup_hashes.push(sample.concurrent.requests[request].output_sha256.clone());
+            }
+            for sample in samples {
+                measured_hashes.push(sample.serial.requests[request].output_sha256.clone());
+                measured_hashes.push(sample.concurrent.requests[request].output_sha256.clone());
+            }
+            let repeatability =
+                repeatability(&warmup_hashes, &measured_hashes, |hash| hash.as_str());
+            HttpPromptRepeatability {
+                request: request + 1,
+                prefix: prefix.clone(),
+                prompt: prompt.clone(),
+                repeatability,
+            }
+        })
+        .collect()
+}
+
+fn print_http_parallel_report(report: &HttpParallelBenchmarkReport) {
+    println!("mode: {}", report.mode);
+    println!("url: {}", report.url);
+    println!("parallel requests: {}", report.settings.parallel);
+    for (request, prefix) in report.settings.request_prefixes.iter().enumerate() {
+        println!("request {} prefix: {:?}", request + 1, prefix);
+    }
+    for sample in &report.samples {
+        println!(
+            "sample {}: serial wall {:.6} s ({} tokens, {:.3} aggregate tok/s), request sum {:.6} s",
+            sample.sample,
+            sample.serial.wall_seconds,
+            sample.serial.total_output_tokens,
+            sample.serial.aggregate_output_tokens_per_second,
+            sample.serial.request_round_trip_sum_seconds
+        );
+        print_http_parallel_cohort("serial", &sample.serial);
+        println!(
+            "sample {}: concurrent wall {:.6} s ({} tokens, {:.3} aggregate tok/s), request sum {:.6} s",
+            sample.sample,
+            sample.concurrent.wall_seconds,
+            sample.concurrent.total_output_tokens,
+            sample.concurrent.aggregate_output_tokens_per_second,
+            sample.concurrent.request_round_trip_sum_seconds
+        );
+        print_http_parallel_cohort("concurrent", &sample.concurrent);
+        println!(
+            "sample {}: concurrent/serial latency ratio {:.6}, throughput ratio {:.6}",
+            sample.sample,
+            sample.latency_ratio_concurrent_over_serial,
+            sample.throughput_ratio_concurrent_over_serial
+        );
+    }
+    print_summaries(&report.summaries);
+    for repeatability in &report.repeatability {
+        println!(
+            "\nrequest {} prefix {:?} repeatability:",
+            repeatability.request, repeatability.prefix
+        );
+        print_repeatability(&repeatability.repeatability);
+    }
+}
+
+fn print_http_parallel_cohort(label: &str, cohort: &HttpParallelCohort) {
+    for request in &cohort.requests {
+        println!(
+            "  {label} request {}: client round-trip {:.6} s ({:.3} output tok/s), worker TTFT {:.6} s, prefill {:.6} s, decode {:.6} s, decode TPOT {:?} s, sha256 {}",
+            request.request,
+            request.client_round_trip_seconds,
+            request.client_output_tokens_per_second,
+            request.worker.ttft_seconds,
+            request.worker.prefill_seconds,
+            request.worker.decode_seconds,
+            request.worker.decode_tpot_seconds,
+            request.output_sha256
+        );
+    }
+}
+
+fn ratio(numerator: f64, denominator: f64) -> f64 {
+    if denominator > 0.0 {
+        numerator / denominator
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug)]
 struct HttpEndpoint {
     host: String,
@@ -763,6 +1265,13 @@ fn validate_sample_count(samples: usize) -> Result<()> {
     Ok(())
 }
 
+fn validate_parallel_count(parallel: usize) -> Result<()> {
+    if !matches!(parallel, 1 | 2 | 4) {
+        bail!("parallel must be one of 1, 2, or 4");
+    }
+    Ok(())
+}
+
 pub fn deterministic_prompt(tokens: usize, seed: u64) -> Vec<u32> {
     let mut state = seed;
     (0..tokens)
@@ -883,6 +1392,79 @@ fn save_report(report: &impl Serialize, output: Option<&Path>) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn test_http_config(parallel: usize) -> HttpBenchmarkConfig {
+        HttpBenchmarkConfig {
+            url: "http://127.0.0.1:8000/v1/chat/completions".to_owned(),
+            model: "local/gigachat".to_owned(),
+            prompt: "hello".to_owned(),
+            samples: 1,
+            warmups: 0,
+            output: None,
+            reasoning: false,
+            max_tokens: 4,
+            parallel,
+        }
+    }
+
+    fn test_parallel_request(
+        request: usize,
+        prompt_tokens: usize,
+        output_tokens: usize,
+        output_sha256: &str,
+        client_round_trip_seconds: f64,
+    ) -> HttpParallelRequestSample {
+        HttpParallelRequestSample {
+            request,
+            http_status: 200,
+            client_round_trip_seconds,
+            client_output_tokens_per_second: rate(output_tokens, client_round_trip_seconds),
+            client_overhead_seconds: 0.0,
+            output_tokens,
+            output_sha256: output_sha256.to_owned(),
+            worker: WorkerTimings {
+                prompt_tokens,
+                output_tokens,
+                template_seconds: 0.0,
+                tokenization_seconds: 0.0,
+                prefill_seconds: 0.1,
+                ttft_seconds: 0.1,
+                decode_seconds: 0.2,
+                decode_tokens_per_second: 10.0,
+                decode_tpot_seconds: Some(0.1),
+                detokenization_seconds: 0.0,
+                worker_round_trip_seconds: 0.3,
+            },
+        }
+    }
+
+    fn test_parallel_sample(
+        serial_hashes: &[&str],
+        concurrent_hashes: &[&str],
+        prompt_tokens: &[usize],
+    ) -> HttpParallelSample {
+        let serial = serial_hashes
+            .iter()
+            .zip(prompt_tokens)
+            .enumerate()
+            .map(|(request, (hash, prompt_tokens))| {
+                test_parallel_request(request + 1, *prompt_tokens, 2, hash, 0.5)
+            })
+            .collect();
+        let concurrent = concurrent_hashes
+            .iter()
+            .zip(prompt_tokens)
+            .enumerate()
+            .map(|(request, (hash, prompt_tokens))| {
+                test_parallel_request(request + 1, *prompt_tokens, 2, hash, 0.5)
+            })
+            .collect();
+        HttpParallelSample::new(
+            1,
+            HttpParallelCohort::new(1.0, serial),
+            HttpParallelCohort::new(0.5, concurrent),
+        )
+    }
+
     #[test]
     fn deterministic_prompt_is_repeatable_seeded_and_in_vocabulary() {
         let prompt = deterministic_prompt(128, 0);
@@ -983,5 +1565,122 @@ mod tests {
         assert_eq!(endpoint.host, "127.0.0.1");
         assert_eq!(endpoint.port, 8000);
         assert_eq!(endpoint.path, "/v1/chat/completions");
+    }
+
+    #[test]
+    fn parallel_http_bodies_have_distinct_fixed_width_prefixes() {
+        let (prefixes, prompts, bodies) = parallel_request_bodies(&test_http_config(4)).unwrap();
+        assert_eq!(
+            prefixes,
+            [
+                "[giga-request-00] ",
+                "[giga-request-01] ",
+                "[giga-request-02] ",
+                "[giga-request-03] ",
+            ]
+        );
+        assert!(
+            prefixes
+                .iter()
+                .all(|prefix| prefix.len() == prefixes[0].len())
+        );
+        assert_eq!(prompts[0], "[giga-request-00] hello");
+        assert_eq!(prompts[3], "[giga-request-03] hello");
+        assert_eq!(bodies.iter().collect::<BTreeSet<_>>().len(), 4);
+        for (body, prompt) in bodies.iter().zip(&prompts) {
+            let body: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(body.pointer("/messages/0/content").unwrap(), prompt);
+        }
+    }
+
+    #[test]
+    fn parallel_http_aggregation_distinguishes_cohorts_and_requests() {
+        let serial = HttpParallelCohort::new(
+            1.0,
+            vec![
+                test_parallel_request(1, 12, 4, "a", 0.25),
+                test_parallel_request(2, 12, 6, "b", 0.75),
+            ],
+        );
+        let concurrent = HttpParallelCohort::new(
+            0.5,
+            vec![
+                test_parallel_request(1, 12, 4, "a", 0.4),
+                test_parallel_request(2, 12, 6, "b", 0.5),
+            ],
+        );
+        let sample = HttpParallelSample::new(1, serial, concurrent);
+
+        assert_eq!(sample.serial.total_output_tokens, 10);
+        assert_eq!(sample.serial.request_round_trip_sum_seconds, 1.0);
+        assert_eq!(sample.serial.aggregate_output_tokens_per_second, 10.0);
+        assert_eq!(sample.concurrent.total_output_tokens, 10);
+        assert_eq!(sample.concurrent.request_round_trip_sum_seconds, 0.9);
+        assert_eq!(sample.concurrent.aggregate_output_tokens_per_second, 20.0);
+        assert_eq!(sample.concurrent.requests[0].client_round_trip_seconds, 0.4);
+        assert_eq!(sample.concurrent.requests[1].worker.ttft_seconds, 0.1);
+        assert_eq!(sample.latency_ratio_concurrent_over_serial, 0.5);
+        assert_eq!(sample.throughput_ratio_concurrent_over_serial, 2.0);
+    }
+
+    #[test]
+    fn parallel_http_rejects_unequal_primary_cohort_prompt_tokens() {
+        let equal = test_parallel_sample(&["a", "b"], &["a", "b"], &[12, 12]);
+        assert!(validate_parallel_prompt_tokens(&equal.serial, &equal.concurrent).is_ok());
+
+        let unequal = test_parallel_sample(&["a", "b"], &["a", "b"], &[12, 13]);
+        let error = validate_parallel_prompt_tokens(&unequal.serial, &unequal.concurrent)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("equal WorkerTimings.prompt_tokens"));
+        assert!(error.contains("invalid workload"));
+        assert!(error.contains("12") && error.contains("13"));
+    }
+
+    #[test]
+    fn parallel_http_hashes_match_per_prompt_and_isolated_serial_baseline() {
+        let first = test_parallel_sample(&["hash-a", "hash-b"], &["hash-a", "hash-b"], &[12, 12]);
+        let second = test_parallel_sample(&["hash-a", "hash-b"], &["hash-a", "hash-b"], &[12, 12]);
+        let prefixes = vec!["prefix-a".to_owned(), "prefix-b".to_owned()];
+        let prompts = vec!["prompt-a".to_owned(), "prompt-b".to_owned()];
+        let mut expected = vec![None, None];
+        validate_parallel_sample(&first, &prefixes, &prompts, "warmup 1", &mut expected).unwrap();
+        validate_parallel_sample(&second, &prefixes, &prompts, "sample 1", &mut expected).unwrap();
+
+        let repeatability = http_parallel_repeatability(&prefixes, &prompts, &[first], &[second]);
+        assert_eq!(repeatability.len(), 2);
+        assert!(repeatability.iter().all(|entry| {
+            entry.repeatability.all_outputs_match
+                && entry.repeatability.measured_sample_hashes_match
+                && entry.repeatability.unique_output_hashes == 1
+        }));
+
+        let concurrent_mismatch =
+            test_parallel_sample(&["hash-a", "hash-b"], &["hash-a", "hash-x"], &[12, 12]);
+        let error = validate_parallel_sample(
+            &concurrent_mismatch,
+            &prefixes,
+            &prompts,
+            "sample 2",
+            &mut expected,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("request 2"));
+        assert!(error.contains("isolated serial hash hash-b"));
+
+        let repeat_mismatch =
+            test_parallel_sample(&["hash-a", "hash-x"], &["hash-a", "hash-x"], &[12, 12]);
+        let error = validate_parallel_sample(
+            &repeat_mismatch,
+            &prefixes,
+            &prompts,
+            "sample 3",
+            &mut expected,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("request 2"));
+        assert!(error.contains("repeatability mismatch"));
     }
 }

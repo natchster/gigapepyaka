@@ -122,13 +122,16 @@ enum Command {
         /// Logical model ID configured on the running server.
         #[arg(long, default_value = "local/gigachat")]
         model: String,
-        /// Real user text sent in every request.
+        /// Base user text; parallel mode adds a distinct fixed-width request prefix.
         #[arg(long, value_name = "TEXT")]
         prompt: String,
-        /// Number of measured requests after warmups.
+        /// Concurrent requests per cohort; parallel mode also runs isolated serial baselines.
+        #[arg(long, default_value_t = 1, value_parser = parse_http_parallel)]
+        parallel: usize,
+        /// Number of measured requests or serial+concurrent cohorts after warmups.
         #[arg(long, default_value_t = 3, value_parser = parse_positive_usize)]
         samples: usize,
-        /// Number of unmeasured warmup requests.
+        /// Number of unmeasured warmup requests or serial+concurrent cohorts.
         #[arg(long, default_value_t = 1)]
         warmups: usize,
         /// Save all samples, worker/client timings, hashes, and summaries as JSON.
@@ -214,6 +217,16 @@ fn parse_prefill_chunk_size(value: &str) -> std::result::Result<usize, String> {
     Ok(size)
 }
 
+fn parse_http_parallel(value: &str) -> std::result::Result<usize, String> {
+    let parallel = value
+        .parse::<usize>()
+        .map_err(|_| "parallel must be one of 1, 2, or 4".to_owned())?;
+    if !matches!(parallel, 1 | 2 | 4) {
+        return Err("parallel must be one of 1, 2, or 4".to_owned());
+    }
+    Ok(parallel)
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inspect { model } => {
@@ -255,6 +268,7 @@ fn main() -> Result<()> {
             url,
             model,
             prompt,
+            parallel,
             samples,
             warmups,
             output,
@@ -264,6 +278,7 @@ fn main() -> Result<()> {
             url,
             model,
             prompt,
+            parallel,
             samples,
             warmups,
             output,
@@ -580,6 +595,45 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn http_benchmark_parallel_is_opt_in_and_restricted() {
+        let default = Cli::try_parse_from(["giga", "bench-http", "--prompt", "hello"]).unwrap();
+        let Command::BenchHttp { parallel, .. } = default.command else {
+            unreachable!()
+        };
+        assert_eq!(parallel, 1);
+
+        for valid in ["1", "2", "4"] {
+            let cli = Cli::try_parse_from([
+                "giga",
+                "bench-http",
+                "--prompt",
+                "hello",
+                "--parallel",
+                valid,
+            ])
+            .unwrap();
+            let Command::BenchHttp { parallel, .. } = cli.command else {
+                unreachable!()
+            };
+            assert_eq!(parallel, valid.parse::<usize>().unwrap());
+        }
+        for invalid in ["0", "3", "5", "8", "-1", "not-a-number"] {
+            assert!(
+                Cli::try_parse_from([
+                    "giga",
+                    "bench-http",
+                    "--prompt",
+                    "hello",
+                    "--parallel",
+                    invalid,
+                ])
+                .is_err(),
+                "invalid parallel count {invalid:?} must be rejected"
+            );
+        }
     }
 
     #[test]

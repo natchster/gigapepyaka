@@ -321,3 +321,11 @@ Run this only after the DFlash implementation and best validated single-prompt p
 - Test equal and unequal prompt lengths, distinct prefixes, early EOS in one request, cancellation, and OOM/admission failures.
 - Ensure no prefix, recurrent state, DSA selection, draft state, sampling RNG, or output text crosses request boundaries.
 - Use separate labels for batch size 1, 2, and 4, and for cold/shared-prefix cache scenarios. Do not compare aggregate throughput directly with single-request tok/s without saying so.
+
+### Scheduler references and implementation boundary
+
+Upstream `mlx-lm` `BatchGenerator` at revision `6fe0ce48c90cec11f2c305830ceba461051c33b2` separates prompt and generation batches, filters cache/request metadata together, prioritizes decode before admitting more prefill, and uses a dedicated generation stream. Its cache merge/filter API is a useful correctness model, but GigaChat must retain independent DeltaNet and MLA state rather than flattening sequences across convolution, recurrence, RoPE, or causal attention. Source: <https://github.com/ml-explore/mlx-lm/blob/6fe0ce48c90cec11f2c305830ceba461051c33b2/mlx_lm/generate.py>.
+
+The independent `vllm-mlx` guide at revision `93d58b1fd5b547991614ac534b02b8e87e1ccb22` keeps simple serial mode as the default for single-user speed and makes continuous batching opt-in. Its external M4 Max results suggest batching can improve aggregate throughput, but they use other models/hardware and are not local evidence or forecasts. Source: <https://github.com/waybarrios/vllm-mlx/blob/93d58b1fd5b547991614ac534b02b8e87e1ccb22/docs/guides/continuous-batching.md>.
+
+The implemented HTTP harness measures isolated and concurrent cohorts in alternating order, checks equal prompt lengths and per-prompt isolated hashes, and labels the worker as serialized-or-batched rather than inferring fusion. The first execution milestone can pool generic rows and MoE assignments while keeping stateful attention serial per request. Further GDN/MLA batch-axis kernels require separate numerical and performance qualification.

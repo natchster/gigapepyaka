@@ -200,6 +200,8 @@ target/release/giga bench-http \
 
 This performs real plain-HTTP, non-streaming requests and separates client latency, server worker latency, and client overhead. Do not describe direct generation as a network benchmark. Streaming HTTP benchmarking is not currently implemented.
 
+Add `--parallel 2` or `--parallel 4` to benchmark independent request cohorts. Each request receives a recorded fixed-width `[giga-request-NN] ` prefix. Every iteration runs the exact prompts both independently in serial and concurrently, alternating that order to reduce thermal/order bias. The primary cohort must have equal `WorkerTimings.prompt_tokens`; textual prefixes do not guarantee this, so unequal tokenization fails rather than producing an invalid comparison. Every concurrent hash must match its exact-prompt isolated result, with repeatability checked per prompt. JSON includes serial/concurrent wall latency, per-request client and worker TTFT/decode/TPOT, per-request and aggregate output tok/s, and latency/throughput ratios. Aggregate throughput is not a single-request latency claim, and the mode name deliberately does not assume that the server fuses batches. HTTP memory remains unavailable rather than estimated.
+
 See `docs/BENCHMARKS.md` for current results, historical controls, output hashes, Qwen targets, and numerical limitations.
 
 ## Tests

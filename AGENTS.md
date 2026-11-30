@@ -19,7 +19,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories.
 - `src/moe.rs`: legacy and grouped-Q8 routing/expert execution.
 - `src/engine.rs`: full 32-layer model, state, prefill, greedy generation.
-- `src/bench.rs`: repeated local round-trip and real HTTP client benchmarks, output hashes, JSON reports, and summaries.
+- `src/bench.rs`: repeated local round trips, isolated/serial/concurrent real-HTTP cohorts, per-prompt output hashes, JSON reports, and summaries.
 - `src/doctor.rs`: Apple Silicon/RAM/macOS/Metal detection and synthetic-profile compatibility tests.
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
 - `src/serve.rs`: local HTTP API, dedicated generation worker, and output parsing.
