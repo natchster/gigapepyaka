@@ -89,10 +89,10 @@ enum Command {
         /// Number of measured runs after warmups.
         #[arg(long, default_value_t = 3, value_parser = parse_positive_usize)]
         samples: usize,
-        /// Number of unmeasured warmup runs or isolated-serial+fused cohorts.
+        /// Number of unmeasured warmup runs or isolated-serial+batched cohorts.
         #[arg(long, default_value_t = 1)]
         warmups: usize,
-        /// Requests per fused cohort; values above 1 require --prompt-tokens and speculation off.
+        /// Requests per batched cohort; values above 1 require --prompt-tokens and speculation off.
         #[arg(long, default_value_t = 1, value_parser = parse_parallel)]
         parallel: usize,
         /// Save all samples, settings, hashes, and summaries as JSON.

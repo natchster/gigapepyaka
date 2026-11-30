@@ -583,7 +583,7 @@ impl LocalParallelCohort {
         Self::new(wall_seconds, None, prefill_seconds, requests, memory)
     }
 
-    fn fused(
+    fn batched(
         batch_wall_seconds: f64,
         wall_seconds: f64,
         requests: Vec<LocalParallelRequestSample>,
@@ -640,9 +640,9 @@ struct LocalParallelSample {
     sample: usize,
     execution_order: &'static str,
     isolated_serial: LocalParallelCohort,
-    fused_cohort: LocalParallelCohort,
-    latency_ratio_fused_over_isolated_serial: f64,
-    throughput_ratio_fused_over_isolated_serial: f64,
+    batched_cohort: LocalParallelCohort,
+    latency_ratio_batched_over_isolated_serial: f64,
+    throughput_ratio_batched_over_isolated_serial: f64,
 }
 
 impl LocalParallelSample {
@@ -650,21 +650,21 @@ impl LocalParallelSample {
         sample: usize,
         execution_order: &'static str,
         isolated_serial: LocalParallelCohort,
-        fused_cohort: LocalParallelCohort,
+        batched_cohort: LocalParallelCohort,
     ) -> Self {
-        let latency_ratio_fused_over_isolated_serial =
-            ratio(fused_cohort.wall_seconds, isolated_serial.wall_seconds);
-        let throughput_ratio_fused_over_isolated_serial = ratio(
-            fused_cohort.aggregate_output_tokens_per_second,
+        let latency_ratio_batched_over_isolated_serial =
+            ratio(batched_cohort.wall_seconds, isolated_serial.wall_seconds);
+        let throughput_ratio_batched_over_isolated_serial = ratio(
+            batched_cohort.aggregate_output_tokens_per_second,
             isolated_serial.aggregate_output_tokens_per_second,
         );
         Self {
             sample,
             execution_order,
             isolated_serial,
-            fused_cohort,
-            latency_ratio_fused_over_isolated_serial,
-            throughput_ratio_fused_over_isolated_serial,
+            batched_cohort,
+            latency_ratio_batched_over_isolated_serial,
+            throughput_ratio_batched_over_isolated_serial,
         }
     }
 }
@@ -754,7 +754,7 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
     let repeatability = local_parallel_repeatability(&prompts, &warmups, &samples);
     let report = LocalParallelBenchmarkReport {
         schema_version: 1,
-        mode: "local-parallel-isolated-serial-vs-fused-cohort",
+        mode: "local-parallel-isolated-serial-vs-batched-cohort",
         model_dir: config.model_dir.clone(),
         model_load_seconds,
         model_active_memory_bytes: model_memory.active_bytes,
@@ -784,7 +784,7 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
             execution_order: "ABBA over combined warmups and measured samples",
             serial_wall_definition: "sum of independently observed one-request-alone end-to-end latencies, including detokenization",
             input_timing: "raw deterministic prompts are built once before timing; template and tokenization seconds are zero; walls include BatchRequest preparation and detokenization",
-            end_to_end_definition: "isolated latency covers one request from preparation through its detokenization; fused latency covers the shared cohort start through each request's detokenization in stable request order after the batch returns",
+            end_to_end_definition: "isolated latency covers one request from preparation through its detokenization; batched latency covers the shared cohort start through each request's detokenization in stable request order after the batch returns",
             memory_scope: "process-global MLX active/cache/peak after each cohort; peak is reset at cohort start; no per-request memory is reported",
             requests: prompts,
         },
@@ -850,27 +850,27 @@ fn local_parallel_sample(
     sequence: usize,
 ) -> Result<LocalParallelSample> {
     let run_isolated = || local_parallel_isolated_serial(model, tokenizer, config, prompts);
-    let run_fused = || local_parallel_fused(model, tokenizer, config, prompts);
+    let run_batched = || local_parallel_batched(model, tokenizer, config, prompts);
     let isolated_first = isolated_serial_first(sequence);
-    let (isolated_serial, fused_cohort) = if isolated_first {
+    let (isolated_serial, batched_cohort) = if isolated_first {
         let isolated = run_isolated()?;
-        let fused = run_fused()?;
-        (isolated, fused)
+        let batched = run_batched()?;
+        (isolated, batched)
     } else {
-        let fused = run_fused()?;
+        let batched = run_batched()?;
         let isolated = run_isolated()?;
-        (isolated, fused)
+        (isolated, batched)
     };
     let execution_order = if isolated_first {
-        "isolated-serial_then_fused-cohort"
+        "isolated-serial_then_batched-cohort"
     } else {
-        "fused-cohort_then_isolated-serial"
+        "batched-cohort_then_isolated-serial"
     };
     Ok(LocalParallelSample::new(
         sample,
         execution_order,
         isolated_serial,
-        fused_cohort,
+        batched_cohort,
     ))
 }
 
@@ -919,7 +919,7 @@ fn local_parallel_isolated_serial(
     Ok(LocalParallelCohort::isolated_serial(requests, memory))
 }
 
-fn local_parallel_fused(
+fn local_parallel_batched(
     model: &GigaChat4,
     tokenizer: &LocalTokenizer,
     config: &LocalBenchmarkConfig,
@@ -940,11 +940,11 @@ fn local_parallel_fused(
     let batch_start = Instant::now();
     let mut results = model
         .generate_batch_with_prefill_chunk_size(&batch_requests, config.prefill_chunk_size)
-        .context("fused batch generation failed")?;
+        .context("batched batch generation failed")?;
     let batch_wall_seconds = batch_start.elapsed().as_secs_f64();
     if results.len() != prompts.len() {
         bail!(
-            "fused batch returned {} results for {} requests",
+            "batched batch returned {} results for {} requests",
             results.len(),
             prompts.len()
         );
@@ -954,7 +954,7 @@ fn local_parallel_fused(
     for (index, (prompt, result)) in prompts.iter().zip(results).enumerate() {
         if result.request_id != index {
             bail!(
-                "fused batch result request ID {} does not match stable request {}",
+                "batched batch result request ID {} does not match stable request {}",
                 result.request_id,
                 index + 1
             );
@@ -977,7 +977,7 @@ fn local_parallel_fused(
     }
     let wall_seconds = cohort_start.elapsed().as_secs_f64();
     let memory = MemorySnapshot::read()?;
-    Ok(LocalParallelCohort::fused(
+    Ok(LocalParallelCohort::batched(
         batch_wall_seconds,
         wall_seconds,
         requests,
@@ -999,21 +999,21 @@ fn validate_local_parallel_sample(
 ) -> Result<()> {
     if expected_outputs.len() != prompts.len()
         || sample.isolated_serial.requests.len() != prompts.len()
-        || sample.fused_cohort.requests.len() != prompts.len()
+        || sample.batched_cohort.requests.len() != prompts.len()
     {
         bail!("{label}: parallel result count does not match the prompt count");
     }
     for (index, prompt) in prompts.iter().enumerate() {
         let isolated = &sample.isolated_serial.requests[index];
-        let fused = &sample.fused_cohort.requests[index];
-        if isolated.request != prompt.request || fused.request != prompt.request {
+        let batched = &sample.batched_cohort.requests[index];
+        if isolated.request != prompt.request || batched.request != prompt.request {
             bail!(
                 "{label}: request {} is not in stable prompt order",
                 prompt.request
             );
         }
         if isolated.prompt_sha256 != prompt.prompt_sha256
-            || fused.prompt_sha256 != prompt.prompt_sha256
+            || batched.prompt_sha256 != prompt.prompt_sha256
         {
             bail!(
                 "{label}: request {} does not match its exact seeded prompt hash {}",
@@ -1021,13 +1021,13 @@ fn validate_local_parallel_sample(
                 prompt.prompt_sha256
             );
         }
-        if isolated.cancelled || fused.cancelled {
+        if isolated.cancelled || batched.cancelled {
             bail!(
                 "{label}: request {} was unexpectedly cancelled",
                 prompt.request
             );
         }
-        for (cohort, request) in [("isolated-serial", isolated), ("fused-cohort", fused)] {
+        for (cohort, request) in [("isolated-serial", isolated), ("batched-cohort", batched)] {
             let actual_hash = token_ids_sha256(&request.output_ids);
             if request.output_sha256 != actual_hash {
                 bail!(
@@ -1036,19 +1036,19 @@ fn validate_local_parallel_sample(
                 );
             }
         }
-        if fused.output_sha256 != isolated.output_sha256 {
+        if batched.output_sha256 != isolated.output_sha256 {
             bail!(
-                "{label}: fused-cohort output hash mismatch for request {} (seed {}, prompt hash {}): fused hash {} does not match exact-prompt isolated-serial hash {}",
+                "{label}: batched-cohort output hash mismatch for request {} (seed {}, prompt hash {}): batched hash {} does not match exact-prompt isolated-serial hash {}",
                 prompt.request,
                 prompt.seed,
                 prompt.prompt_sha256,
-                fused.output_sha256,
+                batched.output_sha256,
                 isolated.output_sha256
             );
         }
-        if fused.output_ids != isolated.output_ids {
+        if batched.output_ids != isolated.output_ids {
             bail!(
-                "{label}: fused-cohort output IDs differ from exact-prompt isolated-serial IDs for request {} (seed {}, prompt hash {})",
+                "{label}: batched-cohort output IDs differ from exact-prompt isolated-serial IDs for request {} (seed {}, prompt hash {})",
                 prompt.request,
                 prompt.seed,
                 prompt.prompt_sha256
@@ -1109,52 +1109,52 @@ fn local_parallel_summaries(samples: &[LocalParallelSample]) -> BTreeMap<String,
     );
     insert_summary(
         &mut summaries,
-        "fused_cohort_batch_wall_seconds",
+        "batched_cohort_batch_wall_seconds",
         samples
             .iter()
-            .filter_map(|sample| sample.fused_cohort.batch_wall_seconds),
+            .filter_map(|sample| sample.batched_cohort.batch_wall_seconds),
     );
     insert_summary(
         &mut summaries,
-        "fused_cohort_wall_seconds",
+        "batched_cohort_wall_seconds",
         samples
             .iter()
-            .map(|sample| sample.fused_cohort.wall_seconds),
+            .map(|sample| sample.batched_cohort.wall_seconds),
     );
     insert_summary(
         &mut summaries,
-        "fused_cohort_prefill_seconds",
+        "batched_cohort_prefill_seconds",
         samples
             .iter()
-            .filter_map(|sample| sample.fused_cohort.prefill_seconds),
+            .filter_map(|sample| sample.batched_cohort.prefill_seconds),
     );
     insert_summary(
         &mut summaries,
-        "fused_cohort_aggregate_prefill_tokens_per_second",
+        "batched_cohort_aggregate_prefill_tokens_per_second",
         samples
             .iter()
-            .filter_map(|sample| sample.fused_cohort.aggregate_prefill_tokens_per_second),
+            .filter_map(|sample| sample.batched_cohort.aggregate_prefill_tokens_per_second),
     );
     insert_summary(
         &mut summaries,
-        "fused_cohort_aggregate_output_tokens_per_second",
+        "batched_cohort_aggregate_output_tokens_per_second",
         samples
             .iter()
-            .map(|sample| sample.fused_cohort.aggregate_output_tokens_per_second),
+            .map(|sample| sample.batched_cohort.aggregate_output_tokens_per_second),
     );
     insert_summary(
         &mut summaries,
-        "latency_ratio_fused_over_isolated_serial",
+        "latency_ratio_batched_over_isolated_serial",
         samples
             .iter()
-            .map(|sample| sample.latency_ratio_fused_over_isolated_serial),
+            .map(|sample| sample.latency_ratio_batched_over_isolated_serial),
     );
     insert_summary(
         &mut summaries,
-        "throughput_ratio_fused_over_isolated_serial",
+        "throughput_ratio_batched_over_isolated_serial",
         samples
             .iter()
-            .map(|sample| sample.throughput_ratio_fused_over_isolated_serial),
+            .map(|sample| sample.throughput_ratio_batched_over_isolated_serial),
     );
     summaries
 }
@@ -1176,7 +1176,11 @@ fn local_parallel_repeatability(
                         .output_sha256
                         .clone(),
                 );
-                warmup_hashes.push(sample.fused_cohort.requests[request].output_sha256.clone());
+                warmup_hashes.push(
+                    sample.batched_cohort.requests[request]
+                        .output_sha256
+                        .clone(),
+                );
             }
             for sample in samples {
                 measured_hashes.push(
@@ -1184,7 +1188,11 @@ fn local_parallel_repeatability(
                         .output_sha256
                         .clone(),
                 );
-                measured_hashes.push(sample.fused_cohort.requests[request].output_sha256.clone());
+                measured_hashes.push(
+                    sample.batched_cohort.requests[request]
+                        .output_sha256
+                        .clone(),
+                );
             }
             let repeatability =
                 repeatability(&warmup_hashes, &measured_hashes, |hash| hash.as_str());
@@ -1227,12 +1235,12 @@ fn print_local_parallel_report(report: &LocalParallelBenchmarkReport) {
             sample.sample, sample.execution_order
         );
         print_local_parallel_cohort("isolated-serial", &sample.isolated_serial);
-        print_local_parallel_cohort("fused-cohort", &sample.fused_cohort);
+        print_local_parallel_cohort("batched-cohort", &sample.batched_cohort);
         println!(
-            "sample {}: fused-cohort/isolated-serial wall ratio {:.6}, aggregate throughput ratio {:.6}",
+            "sample {}: batched-cohort/isolated-serial wall ratio {:.6}, aggregate throughput ratio {:.6}",
             sample.sample,
-            sample.latency_ratio_fused_over_isolated_serial,
-            sample.throughput_ratio_fused_over_isolated_serial
+            sample.latency_ratio_batched_over_isolated_serial,
+            sample.throughput_ratio_batched_over_isolated_serial
         );
     }
     print_summaries(&report.summaries);
@@ -2315,7 +2323,7 @@ mod tests {
 
     fn test_local_parallel_sample(
         isolated_outputs: &[Vec<u32>],
-        fused_outputs: &[Vec<u32>],
+        batched_outputs: &[Vec<u32>],
     ) -> (Vec<LocalParallelPrompt>, LocalParallelSample) {
         let prompts = local_parallel_prompts(8, 10, isolated_outputs.len()).unwrap();
         let isolated = isolated_outputs
@@ -2323,7 +2331,7 @@ mod tests {
             .zip(&prompts)
             .map(|(output, prompt)| test_local_request(prompt, output.clone(), 0.5))
             .collect();
-        let fused = fused_outputs
+        let batched = batched_outputs
             .iter()
             .zip(&prompts)
             .map(|(output, prompt)| test_local_request(prompt, output.clone(), 0.4))
@@ -2335,9 +2343,9 @@ mod tests {
         };
         let sample = LocalParallelSample::new(
             1,
-            "isolated-serial_then_fused-cohort",
+            "isolated-serial_then_batched-cohort",
             LocalParallelCohort::isolated_serial(isolated, memory),
-            LocalParallelCohort::fused(0.3, 0.4, fused, memory),
+            LocalParallelCohort::batched(0.3, 0.4, batched, memory),
         );
         (prompts, sample)
     }
@@ -2473,40 +2481,40 @@ mod tests {
         let orders = (0..8)
             .map(|sequence| {
                 if isolated_serial_first(sequence) {
-                    "isolated-serial_then_fused-cohort"
+                    "isolated-serial_then_batched-cohort"
                 } else {
-                    "fused-cohort_then_isolated-serial"
+                    "batched-cohort_then_isolated-serial"
                 }
             })
             .collect::<Vec<_>>();
         assert_eq!(
             orders,
             [
-                "isolated-serial_then_fused-cohort",
-                "fused-cohort_then_isolated-serial",
-                "fused-cohort_then_isolated-serial",
-                "isolated-serial_then_fused-cohort",
-                "isolated-serial_then_fused-cohort",
-                "fused-cohort_then_isolated-serial",
-                "fused-cohort_then_isolated-serial",
-                "isolated-serial_then_fused-cohort",
+                "isolated-serial_then_batched-cohort",
+                "batched-cohort_then_isolated-serial",
+                "batched-cohort_then_isolated-serial",
+                "isolated-serial_then_batched-cohort",
+                "isolated-serial_then_batched-cohort",
+                "batched-cohort_then_isolated-serial",
+                "batched-cohort_then_isolated-serial",
+                "isolated-serial_then_batched-cohort",
             ]
         );
     }
 
     #[test]
-    fn local_parallel_aggregation_uses_serial_sum_and_fused_wall() {
+    fn local_parallel_aggregation_uses_serial_sum_and_batched_wall() {
         let prompts = local_parallel_prompts(12, 20, 2).unwrap();
         let isolated = vec![
             test_local_request(&prompts[0], vec![1, 2], 0.25),
             test_local_request(&prompts[1], vec![3, 4, 5], 0.75),
         ];
-        let mut fused = vec![
+        let mut batched = vec![
             test_local_request(&prompts[0], vec![1, 2], 0.45),
             test_local_request(&prompts[1], vec![3, 4, 5], 0.5),
         ];
-        fused[0].stopped_on_eos = true;
-        fused[0].early_eos = true;
+        batched[0].stopped_on_eos = true;
+        batched[0].early_eos = true;
         let memory = MemorySnapshot {
             active_bytes: 100,
             cache_bytes: 20,
@@ -2514,9 +2522,9 @@ mod tests {
         };
         let sample = LocalParallelSample::new(
             1,
-            "isolated-serial_then_fused-cohort",
+            "isolated-serial_then_batched-cohort",
             LocalParallelCohort::isolated_serial(isolated, memory),
-            LocalParallelCohort::fused(0.4, 0.5, fused, memory),
+            LocalParallelCohort::batched(0.4, 0.5, batched, memory),
         );
 
         assert_eq!(sample.isolated_serial.wall_seconds, 1.0);
@@ -2528,24 +2536,27 @@ mod tests {
             sample.isolated_serial.aggregate_output_tokens_per_second,
             5.0
         );
-        assert_eq!(sample.fused_cohort.batch_wall_seconds, Some(0.4));
-        assert_eq!(sample.fused_cohort.wall_seconds, 0.5);
-        assert_eq!(sample.fused_cohort.request_end_to_end_sum_seconds, 0.95);
-        assert_eq!(sample.fused_cohort.prefill_seconds, Some(0.1));
-        assert_eq!(sample.fused_cohort.request_prefill_seconds_sum, Some(0.2));
-        assert_eq!(sample.fused_cohort.total_prompt_tokens, 24);
-        assert_eq!(sample.fused_cohort.total_output_tokens, 5);
-        assert_eq!(sample.fused_cohort.early_eos_requests, 1);
-        assert_eq!(sample.fused_cohort.aggregate_output_tokens_per_second, 10.0);
-        assert_eq!(sample.latency_ratio_fused_over_isolated_serial, 0.5);
-        assert_eq!(sample.throughput_ratio_fused_over_isolated_serial, 2.0);
-        assert_eq!(sample.fused_cohort.active_memory_bytes, 100);
-        assert_eq!(sample.fused_cohort.cache_memory_bytes, 20);
-        assert_eq!(sample.fused_cohort.peak_memory_bytes, 200);
+        assert_eq!(sample.batched_cohort.batch_wall_seconds, Some(0.4));
+        assert_eq!(sample.batched_cohort.wall_seconds, 0.5);
+        assert_eq!(sample.batched_cohort.request_end_to_end_sum_seconds, 0.95);
+        assert_eq!(sample.batched_cohort.prefill_seconds, Some(0.1));
+        assert_eq!(sample.batched_cohort.request_prefill_seconds_sum, Some(0.2));
+        assert_eq!(sample.batched_cohort.total_prompt_tokens, 24);
+        assert_eq!(sample.batched_cohort.total_output_tokens, 5);
+        assert_eq!(sample.batched_cohort.early_eos_requests, 1);
+        assert_eq!(
+            sample.batched_cohort.aggregate_output_tokens_per_second,
+            10.0
+        );
+        assert_eq!(sample.latency_ratio_batched_over_isolated_serial, 0.5);
+        assert_eq!(sample.throughput_ratio_batched_over_isolated_serial, 2.0);
+        assert_eq!(sample.batched_cohort.active_memory_bytes, 100);
+        assert_eq!(sample.batched_cohort.cache_memory_bytes, 20);
+        assert_eq!(sample.batched_cohort.peak_memory_bytes, 200);
     }
 
     #[test]
-    fn local_parallel_oracle_checks_each_prompt_fused_output_and_repeats() {
+    fn local_parallel_oracle_checks_each_prompt_batched_output_and_repeats() {
         let (prompts, first) =
             test_local_parallel_sample(&[vec![1, 2], vec![3, 4]], &[vec![1, 2], vec![3, 4]]);
         let (_, second) =
@@ -2560,15 +2571,15 @@ mod tests {
                 && entry.repeatability.unique_output_hashes == 1
         }));
 
-        let (_, fused_mismatch) =
+        let (_, batched_mismatch) =
             test_local_parallel_sample(&[vec![1, 2], vec![3, 4]], &[vec![1, 2], vec![3, 9]]);
         let error =
-            validate_local_parallel_sample(&fused_mismatch, &prompts, "sample 2", &mut expected)
+            validate_local_parallel_sample(&batched_mismatch, &prompts, "sample 2", &mut expected)
                 .unwrap_err()
                 .to_string();
         assert!(error.contains("request 2"), "{error}");
         assert!(
-            error.contains("fused-cohort output hash mismatch"),
+            error.contains("batched-cohort output hash mismatch"),
             "{error}"
         );
         assert!(error.contains("exact-prompt isolated-serial"), "{error}");

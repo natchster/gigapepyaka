@@ -199,7 +199,7 @@ target/release/giga bench \
   --warmups 1
 ```
 
-Parallel local mode requires deterministic raw prompts and `--speculation off`; text prompts and NextN/DFlash are explicitly rejected. Seeds are derived with checked addition, producing distinct equal-length prefixes. Each warmup/sample runs isolated requests and one fused cohort in alternating ABBA order. Isolated end-to-end latencies also define the serial baseline. The report checks exact IDs and hashes per prompt, records worker TTFT/TPOT and per-request/aggregate output tok/s, and keeps MLX active/cache/peak memory cohort-global. Fused result-availability latency includes detokenization in stable request order; it is not a streamed completion timestamp. Aggregate cohort throughput is not a single-request latency or parity claim.
+Parallel local mode requires deterministic raw prompts and `--speculation off`; text prompts and NextN/DFlash are explicitly rejected. Seeds are derived with checked addition, producing distinct equal-length prefixes. Each warmup/sample runs isolated requests and one batched cohort in alternating ABBA order. Isolated end-to-end latencies also define the serial baseline. The report checks exact IDs and hashes per prompt, records worker TTFT/TPOT and per-request/aggregate output tok/s, and keeps MLX active/cache/peak memory cohort-global. Batched result-availability latency includes detokenization in stable request order; it is not a streamed completion timestamp. Aggregate cohort throughput is not a single-request latency or parity claim.
 
 ## Benchmark real HTTP requests
 

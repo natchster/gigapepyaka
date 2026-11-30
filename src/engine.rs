@@ -120,34 +120,14 @@ impl DecoderLayer {
         if x.ndim() != 2 || x.shape()[0] as usize != states.len() {
             bail!("batch decode input must have shape [active requests, hidden]");
         }
-        let normalized = self.input_layernorm.forward(x)?;
-        let mut attention_outputs = Vec::with_capacity(states.len());
-        for (row, state) in states.iter_mut().enumerate() {
-            let input = normalized.try_index(row as i32)?;
-            let output = match (&self.attention, &mut state.layers[layer_index]) {
-                (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
-                    attention.decode(&input, state)?
-                }
-                (Attention::Mla(attention), LayerState::Mla(state)) => {
-                    attention.decode_token(&input, state)?
-                }
-                _ => bail!("layer attention and generation state types do not match"),
-            };
-            attention_outputs.push(output);
-        }
-        let attention = ops::stack(&attention_outputs, 0)?;
-        let x = x.add(self.post_self_attn_layernorm.forward(&attention)?)?;
-        let normalized = self.post_attention_layernorm.forward(&x)?;
-        let feedforward = match &self.feedforward {
-            FeedForward::Dense(mlp) => {
-                let outputs = (0..states.len())
-                    .map(|row| Ok(mlp.forward(&normalized.try_index(row as i32)?)?))
-                    .collect::<Result<Vec<_>>>()?;
-                ops::stack(&outputs, 0)?
-            }
-            FeedForward::MoE(moe) => moe.forward_batch_decode(&normalized)?,
-        };
-        Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
+        let outputs = states
+            .iter_mut()
+            .enumerate()
+            .map(|(row, state)| {
+                Ok(self.forward(&x.try_index(row as i32)?, &mut state.layers[layer_index])?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ops::stack(&outputs, 0)?)
     }
 
     fn forward_batch_chunk(
@@ -160,52 +140,19 @@ impl DecoderLayer {
         if x.ndim() != 3 || x.shape()[0] as usize != states.len() {
             bail!("batch prefill input must have shape [active requests, tokens, hidden]");
         }
-        let normalized = batch_gated_norm(&self.input_layernorm, x)?;
-        let mut attention_outputs = Vec::with_capacity(states.len());
-        for (row, state) in states.iter_mut().enumerate() {
-            let input = normalized.try_index(row as i32)?;
-            let output = match (&self.attention, &mut state.layers[layer_index]) {
-                (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
-                    attention.prefill_chunk(&input, state, prompt_tokens)?
-                }
-                (Attention::Mla(attention), LayerState::Mla(state)) => {
-                    attention.prefill_chunk(&input, state)?
-                }
-                _ => bail!("layer attention and generation state types do not match"),
-            };
-            attention_outputs.push(output);
-        }
-        let attention = ops::stack(&attention_outputs, 0)?;
-        let attention = batch_gated_norm(&self.post_self_attn_layernorm, &attention)?;
-        let x = x.add(attention)?;
-        let normalized = batch_gated_norm(&self.post_attention_layernorm, &x)?;
-        let shape = normalized.shape();
-        let feedforward = match &self.feedforward {
-            FeedForward::Dense(mlp) => {
-                let outputs = (0..states.len())
-                    .map(|row| Ok(mlp.forward(&normalized.try_index(row as i32)?)?))
-                    .collect::<Result<Vec<_>>>()?;
-                ops::stack(&outputs, 0)?
-            }
-            FeedForward::MoE(moe) => {
-                let flat = normalized.reshape(&[shape[0] * shape[1], shape[2]])?;
-                moe.forward_chunk_with_exact_groups(&flat, shape[1] as usize)?
-                    .reshape(shape)?
-            }
-        };
-        let feedforward = batch_gated_norm(&self.post_feedforward_layernorm, &feedforward)?;
-        Ok(x.add(feedforward)?)
+        let outputs = states
+            .iter_mut()
+            .enumerate()
+            .map(|(row, state)| {
+                Ok(self.forward_chunk(
+                    &x.try_index(row as i32)?,
+                    &mut state.layers[layer_index],
+                    prompt_tokens,
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ops::stack(&outputs, 0)?)
     }
-}
-
-fn batch_gated_norm(norm: &GatedNorm, x: &Array) -> Result<Array> {
-    if x.ndim() != 3 {
-        bail!("batch norm input must have shape [active requests, tokens, hidden]");
-    }
-    let shape = x.shape();
-    Ok(norm
-        .forward(&x.reshape(&[shape[0] * shape[1], shape[2]])?)?
-        .reshape(shape)?)
 }
 
 #[derive(Debug, Clone)]

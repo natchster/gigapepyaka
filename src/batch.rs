@@ -942,4 +942,94 @@ mod tests {
         assert_eq!(results[1].output_ids, ordinary.output_ids[..12]);
         assert!(!results[1].stopped_on_eos);
     }
+
+    #[test]
+    fn real_batch_distinct_128_prompts_match_single_state_and_fixed64() {
+        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
+        use std::path::PathBuf;
+
+        use crate::bench::deterministic_prompt;
+
+        let root = std::env::var_os("GIGACHAT_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
+            });
+        let model = GigaChat4::load(&root).unwrap();
+        let prompts = [deterministic_prompt(128, 0), deterministic_prompt(128, 1)];
+        let ordinary_outputs = prompts
+            .iter()
+            .map(|prompt| model.generate(prompt, 64, u32::MAX).unwrap().output_ids)
+            .collect::<Vec<_>>();
+
+        let mut ordinary_states = prompts
+            .iter()
+            .map(|prompt| {
+                let mut state = model.initial_state().unwrap();
+                let logits = model.prefill(prompt, &mut state).unwrap();
+                (state, logits)
+            })
+            .collect::<Vec<_>>();
+        let mut packed_states = vec![
+            model.initial_state().unwrap(),
+            model.initial_state().unwrap(),
+        ];
+        let packed_logits = {
+            let prompts = prompts.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let mut states = packed_states.iter_mut().collect::<Vec<_>>();
+            model.prefill_batch(&prompts, &mut states, 1024).unwrap()
+        };
+        for row in 0..prompts.len() {
+            compare_array(
+                &format!("distinct 128 prefill row {row} logits"),
+                &packed_logits.try_index(row as i32).unwrap(),
+                &ordinary_states[row].1,
+            );
+            compare_states(
+                &format!("distinct 128 prefill row {row}"),
+                &packed_states[row],
+                &ordinary_states[row].0,
+            );
+        }
+
+        for step in 0..16 {
+            let tokens = [ordinary_outputs[0][step], ordinary_outputs[1][step]];
+            let ordinary_logits = ordinary_states
+                .iter_mut()
+                .zip(tokens)
+                .map(|((state, _), token)| {
+                    model.forward_token_for_greedy(&Array::from_slice(&[token], &[1]), state)
+                })
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let packed_logits = {
+                let mut states = packed_states.iter_mut().collect::<Vec<_>>();
+                model
+                    .forward_batch_tokens_for_greedy(&tokens, &mut states)
+                    .unwrap()
+            };
+            for row in 0..prompts.len() {
+                compare_array(
+                    &format!("distinct 128 teacher-forced step {step} row {row} logits"),
+                    &packed_logits.try_index(row as i32).unwrap(),
+                    &ordinary_logits[row],
+                );
+                compare_states(
+                    &format!("distinct 128 teacher-forced step {step} row {row}"),
+                    &packed_states[row],
+                    &ordinary_states[row].0,
+                );
+            }
+        }
+
+        let results = model
+            .generate_batch(&[
+                BatchRequest::new(prompts[0].clone(), 64, u32::MAX),
+                BatchRequest::new(prompts[1].clone(), 64, u32::MAX),
+            ])
+            .unwrap();
+        for row in 0..prompts.len() {
+            assert_eq!(results[row].output_ids, ordinary_outputs[row]);
+        }
+    }
 }
