@@ -658,6 +658,34 @@ Multi-chunk Russian-prompt prefill logits and all recurrent/convolution/MLA/inde
 
 The local `giga bench --parallel 2|4` harness uses checked distinct seeds, equal raw prompt lengths, isolated-serial/batched ABBA execution, exact per-prompt ID/hash oracles, and process-global MLX memory. It reports batch and end-to-end walls, worker TTFT/TPOT, aggregate prefill/output throughput, and per-request output rates. The serial wall is defined as the sum of isolated request end-to-end latencies. Batched result-availability latency includes stable-order detokenization after the batch returns, so it is not a streamed completion timestamp. No numerical equality implies a performance win.
 
+### Measured B=2/4 cohorts at `3e9c1ee`
+
+All rows use the local M4 Pro/64 GB, AC power, no recorded thermal warning, ordinary greedy mode, 1024-token chunks, EOS disabled, and distinct SplitMix64 seed-zero-derived prompts. Fixed64 rows use two warmups plus five measured isolated/batched pairs. One-token rows at 1K use two warmups and five samples; 2K/2049 use one warmup and three samples. Serial wall is the sum of exact-prompt isolated end-to-end latencies. Batched wall includes generation and detokenization. The current exact fallback runs each decoder layer per request; these are scheduler/joint-readback results, **not** pooled-expert or fused-kernel gains. Raw JSON/logs are retained locally under `target/cohort-3e9c1ee/`.
+
+Fixed64 end-to-end cohorts:
+
+| Tokens | Batch | Serial mean, s | Batched mean, s | Batched range, s | Batched aggregate tok/s | Batched/serial aggregate ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 2 | 3.74 | 3.65 | 3.64–3.65 | 35.1 | 1.02x |
+| 128 | 4 | 7.58 | 7.24 | 7.10–7.34 | 35.3 | 1.05x |
+| 512 | 2 | 5.16 | 6.46 | 5.38–10.55 | 21.3 | 0.86x |
+| 512 | 4 | 10.80 | 11.13 | 10.84–11.89 | 23.0 | 0.97x |
+
+The exact mean ratios are +2.4%/+4.7% at 128 and −14.2%/−2.8% at 512. B=2/512 contains a 10.55 s batched tail versus a 5.46 s median; it is retained. B=4/512 also has an 11.78 s isolated-serial tail. The 512 path is therefore not a promoted speedup.
+
+One-token prefill cohorts:
+
+| Tokens | Batch | Serial mean, s | Batched mean, s | Batched aggregate prefill tok/s | Mean ratio | Median ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 2 | 3.51 | 3.41 | 600.9 | 1.03x | 1.02x |
+| 1024 | 4 | 7.72 | 6.78 | 604.5 | 1.14x | 1.09x |
+| 2048 | 2 | 7.80 | 7.42 | 553.7 | 1.05x | 1.08x |
+| 2048 | 4 | 15.85 | 16.15 | 512.8 | 0.99x | 0.93x |
+| 2049 | 2 | 8.12 | 7.67 | 535.2 | 1.06x | 1.08x |
+| 2049 | 4 | 16.67 | 18.30 | 458.1 | 0.93x | 0.90x |
+
+B=4/1K includes a 9.49 s isolated-serial tail versus a 7.31 s median, so its mean gain must not replace the 8.9% median result. B=4 at 2K/2049 slows from 13.92/14.81 s when following serial execution to 17.73/21.35 s in the first measured batch-first position; this order/memory effect is unresolved. Maximum observed batched peak MLX memory is 41.42 GiB at B=4/2049. All prompts at all lengths, including sparse DSA at 2049, match their isolated IDs and per-prompt hashes across warmups and samples. These mixed results do not meet a blanket no-regression promotion rule.
+
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen reference | Status |

@@ -110,6 +110,8 @@ The Qwen reference is **53.7 decode tok/s**. Current ordinary decode is 81.2% of
 
 Raw Qwen parity is a stretch goal. Architecture-normalized planning scenarios are **about 670–740 prefill tok/s at 1K** and **46–48 decode tok/s**, based on active bytes, FLOPs, cache/state traffic, and expert reuse. These are estimates, not measured replacements for the public reference; see [the normalization analysis](docs/RESEARCH.md#architecture-normalized-qwen-comparison).
 
+Opt-in B=2/4 cohorts are numerically checked against each prompt's isolated output. At 128 fixed64 they improve aggregate throughput by **2.4%/4.7%**; at 1K prefill the mean change is **+2.9%/+14.0%**, with B=4's median gain **8.9%** because of a serial outlier. Results are mixed: 512 fixed64 and B=4 at 2K regress. The current exact fallback does not pool model operations or experts. See [cohort ranges, outliers, and memory](docs/BENCHMARKS.md#measured-b24-cohorts-at-3e9c1ee).
+
 ## Benchmark commands
 
 Local repeated round trips:
