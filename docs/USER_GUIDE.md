@@ -212,6 +212,12 @@ Tests cover local package validation, malformed SafeTensors, Q8 arithmetic, mode
 
 Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when it is not at the default path. Missing required fixtures fail rather than silently passing.
 
+### Native MLX compatibility
+
+The supported default is the published `mlx-rs 0.34.0` dependency with its MLX 0.32.2 native build. Do not replace it with an arbitrary `MLX_SYS_PREBUILT` installation: `mlx-sys` requires the native version pinned by its mlx-c API. A source override to MLX 0.32.5 does not compile with the current mlx-c attention API. The upstream-main `mlx-sys 0.8.0` / MLX 0.32.4 tuple builds with unchanged Giga code, but is not an approved upgrade: it changes direct-convolution rounding and the ordinary fixed64 output hash. Its seven-token Russian answer remains correct, but that is not sufficient compatibility evidence. No backend cold/warm speedup is advertised, and the default remains 0.32.2. See `docs/RESEARCH.md` section 7 for exact revisions and Q8 probe results.
+
+Newer `MLX_METAL_RUNTIME_COMPILE=0` is not available in the default or the tested 0.32.4 tuple. Giga's custom Metal kernels intentionally require runtime source compilation when their compiled libraries are not already loaded, so a future runtime-JIT rejection check must distinguish those kernels from unexpected stock-kernel compilation. Residency-refresh and wired-limit controls are not enabled by Giga; do not change global `sysctl` wired-memory settings for an experiment.
+
 ## Experimental controls and fallbacks
 
 DFlash2 requires the matching local `dflash_draft/config.json` and `dflash_draft/model.safetensors` from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`. The loader never downloads them; it validates the complete configuration, all 165 BF16 tensor names/shapes, strict SafeTensors offsets, and weight SHA-256 `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`. Missing or mismatched files fail before generation. Rust DFlash returns the documented seven IDs and fixed-64 golden hash, but its measured 33.0 decode tok/s is 24.1% slower than ordinary decoding on that fixture. Ordinary generation remains the default.
