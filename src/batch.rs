@@ -1,0 +1,945 @@
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use mlx_rs::{Array, ops::indexing, transforms};
+use serde::Serialize;
+
+use crate::{
+    engine::{GenerationResult, GenerationState, GigaChat4},
+    speculation::SpeculationMode,
+};
+
+pub const MAX_BATCH_SIZE: usize = 4;
+pub type BatchRequestId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRequest {
+    pub prompt_ids: Vec<u32>,
+    pub max_tokens: usize,
+    pub eos_token_id: u32,
+}
+
+impl BatchRequest {
+    pub fn new(prompt_ids: Vec<u32>, max_tokens: usize, eos_token_id: u32) -> Self {
+        Self {
+            prompt_ids,
+            max_tokens,
+            eos_token_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchResult {
+    pub request_id: BatchRequestId,
+    pub output_ids: Vec<u32>,
+    pub stopped_on_eos: bool,
+    pub cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_tokens_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tokens_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_to_first_token_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_per_output_token_seconds: Option<f64>,
+}
+
+impl BatchResult {
+    pub(crate) fn from_single(result: GenerationResult) -> Self {
+        let output_count = result.output_ids.len();
+        let decode_tokens = output_count.saturating_sub(1);
+        Self {
+            request_id: 0,
+            output_ids: result.output_ids,
+            stopped_on_eos: result.stopped_on_eos,
+            cancelled: false,
+            prefill_seconds: Some(result.prefill_seconds),
+            decode_seconds: Some(result.decode_seconds),
+            prefill_tokens_per_second: Some(result.prefill_tokens_per_second),
+            decode_tokens_per_second: Some(result.decode_tokens_per_second),
+            time_to_first_token_seconds: Some(result.prefill_seconds),
+            time_per_output_token_seconds: (decode_tokens > 0)
+                .then_some(result.decode_seconds / decode_tokens as f64),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchToken {
+    pub request_id: BatchRequestId,
+    pub token: u32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BatchStep {
+    pub emitted: Vec<BatchToken>,
+    pub completed: Vec<BatchRequestId>,
+}
+
+#[derive(Debug)]
+struct BatchSlot {
+    request_id: BatchRequestId,
+    prompt_ids: Vec<u32>,
+    max_tokens: usize,
+    eos_token_id: u32,
+    state: GenerationState,
+    output_ids: Vec<u32>,
+    candidate: Option<u32>,
+    decode_started: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchCompletion {
+    Eos,
+    Limit,
+    Cancelled,
+}
+
+impl BatchSlot {
+    fn finish(
+        mut self,
+        completion: BatchCompletion,
+        completed_at: Instant,
+        prefill_elapsed: Option<Duration>,
+    ) -> BatchResult {
+        let output_count = self.output_ids.len();
+        let decode_tokens = output_count.saturating_sub(1);
+        let decode_elapsed = self.decode_started.map(|start| {
+            completed_at
+                .checked_duration_since(start)
+                .unwrap_or(Duration::ZERO)
+        });
+        BatchResult {
+            request_id: self.request_id,
+            output_ids: std::mem::take(&mut self.output_ids),
+            stopped_on_eos: completion == BatchCompletion::Eos,
+            cancelled: completion == BatchCompletion::Cancelled,
+            prefill_seconds: prefill_elapsed.map(seconds),
+            decode_seconds: decode_elapsed.map(seconds),
+            prefill_tokens_per_second: prefill_elapsed
+                .map(|elapsed| self.prompt_ids.len() as f64 / seconds(elapsed)),
+            decode_tokens_per_second: decode_elapsed
+                .map(|elapsed| decode_tokens as f64 / seconds(elapsed)),
+            time_to_first_token_seconds: prefill_elapsed.map(seconds),
+            time_per_output_token_seconds: decode_elapsed.and_then(|elapsed| {
+                (decode_tokens > 0).then_some(seconds(elapsed) / decode_tokens as f64)
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BatchSession {
+    active: Vec<BatchSlot>,
+    completed: Vec<BatchResult>,
+    request_count: usize,
+    prefill_chunk_size: usize,
+    prefill_elapsed: Option<Duration>,
+    prefilled: bool,
+}
+
+impl BatchSession {
+    pub(crate) fn new(
+        model: &GigaChat4,
+        requests: &[BatchRequest],
+        prefill_chunk_size: usize,
+        speculation: SpeculationMode,
+    ) -> Result<Self> {
+        validate_batch_request_options(requests, prefill_chunk_size, speculation)?;
+        let active = requests
+            .iter()
+            .enumerate()
+            .map(|(request_id, request)| {
+                Ok(BatchSlot {
+                    request_id,
+                    prompt_ids: request.prompt_ids.clone(),
+                    max_tokens: request.max_tokens,
+                    eos_token_id: request.eos_token_id,
+                    state: model.initial_state()?,
+                    output_ids: Vec::with_capacity(request.max_tokens),
+                    candidate: None,
+                    decode_started: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            active,
+            completed: Vec::with_capacity(requests.len()),
+            request_count: requests.len(),
+            prefill_chunk_size,
+            prefill_elapsed: None,
+            prefilled: false,
+        })
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.request_count
+    }
+
+    pub fn active_len(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn active_request_ids(&self) -> Vec<BatchRequestId> {
+        self.active.iter().map(|slot| slot.request_id).collect()
+    }
+
+    pub fn is_prefilled(&self) -> bool {
+        self.prefilled
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    pub fn position(&self, request_id: BatchRequestId) -> Option<usize> {
+        self.active
+            .iter()
+            .find(|slot| slot.request_id == request_id)
+            .map(|slot| slot.state.position())
+    }
+
+    pub fn output_ids(&self, request_id: BatchRequestId) -> Option<&[u32]> {
+        if let Some(slot) = self
+            .active
+            .iter()
+            .find(|slot| slot.request_id == request_id)
+        {
+            return Some(&slot.output_ids);
+        }
+        self.completed
+            .iter()
+            .find(|result| result.request_id == request_id)
+            .map(|result| result.output_ids.as_slice())
+    }
+
+    pub fn results(&self) -> &[BatchResult] {
+        &self.completed
+    }
+
+    pub fn into_results(mut self) -> Vec<BatchResult> {
+        self.completed.sort_by_key(|result| result.request_id);
+        self.completed
+    }
+
+    pub fn cancel(&mut self, request_id: BatchRequestId) -> Result<BatchResult> {
+        let index = self
+            .active
+            .iter()
+            .position(|slot| slot.request_id == request_id)
+            .ok_or_else(|| anyhow::anyhow!("batch request slot {request_id} is not active"))?;
+        let result = self.active.remove(index).finish(
+            BatchCompletion::Cancelled,
+            Instant::now(),
+            self.prefill_elapsed,
+        );
+        self.completed.push(result.clone());
+        Ok(result)
+    }
+
+    pub fn prefill(&mut self, model: &GigaChat4) -> Result<()> {
+        if self.prefilled {
+            bail!("batch session has already been prefilled");
+        }
+        if self.active.is_empty() {
+            bail!("cannot prefill a batch with no active requests");
+        }
+        let started = Instant::now();
+        let logits = {
+            let owned_prompts = self
+                .active
+                .iter()
+                .map(|slot| slot.prompt_ids.clone())
+                .collect::<Vec<_>>();
+            let prompts = owned_prompts.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let mut states = self
+                .active
+                .iter_mut()
+                .map(|slot| &mut slot.state)
+                .collect::<Vec<_>>();
+            model.prefill_batch(&prompts, &mut states, self.prefill_chunk_size)?
+        };
+        let request_ids = self.active_request_ids();
+        let candidates = BatchGreedyCandidate::new(&logits)?.read(&request_ids)?;
+        for (slot, candidate) in self.active.iter_mut().zip(candidates) {
+            slot.candidate = Some(candidate);
+        }
+        self.prefill_elapsed = Some(started.elapsed());
+        let decode_started = Instant::now();
+        for slot in &mut self.active {
+            slot.decode_started = Some(decode_started);
+        }
+        self.prefilled = true;
+        Ok(())
+    }
+
+    pub fn decode_step(&mut self, model: &GigaChat4) -> Result<BatchStep> {
+        if !self.prefilled {
+            bail!("batch decode requires a completed batch prefill");
+        }
+        if self.active.is_empty() {
+            return Ok(BatchStep::default());
+        }
+        for slot in &self.active {
+            if slot.candidate.is_none() {
+                bail!(
+                    "batch request slot {} has no greedy candidate",
+                    slot.request_id
+                );
+            }
+            if slot.output_ids.len() >= slot.max_tokens {
+                bail!(
+                    "batch request slot {} remained active after reaching its token limit",
+                    slot.request_id
+                );
+            }
+        }
+
+        let (step, continuations) = self.consume_candidates()?;
+        if continuations.is_empty() {
+            return Ok(step);
+        }
+        if continuations.len() != self.active.len() {
+            bail!("batch continuation count does not match the compacted active rows");
+        }
+        let logits = {
+            let mut states = self
+                .active
+                .iter_mut()
+                .map(|slot| &mut slot.state)
+                .collect::<Vec<_>>();
+            model.forward_batch_tokens_for_greedy(&continuations, &mut states)?
+        };
+        let request_ids = self.active_request_ids();
+        let candidates = BatchGreedyCandidate::new(&logits)?.read(&request_ids)?;
+        for (slot, candidate) in self.active.iter_mut().zip(candidates) {
+            slot.candidate = Some(candidate);
+        }
+        Ok(step)
+    }
+
+    fn consume_candidates(&mut self) -> Result<(BatchStep, Vec<u32>)> {
+        let completed_at = Instant::now();
+        let mut step = BatchStep::default();
+        let mut continuations = Vec::with_capacity(self.active.len());
+        let mut active = std::mem::take(&mut self.active);
+        for mut slot in active.drain(..) {
+            let candidate = slot.candidate.take().expect("candidate checked above");
+            if candidate == slot.eos_token_id {
+                step.completed.push(slot.request_id);
+                self.completed.push(slot.finish(
+                    BatchCompletion::Eos,
+                    completed_at,
+                    self.prefill_elapsed,
+                ));
+                continue;
+            }
+
+            slot.output_ids.push(candidate);
+            step.emitted.push(BatchToken {
+                request_id: slot.request_id,
+                token: candidate,
+            });
+            if slot.output_ids.len() == slot.max_tokens {
+                step.completed.push(slot.request_id);
+                self.completed.push(slot.finish(
+                    BatchCompletion::Limit,
+                    completed_at,
+                    self.prefill_elapsed,
+                ));
+                continue;
+            }
+            continuations.push(candidate);
+            self.active.push(slot);
+        }
+        Ok((step, continuations))
+    }
+}
+
+pub(crate) fn validate_batch_request_options(
+    requests: &[BatchRequest],
+    prefill_chunk_size: usize,
+    speculation: SpeculationMode,
+) -> Result<()> {
+    if speculation != SpeculationMode::Off {
+        bail!(
+            "batch generation supports only ordinary greedy decoding; {speculation:?} speculation is not supported"
+        );
+    }
+    if requests.is_empty() || requests.len() > MAX_BATCH_SIZE {
+        bail!("batch size must be in 1..={MAX_BATCH_SIZE}");
+    }
+    if prefill_chunk_size == 0 {
+        bail!("prefill chunk size must be greater than zero");
+    }
+    let prompt_tokens = requests[0].prompt_ids.len();
+    for (index, request) in requests.iter().enumerate() {
+        if request.prompt_ids.is_empty() {
+            bail!("batch request slot {index} has an empty prompt");
+        }
+        if request.prompt_ids.len() != prompt_tokens {
+            bail!("packed batch prefill requires equal prompt lengths");
+        }
+        if request.max_tokens == 0 {
+            bail!("batch request slot {index} has zero max_tokens");
+        }
+        for &token in &request.prompt_ids {
+            crate::engine::validate_token(token)
+                .with_context(|| format!("batch request slot {index}"))?;
+        }
+    }
+    Ok(())
+}
+
+struct BatchGreedyCandidate {
+    valid: Array,
+    token: Array,
+    rows: usize,
+}
+
+impl BatchGreedyCandidate {
+    fn new(logits: &Array) -> Result<Self> {
+        if logits.ndim() != 2 || logits.shape()[0] == 0 || logits.shape()[1] == 0 {
+            bail!("batch logits must have a non-empty shape [active requests, vocabulary]");
+        }
+        let valid = logits.is_finite()?.all_axis(1, false)?;
+        let token = indexing::argmax_axis(logits, 1, false)?;
+        Ok(Self {
+            valid,
+            token,
+            rows: logits.shape()[0] as usize,
+        })
+    }
+
+    fn read(&self, request_ids: &[BatchRequestId]) -> Result<Vec<u32>> {
+        if request_ids.len() != self.rows {
+            bail!("batch greedy candidate rows do not match active request IDs");
+        }
+        transforms::eval([&self.valid, &self.token])?;
+        let valid = self.valid.contiguous()?.to_vec_exact::<bool>()?;
+        let tokens = self.token.contiguous()?.to_vec_exact::<u32>()?;
+        if valid.len() != self.rows || tokens.len() != self.rows {
+            bail!("batch greedy readback returned an unexpected row count");
+        }
+        for (row, &valid) in valid.iter().enumerate() {
+            if !valid {
+                bail!(
+                    "batch request slot {} produced non-finite logits",
+                    request_ids[row]
+                );
+            }
+        }
+        Ok(tokens)
+    }
+}
+
+fn seconds(duration: Duration) -> f64 {
+    duration.as_secs_f64().max(f64::EPSILON)
+}
+
+#[cfg(test)]
+mod tests {
+    use mlx_rs::ops::indexing::TryIndexOp;
+
+    use super::*;
+
+    fn request(prompt: &[u32], max_tokens: usize) -> BatchRequest {
+        BatchRequest::new(prompt.to_vec(), max_tokens, 2)
+    }
+
+    fn scheduling_slot(
+        request_id: BatchRequestId,
+        candidate: u32,
+        max_tokens: usize,
+        output_count: usize,
+    ) -> BatchSlot {
+        BatchSlot {
+            request_id,
+            prompt_ids: vec![1],
+            max_tokens,
+            eos_token_id: 2,
+            state: GenerationState::new(Vec::new()),
+            output_ids: (0..output_count as u32).map(|token| 100 + token).collect(),
+            candidate: Some(candidate),
+            decode_started: Some(Instant::now()),
+        }
+    }
+
+    fn scheduling_session(slots: Vec<BatchSlot>) -> BatchSession {
+        let request_count = slots.len();
+        BatchSession {
+            active: slots,
+            completed: Vec::new(),
+            request_count,
+            prefill_chunk_size: 1,
+            prefill_elapsed: Some(Duration::from_millis(1)),
+            prefilled: true,
+        }
+    }
+
+    #[test]
+    fn request_validation_accepts_supported_sizes_and_rejects_invalid_inputs() {
+        for size in [1, 2, 4] {
+            let requests = (0..size).map(|_| request(&[1, 7], 3)).collect::<Vec<_>>();
+            assert!(
+                validate_batch_request_options(&requests, 32, SpeculationMode::Off).is_ok(),
+                "batch size {size}"
+            );
+        }
+        assert!(validate_batch_request_options(&[], 32, SpeculationMode::Off).is_err());
+        assert!(
+            validate_batch_request_options(
+                &vec![request(&[1], 3); MAX_BATCH_SIZE + 1],
+                32,
+                SpeculationMode::Off
+            )
+            .is_err()
+        );
+        assert!(
+            validate_batch_request_options(&[request(&[], 3)], 32, SpeculationMode::Off).is_err()
+        );
+        assert!(
+            validate_batch_request_options(&[request(&[1], 0)], 32, SpeculationMode::Off).is_err()
+        );
+        assert!(
+            validate_batch_request_options(&[request(&[1], 3)], 0, SpeculationMode::Off).is_err()
+        );
+        assert!(
+            validate_batch_request_options(&[request(&[128256], 3)], 32, SpeculationMode::Off)
+                .is_err()
+        );
+        assert!(
+            validate_batch_request_options(
+                &[request(&[1], 3), request(&[1, 2], 3)],
+                32,
+                SpeculationMode::Off
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn speculation_is_rejected_explicitly() {
+        for speculation in [SpeculationMode::NextN, SpeculationMode::DFlash] {
+            let error = validate_batch_request_options(&[request(&[1], 3)], 32, speculation)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("only ordinary greedy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn row_wise_greedy_readback_preserves_rows_and_rejects_every_nonfinite_value() {
+        let logits = Array::from_slice(
+            &[
+                0.0_f32, 4.0, 3.0, -1.0, 8.0, 8.0, 2.0, 1.0, 7.0, 3.0, 6.0, 5.0,
+            ],
+            &[3, 4],
+        );
+        assert_eq!(
+            BatchGreedyCandidate::new(&logits)
+                .unwrap()
+                .read(&[10, 20, 30])
+                .unwrap(),
+            [1, 0, 0]
+        );
+
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let logits = Array::from_slice(&[0.0_f32, 1.0, 2.0, value], &[2, 2]);
+            let error = BatchGreedyCandidate::new(&logits)
+                .unwrap()
+                .read(&[40, 50])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("slot 50"), "{error}");
+        }
+    }
+
+    #[test]
+    fn eos_at_first_and_middle_rows_compacts_without_reordering_ids() {
+        let mut session = scheduling_session(vec![
+            scheduling_slot(0, 2, 4, 0),
+            scheduling_slot(1, 11, 4, 0),
+            scheduling_slot(2, 2, 4, 0),
+            scheduling_slot(3, 13, 4, 0),
+        ]);
+
+        let (step, continuations) = session.consume_candidates().unwrap();
+
+        assert_eq!(step.completed, [0, 2]);
+        assert_eq!(
+            step.emitted,
+            [
+                BatchToken {
+                    request_id: 1,
+                    token: 11,
+                },
+                BatchToken {
+                    request_id: 3,
+                    token: 13,
+                },
+            ]
+        );
+        assert_eq!(continuations, [11, 13]);
+        assert_eq!(session.active_request_ids(), [1, 3]);
+        assert_eq!(session.position(1), Some(0));
+        assert_eq!(session.position(3), Some(0));
+        assert!(session.results()[0].stopped_on_eos);
+        assert!(session.results()[0].output_ids.is_empty());
+
+        session.active[0].candidate = Some(2);
+        session.active[1].candidate = Some(14);
+        let (_, continuations) = session.consume_candidates().unwrap();
+        assert_eq!(continuations, [14]);
+        assert_eq!(session.active_request_ids(), [3]);
+        assert_eq!(session.output_ids(3).unwrap(), [13, 14]);
+    }
+
+    #[test]
+    fn per_request_limits_finish_without_feeding_an_extra_token() {
+        let mut session = scheduling_session(vec![
+            scheduling_slot(0, 8, 1, 0),
+            scheduling_slot(1, 9, 2, 1),
+            scheduling_slot(2, 10, 3, 1),
+        ]);
+
+        let (step, continuations) = session.consume_candidates().unwrap();
+
+        assert_eq!(step.completed, [0, 1]);
+        assert_eq!(continuations, [10]);
+        assert_eq!(session.active_request_ids(), [2]);
+        assert_eq!(session.results()[0].output_ids, [8]);
+        assert_eq!(session.results()[1].output_ids, [100, 9]);
+        assert!(!session.results()[0].stopped_on_eos);
+        assert!(!session.results()[1].stopped_on_eos);
+    }
+
+    #[test]
+    fn cancellation_removes_rows_and_final_results_retain_stable_request_order() {
+        let mut session = scheduling_session(vec![
+            scheduling_slot(0, 8, 4, 0),
+            scheduling_slot(1, 9, 4, 0),
+            scheduling_slot(2, 10, 4, 0),
+            scheduling_slot(3, 11, 4, 0),
+        ]);
+        let cancelled = session.cancel(2).unwrap();
+        assert!(cancelled.cancelled);
+        assert_eq!(session.active_request_ids(), [0, 1, 3]);
+        assert!(session.cancel(2).is_err());
+
+        session.active[0].candidate = Some(2);
+        session.active[1].candidate = Some(2);
+        session.active[2].candidate = Some(2);
+        session.consume_candidates().unwrap();
+        let cancelled = session.cancel(0).unwrap_err();
+        assert!(cancelled.to_string().contains("not active"));
+        assert!(session.is_finished());
+
+        let results = session.into_results();
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.request_id)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(results.len(), 4);
+    }
+
+    #[test]
+    fn candidate_row_count_must_match_stable_request_ids() {
+        let logits = Array::from_slice(&[0.0_f32, 1.0, 2.0, 0.0], &[2, 2]);
+        assert!(
+            BatchGreedyCandidate::new(&logits)
+                .unwrap()
+                .read(&[0])
+                .is_err()
+        );
+    }
+
+    fn compare_array(label: &str, actual: &Array, expected: &Array) {
+        assert_eq!(actual.shape(), expected.shape(), "{label} shape");
+        assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
+        let actual_values = actual.to_vec_cast::<f32>().unwrap();
+        let expected_values = expected.to_vec_cast::<f32>().unwrap();
+        let different = actual_values
+            .iter()
+            .zip(&expected_values)
+            .filter(|(actual, expected)| actual.to_bits() != expected.to_bits())
+            .count();
+        let max_abs = actual_values
+            .iter()
+            .zip(&expected_values)
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            actual_values.iter().all(|value| value.is_finite())
+                && expected_values.iter().all(|value| value.is_finite()),
+            "{label} contains non-finite values"
+        );
+        assert_eq!(
+            different,
+            0,
+            "{label}: different={different}/{}, max_abs={max_abs}",
+            actual_values.len()
+        );
+    }
+
+    fn compare_states(label: &str, actual: &GenerationState, expected: &GenerationState) {
+        use crate::engine::LayerState;
+
+        assert_eq!(actual.position(), expected.position(), "{label} position");
+        for (layer, (actual, expected)) in actual.layers().iter().zip(expected.layers()).enumerate()
+        {
+            match (actual, expected) {
+                (LayerState::GatedDeltaNet(actual), LayerState::GatedDeltaNet(expected)) => {
+                    compare_array(
+                        &format!("{label} layer {layer} GDN convolution"),
+                        &actual.convolution_history,
+                        &expected.convolution_history,
+                    );
+                    compare_array(
+                        &format!("{label} layer {layer} GDN recurrent"),
+                        &actual.recurrent_state,
+                        &expected.recurrent_state,
+                    );
+                }
+                (LayerState::Mla(actual), LayerState::Mla(expected)) => {
+                    for (field, actual, expected) in [
+                        ("keys", &actual.keys, &expected.keys),
+                        ("values", &actual.values, &expected.values),
+                        ("index keys", &actual.index_keys, &expected.index_keys),
+                    ] {
+                        compare_array(
+                            &format!("{label} layer {layer} MLA {field}"),
+                            actual,
+                            expected,
+                        );
+                    }
+                    assert_eq!(
+                        actual.last_selected_indices.is_some(),
+                        expected.last_selected_indices.is_some()
+                    );
+                    if let (Some(actual), Some(expected)) = (
+                        &actual.last_selected_indices,
+                        &expected.last_selected_indices,
+                    ) {
+                        compare_array(
+                            &format!("{label} layer {layer} MLA selected indices"),
+                            actual,
+                            expected,
+                        );
+                    }
+                }
+                _ => panic!("{label} layer {layer} state kind mismatch"),
+            }
+        }
+    }
+
+    #[test]
+    fn real_batch_prefill_and_teacher_forced_decode_match_single_exactly() {
+        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("GIGACHAT_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
+            });
+        let model = GigaChat4::load(&root).unwrap();
+        let prompt = [
+            1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
+            24039, 128000, 128014, 128015, 127825,
+        ];
+
+        let mut ordinary_prefill_state = model.initial_state().unwrap();
+        let ordinary_logits = model
+            .prefill_with_chunk_size(&prompt, &mut ordinary_prefill_state, 5)
+            .unwrap();
+        let mut packed_states = vec![
+            model.initial_state().unwrap(),
+            model.initial_state().unwrap(),
+        ];
+        let packed_logits = {
+            let mut states = packed_states.iter_mut().collect::<Vec<_>>();
+            model
+                .prefill_batch(&[&prompt, &prompt], &mut states, 5)
+                .unwrap()
+        };
+        compare_array(
+            "packed prefill row 0 logits",
+            &packed_logits.try_index(0).unwrap(),
+            &ordinary_logits,
+        );
+        compare_states(
+            "packed prefill row 0",
+            &packed_states[0],
+            &ordinary_prefill_state,
+        );
+        assert_eq!(
+            BatchGreedyCandidate::new(&ordinary_logits.reshape(&[1, -1]).unwrap())
+                .unwrap()
+                .read(&[0])
+                .unwrap(),
+            [9375]
+        );
+        assert_eq!(
+            BatchGreedyCandidate::new(&packed_logits)
+                .unwrap()
+                .read(&[0, 1])
+                .unwrap(),
+            [9375, 9375]
+        );
+
+        let token = Array::from_slice(&[9375], &[1]);
+        let mut ordinary_decode_state = ordinary_prefill_state.clone();
+        let ordinary_next = model
+            .forward_token_for_greedy(&token, &mut ordinary_decode_state)
+            .unwrap();
+
+        let mut isolated_states = vec![
+            ordinary_prefill_state.clone(),
+            ordinary_prefill_state.clone(),
+        ];
+        let isolated_next = {
+            let mut states = isolated_states.iter_mut().collect::<Vec<_>>();
+            model
+                .forward_batch_tokens_for_greedy(&[9375, 9375], &mut states)
+                .unwrap()
+        };
+        compare_array(
+            "isolated batch decode row 0 logits",
+            &isolated_next.try_index(0).unwrap(),
+            &ordinary_next,
+        );
+        compare_states(
+            "isolated batch decode row 0",
+            &isolated_states[0],
+            &ordinary_decode_state,
+        );
+        assert_eq!(
+            BatchGreedyCandidate::new(&ordinary_next.reshape(&[1, -1]).unwrap())
+                .unwrap()
+                .read(&[0])
+                .unwrap(),
+            [10383]
+        );
+        assert_eq!(
+            BatchGreedyCandidate::new(&isolated_next)
+                .unwrap()
+                .read(&[0, 1])
+                .unwrap(),
+            [10383, 10383]
+        );
+
+        let packed_next = {
+            let mut states = packed_states.iter_mut().collect::<Vec<_>>();
+            model
+                .forward_batch_tokens_for_greedy(&[9375, 9375], &mut states)
+                .unwrap()
+        };
+        compare_array(
+            "packed-prefill batch decode row 0 logits",
+            &packed_next.try_index(0).unwrap(),
+            &ordinary_next,
+        );
+        compare_states(
+            "packed-prefill batch decode row 0",
+            &packed_states[0],
+            &ordinary_decode_state,
+        );
+
+        let expected = [
+            9375, 10383, 2356, 3712, 783, 21900, 16, 2, 558, 74920, 28, 13320,
+        ];
+        for (step, &token) in expected.iter().enumerate().skip(1) {
+            let token_array = Array::from_slice(&[token], &[1]);
+            let ordinary_next = model
+                .forward_token_for_greedy(&token_array, &mut ordinary_decode_state)
+                .unwrap();
+            let packed_next = {
+                let mut states = packed_states.iter_mut().collect::<Vec<_>>();
+                model
+                    .forward_batch_tokens_for_greedy(&[token, token], &mut states)
+                    .unwrap()
+            };
+            compare_array(
+                &format!("teacher-forced step {step} logits"),
+                &packed_next.try_index(0).unwrap(),
+                &ordinary_next,
+            );
+            compare_states(
+                &format!("teacher-forced step {step} row 0"),
+                &packed_states[0],
+                &ordinary_decode_state,
+            );
+        }
+    }
+
+    #[test]
+    fn real_batch_greedy_matches_single_request_fixed64_ids_and_hash() {
+        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
+        use std::path::PathBuf;
+
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::var_os("GIGACHAT_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
+            });
+        let model = GigaChat4::load(&root).unwrap_or_else(|error| {
+            panic!(
+                "local model fixture at {} is required: {error}",
+                root.display()
+            )
+        });
+        let prompt = [
+            1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
+            24039, 128000, 128014, 128015, 127825,
+        ];
+        let ordinary = model.generate(&prompt, 64, u32::MAX).unwrap();
+        assert_eq!(ordinary.output_ids.len(), 64);
+        assert_eq!(
+            ordinary.output_ids[..7],
+            [9375, 10383, 2356, 3712, 783, 21900, 16]
+        );
+
+        for batch_size in [2, 4] {
+            let requests = (0..batch_size)
+                .map(|_| BatchRequest::new(prompt.to_vec(), 64, u32::MAX))
+                .collect::<Vec<_>>();
+            let results = model.generate_batch(&requests).unwrap();
+            assert_eq!(results.len(), batch_size);
+            for (request_id, result) in results.iter().enumerate() {
+                assert_eq!(result.request_id, request_id);
+                assert_eq!(result.output_ids, ordinary.output_ids);
+                let bytes = result
+                    .output_ids
+                    .iter()
+                    .flat_map(|token| token.to_le_bytes())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(&bytes)),
+                    "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d"
+                );
+            }
+        }
+
+        let results = model
+            .generate_batch(&[
+                BatchRequest::new(prompt.to_vec(), 64, 21900),
+                BatchRequest::new(prompt.to_vec(), 12, u32::MAX),
+            ])
+            .unwrap();
+        assert_eq!(results[0].output_ids, ordinary.output_ids[..5]);
+        assert!(results[0].stopped_on_eos);
+        assert_eq!(results[1].output_ids, ordinary.output_ids[..12]);
+        assert!(!results[1].stopped_on_eos);
+    }
+}

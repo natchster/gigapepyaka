@@ -1104,6 +1104,7 @@ mod tests {
 
     #[test]
     fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
+        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
         use std::path::PathBuf;
 
         use crate::{

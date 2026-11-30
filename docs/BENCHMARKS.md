@@ -650,6 +650,12 @@ At commit `6ca3b41`, two real non-streaming seven-token HTTP samples averaged:
 
 The HTTP benchmark uses real TCP/HTTP requests and distinguishes client latency from the server's `giga_timing` worker fields. It currently supports plain non-streaming HTTP only. Server decode includes incremental detokenization, output parsing, and event-queue backpressure, so it is not directly interchangeable with direct `giga bench` decode time.
 
+## Cohort numerical qualification
+
+A working tree based on `6d6fd87` adds the ordinary-greedy B=1/2/4 `BatchSession` core. This section records correctness only; no cohort performance benchmark has been promoted. Initial naive flattening changed both prefill and decode outputs. Real operation bisection found shape-dependent dense-MLP, shared-expert, routing-weight, and final-head differences, while batched GatedNorm was bit-exact. The qualified path retains request-sized dense layer 0, final norm/head, shared-expert, and M=1 routing/weighted-reduction operations. Routed expert IDs are still pooled across requests for gather, and independent GDN/MLA state never crosses request boundaries.
+
+Multi-chunk Russian-prompt prefill logits and all recurrent/convolution/MLA/index state match ordinary execution bit-for-bit. Twelve teacher-forced decode steps also match logits and state bit-for-bit. B=2/4 fixed64 IDs equal ordinary generation with SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` in every row. An asymmetric case stops one request on token 21900 after five emitted IDs while the peer continues through compacted B=1 to the ordinary 12-token prefix. Host tests cover first/middle EOS, per-request limits, cancellation, stable ordering, invalid cohorts, nonfinite rows, and explicit speculation rejection. Full-model fixtures hold a common test lock to avoid two 41 GB loads on a 64 GB host. The isolated-target release suite passed 160 library and seven binary tests before integration; the combined tree is tested separately before commit.
+
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen reference | Status |

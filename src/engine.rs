@@ -9,6 +9,7 @@ use mlx_rs::{Array, Dtype, ops, ops::indexing::TryIndexOp, transforms};
 use serde::Serialize;
 
 use crate::{
+    batch::{BatchRequest, BatchResult, BatchSession},
     dflash::{DFLASH_TARGET_LAYERS, DFlashDraft, DFlashState},
     gdn::{GatedDeltaNet, GatedDeltaNetState, GatedDeltaNetWeights},
     mla::{IndexerWeights, Mla, MlaConfig, MlaState, MlaWeights},
@@ -109,6 +110,102 @@ impl DecoderLayer {
         };
         Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
     }
+
+    fn forward_batch_decode(
+        &self,
+        x: &Array,
+        states: &mut [&mut GenerationState],
+        layer_index: usize,
+    ) -> Result<Array> {
+        if x.ndim() != 2 || x.shape()[0] as usize != states.len() {
+            bail!("batch decode input must have shape [active requests, hidden]");
+        }
+        let normalized = self.input_layernorm.forward(x)?;
+        let mut attention_outputs = Vec::with_capacity(states.len());
+        for (row, state) in states.iter_mut().enumerate() {
+            let input = normalized.try_index(row as i32)?;
+            let output = match (&self.attention, &mut state.layers[layer_index]) {
+                (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
+                    attention.decode(&input, state)?
+                }
+                (Attention::Mla(attention), LayerState::Mla(state)) => {
+                    attention.decode_token(&input, state)?
+                }
+                _ => bail!("layer attention and generation state types do not match"),
+            };
+            attention_outputs.push(output);
+        }
+        let attention = ops::stack(&attention_outputs, 0)?;
+        let x = x.add(self.post_self_attn_layernorm.forward(&attention)?)?;
+        let normalized = self.post_attention_layernorm.forward(&x)?;
+        let feedforward = match &self.feedforward {
+            FeedForward::Dense(mlp) => {
+                let outputs = (0..states.len())
+                    .map(|row| Ok(mlp.forward(&normalized.try_index(row as i32)?)?))
+                    .collect::<Result<Vec<_>>>()?;
+                ops::stack(&outputs, 0)?
+            }
+            FeedForward::MoE(moe) => moe.forward_batch_decode(&normalized)?,
+        };
+        Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
+    }
+
+    fn forward_batch_chunk(
+        &self,
+        x: &Array,
+        states: &mut [&mut GenerationState],
+        layer_index: usize,
+        prompt_tokens: usize,
+    ) -> Result<Array> {
+        if x.ndim() != 3 || x.shape()[0] as usize != states.len() {
+            bail!("batch prefill input must have shape [active requests, tokens, hidden]");
+        }
+        let normalized = batch_gated_norm(&self.input_layernorm, x)?;
+        let mut attention_outputs = Vec::with_capacity(states.len());
+        for (row, state) in states.iter_mut().enumerate() {
+            let input = normalized.try_index(row as i32)?;
+            let output = match (&self.attention, &mut state.layers[layer_index]) {
+                (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
+                    attention.prefill_chunk(&input, state, prompt_tokens)?
+                }
+                (Attention::Mla(attention), LayerState::Mla(state)) => {
+                    attention.prefill_chunk(&input, state)?
+                }
+                _ => bail!("layer attention and generation state types do not match"),
+            };
+            attention_outputs.push(output);
+        }
+        let attention = ops::stack(&attention_outputs, 0)?;
+        let attention = batch_gated_norm(&self.post_self_attn_layernorm, &attention)?;
+        let x = x.add(attention)?;
+        let normalized = batch_gated_norm(&self.post_attention_layernorm, &x)?;
+        let shape = normalized.shape();
+        let feedforward = match &self.feedforward {
+            FeedForward::Dense(mlp) => {
+                let outputs = (0..states.len())
+                    .map(|row| Ok(mlp.forward(&normalized.try_index(row as i32)?)?))
+                    .collect::<Result<Vec<_>>>()?;
+                ops::stack(&outputs, 0)?
+            }
+            FeedForward::MoE(moe) => {
+                let flat = normalized.reshape(&[shape[0] * shape[1], shape[2]])?;
+                moe.forward_chunk_with_exact_groups(&flat, shape[1] as usize)?
+                    .reshape(shape)?
+            }
+        };
+        let feedforward = batch_gated_norm(&self.post_feedforward_layernorm, &feedforward)?;
+        Ok(x.add(feedforward)?)
+    }
+}
+
+fn batch_gated_norm(norm: &GatedNorm, x: &Array) -> Result<Array> {
+    if x.ndim() != 3 {
+        bail!("batch norm input must have shape [active requests, tokens, hidden]");
+    }
+    let shape = x.shape();
+    Ok(norm
+        .forward(&x.reshape(&[shape[0] * shape[1], shape[2]])?)?
+        .reshape(shape)?)
 }
 
 #[derive(Debug, Clone)]
@@ -349,7 +446,7 @@ impl GigaChat4 {
         self.output_logits(&hidden)
     }
 
-    fn forward_token_for_greedy(
+    pub(crate) fn forward_token_for_greedy(
         &self,
         token: &Array,
         state: &mut GenerationState,
@@ -365,6 +462,23 @@ impl GigaChat4 {
 
     fn uncapped_output_logits(&self, hidden: &Array) -> Result<Array> {
         Ok(self.lm_head.forward(&self.final_norm.forward(hidden)?)?)
+    }
+
+    fn batch_output_logits(&self, hidden: &Array, uncapped: bool) -> Result<Array> {
+        if hidden.ndim() != 2 {
+            bail!("batch output hidden state must have shape [active requests, hidden]");
+        }
+        let outputs = (0..hidden.shape()[0])
+            .map(|row| {
+                let hidden = hidden.try_index(row)?;
+                if uncapped {
+                    self.uncapped_output_logits(&hidden)
+                } else {
+                    self.output_logits(&hidden)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ops::stack(&outputs, 0)?)
     }
 
     fn forward_hidden_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
@@ -584,6 +698,158 @@ impl GigaChat4 {
             }
         }
         Ok(final_hidden.expect("nonempty prompt"))
+    }
+
+    pub(crate) fn prefill_batch(
+        &self,
+        prompt_ids: &[&[u32]],
+        states: &mut [&mut GenerationState],
+        chunk_size: usize,
+    ) -> Result<Array> {
+        if prompt_ids.is_empty() || prompt_ids.len() != states.len() {
+            bail!("batch prefill requires one non-empty state per request");
+        }
+        if prompt_ids.len() == 1 {
+            return Ok(self
+                .prefill_with_chunk_size(prompt_ids[0], &mut *states[0], chunk_size)?
+                .reshape(&[1, VOCAB_SIZE as i32])?);
+        }
+        let batch = prompt_ids.len();
+        let prompt_tokens = prompt_ids[0].len();
+        if prompt_tokens == 0 {
+            bail!("batch prompts must contain at least one token ID");
+        }
+        if prompt_ids
+            .iter()
+            .any(|prompt| prompt.len() != prompt_tokens)
+        {
+            bail!("packed batch prefill requires equal prompt lengths");
+        }
+        for (index, (&prompt, state)) in prompt_ids.iter().zip(states.iter()).enumerate() {
+            if state.position != 0 {
+                bail!("batch prefill requires fresh generation states");
+            }
+            for &token in prompt {
+                validate_token(token).with_context(|| format!("batch request slot {index}"))?;
+            }
+            self.validate_state(state)
+                .with_context(|| format!("batch request slot {index} state"))?;
+        }
+
+        let batch = i32::try_from(batch).context("batch size is too large")?;
+        let mut final_hidden = None;
+        for range in chunk_ranges(prompt_tokens, chunk_size)? {
+            let chunk_tokens = range.len();
+            let flat_tokens = batch
+                .checked_mul(i32::try_from(chunk_tokens).context("token chunk is too large")?)
+                .context("batch token chunk is too large")?;
+            let mut tokens = Vec::with_capacity(batch as usize * chunk_tokens);
+            for prompt in prompt_ids {
+                tokens.extend_from_slice(&prompt[range.clone()]);
+            }
+            let index = Array::from_slice(&tokens, &[flat_tokens]);
+            let mut x = self.embeddings.take_axis(&index, 0)?.reshape(&[
+                batch,
+                chunk_tokens as i32,
+                HIDDEN_SIZE,
+            ])?;
+            for (layer_index, layer) in self.layers.iter().enumerate() {
+                x = layer.forward_batch_chunk(&x, states, layer_index, prompt_tokens)?;
+            }
+            for state in states.iter_mut() {
+                state.position = state
+                    .position
+                    .checked_add(chunk_tokens)
+                    .context("generation position overflow")?;
+            }
+            evaluate_batch_prefill_boundary(&x, states)?;
+            if range.end == prompt_tokens {
+                final_hidden = Some(x.try_index((.., chunk_tokens as i32 - 1, ..))?);
+            }
+        }
+        self.batch_output_logits(&final_hidden.expect("nonempty batch prompt"), false)
+    }
+
+    pub(crate) fn forward_batch_tokens_for_greedy(
+        &self,
+        tokens: &[u32],
+        states: &mut [&mut GenerationState],
+    ) -> Result<Array> {
+        if tokens.is_empty() || tokens.len() != states.len() {
+            bail!("batch decode requires one token and state per active request");
+        }
+        if tokens.len() == 1 {
+            let token = Array::from_slice(&tokens[..1], &[1]);
+            return Ok(self
+                .forward_token_for_greedy(&token, &mut *states[0])?
+                .reshape(&[1, VOCAB_SIZE as i32])?);
+        }
+        for (index, (&token, state)) in tokens.iter().zip(states.iter()).enumerate() {
+            validate_token(token).with_context(|| format!("batch request slot {index}"))?;
+            self.validate_state(state)
+                .with_context(|| format!("batch request slot {index} state"))?;
+            state
+                .position
+                .checked_add(1)
+                .context("generation position overflow")?;
+        }
+        let batch = i32::try_from(tokens.len()).context("batch size is too large")?;
+        let index = Array::from_slice(tokens, &[batch]);
+        let mut x = self.embeddings.take_axis(&index, 0)?;
+        for (layer_index, layer) in self.layers.iter().enumerate() {
+            x = layer.forward_batch_decode(&x, states, layer_index)?;
+        }
+        for state in states {
+            state.position += 1;
+        }
+        self.batch_output_logits(&x, true)
+    }
+
+    pub fn new_batch_session(
+        &self,
+        requests: &[BatchRequest],
+        prefill_chunk_size: usize,
+        speculation: SpeculationMode,
+    ) -> Result<BatchSession> {
+        BatchSession::new(self, requests, prefill_chunk_size, speculation)
+    }
+
+    pub fn generate_batch(&self, requests: &[BatchRequest]) -> Result<Vec<BatchResult>> {
+        self.generate_batch_with_prefill_chunk_size(requests, DEFAULT_PREFILL_CHUNK_SIZE)
+    }
+
+    pub fn generate_batch_with_prefill_chunk_size(
+        &self,
+        requests: &[BatchRequest],
+        prefill_chunk_size: usize,
+    ) -> Result<Vec<BatchResult>> {
+        self.generate_batch_with_speculation(requests, prefill_chunk_size, SpeculationMode::Off)
+    }
+
+    pub fn generate_batch_with_speculation(
+        &self,
+        requests: &[BatchRequest],
+        prefill_chunk_size: usize,
+        speculation: SpeculationMode,
+    ) -> Result<Vec<BatchResult>> {
+        crate::batch::validate_batch_request_options(requests, prefill_chunk_size, speculation)?;
+        if requests.len() == 1 {
+            let request = &requests[0];
+            let result = self.generate_with_prefill_chunk_size(
+                &request.prompt_ids,
+                request.max_tokens,
+                request.eos_token_id,
+                prefill_chunk_size,
+            )?;
+            return Ok(vec![BatchResult::from_single(result)]);
+        }
+
+        let mut session = self.new_batch_session(requests, prefill_chunk_size, speculation)?;
+        session.prefill(self)?;
+        while !session.is_finished() {
+            session.decode_step(self)?;
+        }
+        Ok(session.into_results())
     }
 
     pub fn generate(
@@ -807,7 +1073,7 @@ impl GigaChat4 {
     }
 }
 
-fn validate_token(token: u32) -> Result<()> {
+pub(crate) fn validate_token(token: u32) -> Result<()> {
     if token >= VOCAB_SIZE {
         bail!("token ID {token} is outside vocabulary size {VOCAB_SIZE}");
     }
@@ -902,6 +1168,30 @@ fn evaluate_prefill_boundary(hidden: &Array, state: &GenerationState) -> Result<
                 arrays.push(&state.index_keys);
                 if let Some(indices) = &state.last_selected_indices {
                     arrays.push(indices);
+                }
+            }
+        }
+    }
+    transforms::eval(arrays)?;
+    Ok(())
+}
+
+fn evaluate_batch_prefill_boundary(hidden: &Array, states: &[&mut GenerationState]) -> Result<()> {
+    let mut arrays = vec![hidden];
+    for state in states {
+        for layer in &state.layers {
+            match layer {
+                LayerState::GatedDeltaNet(state) => {
+                    arrays.push(&state.convolution_history);
+                    arrays.push(&state.recurrent_state);
+                }
+                LayerState::Mla(state) => {
+                    arrays.push(&state.keys);
+                    arrays.push(&state.values);
+                    arrays.push(&state.index_keys);
+                    if let Some(indices) = &state.last_selected_indices {
+                        arrays.push(indices);
+                    }
                 }
             }
         }

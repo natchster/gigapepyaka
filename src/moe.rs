@@ -2174,7 +2174,102 @@ impl Moe {
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
     pub fn forward_chunk(&self, x: &Array) -> Result<Array> {
-        let routing = self.router.route_chunk(x)?;
+        self.forward_chunk_impl(x, None)
+    }
+
+    pub(crate) fn forward_batch_decode(&self, x: &Array) -> Result<Array> {
+        if x.ndim() != 2 || x.shape()[0] == 0 {
+            return Err(Exception::custom(
+                "batch MoE decode input must have shape [active requests, hidden]",
+            ));
+        }
+        if self.backend != MoeBackend::GatherQmm
+            || compiled_moe_decode_enabled()
+            || occupancy_moe_decode_enabled()
+        {
+            let outputs = (0..x.shape()[0])
+                .map(|row| self.forward(&x.try_index(row)?))
+                .collect::<Result<Vec<_>>>()?;
+            return ops::stack(&outputs, 0);
+        }
+
+        let routings = (0..x.shape()[0])
+            .map(|row| {
+                let input = x.try_index(row)?;
+                if router_moe_decode_enabled() {
+                    self.router.route_fused(&input)
+                } else {
+                    self.router.route(&input)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ids = routings
+            .iter()
+            .map(|routing| &routing.ids)
+            .collect::<Vec<_>>();
+        let ids = ops::stack(&ids, 0)?;
+        let (experts, restore) = self.experts.forward_gather_chunk(x, &ids)?;
+        let experts = match restore {
+            Some(restore) => experts.take_axis(&restore, 0)?.reshape(&[
+                x.shape()[0],
+                EXPERTS_PER_TOKEN as i32,
+                -1,
+            ])?,
+            None => experts,
+        };
+        let outputs = (0..x.shape()[0])
+            .map(|row| {
+                let routed = experts
+                    .try_index(row)?
+                    .as_dtype(Dtype::Float32)?
+                    .multiply(routings[row as usize].weights.try_index((.., NewAxis))?)?
+                    .sum_axis(0, false)?
+                    .as_dtype(Dtype::Bfloat16)?;
+                routed.add(self.shared_expert.forward(&x.try_index(row)?)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ops::stack(&outputs, 0)
+    }
+
+    pub(crate) fn forward_chunk_with_exact_groups(
+        &self,
+        x: &Array,
+        group_tokens: usize,
+    ) -> Result<Array> {
+        if x.ndim() != 2
+            || group_tokens == 0
+            || x.shape()[0] <= 0
+            || x.shape()[0] as usize % group_tokens != 0
+        {
+            return Err(Exception::custom(
+                "exact-group MoE input must contain equally sized nonempty [tokens, hidden] groups",
+            ));
+        }
+        self.forward_chunk_impl(x, Some(group_tokens as i32))
+    }
+
+    fn forward_chunk_impl(&self, x: &Array, exact_groups: Option<i32>) -> Result<Array> {
+        let routing = if let Some(group_tokens) = exact_groups {
+            let groups = x.shape()[0] / group_tokens;
+            let routings = (0..groups)
+                .map(|group| {
+                    let start = group * group_tokens;
+                    self.router
+                        .route_chunk(&x.try_index(start..start + group_tokens)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let concatenate = |select: fn(&Routing) -> &Array| {
+                let arrays = routings.iter().map(select).collect::<Vec<_>>();
+                ops::concatenate(&arrays, 0)
+            };
+            Routing {
+                scores: concatenate(|routing| &routing.scores)?,
+                ids: concatenate(|routing| &routing.ids)?,
+                weights: concatenate(|routing| &routing.weights)?,
+            }
+        } else {
+            self.router.route_chunk(x)?
+        };
         let tokens = x.shape()[0];
         let (experts, restore) = match self.backend {
             MoeBackend::Legacy => {
@@ -2204,7 +2299,20 @@ impl Moe {
                 .sum_axis(1, false)?
                 .as_dtype(Dtype::Bfloat16)?,
         };
-        routed.add(self.shared_expert.forward(x)?)
+        let shared = if let Some(group_tokens) = exact_groups {
+            let groups = x.shape()[0] / group_tokens;
+            let outputs = (0..groups)
+                .map(|group| {
+                    let start = group * group_tokens;
+                    self.shared_expert
+                        .forward(&x.try_index(start..start + group_tokens)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ops::concatenate(&outputs, 0)?
+        } else {
+            self.shared_expert.forward(x)?
+        };
+        routed.add(shared)
     }
 }
 
@@ -3288,6 +3396,55 @@ mod tests {
             .collect::<Vec<_>>();
         let chunk = bf16_array(&values, &[3, 64]);
         assert_chunk_route_matches_single(&grouped.router, &chunk);
+    }
+
+    #[test]
+    fn exact_batch_decode_matches_single_token_rows() {
+        let router_weight = bf16_array(
+            &(0..640)
+                .map(|index| (index % 17) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[10, 64],
+        );
+        let (legacy, grouped, x) = q8_fixture(router_weight, RouterEpsilon::Official);
+        let batch = ops::stack(&[&x, &x, &x, &x], 0).unwrap();
+
+        for moe in [&legacy, &grouped] {
+            let actual = moe.forward_batch_decode(&batch).unwrap();
+            let expected = (0..4)
+                .map(|row| moe.forward(&batch.try_index(row).unwrap()))
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            assert_same_output(&actual, &ops::stack(&expected, 0).unwrap());
+        }
+        assert!(grouped.forward_batch_decode(&x).is_err());
+    }
+
+    #[test]
+    fn exact_group_chunk_matches_individual_chunks_for_both_backends() {
+        let router_weight = bf16_array(
+            &(0..640)
+                .map(|index| (index % 17) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[10, 64],
+        );
+        let (legacy, grouped, x) = q8_fixture(router_weight, RouterEpsilon::Official);
+        let chunk = ops::stack(&[&x, &x, &x, &x], 0).unwrap();
+
+        for moe in [&legacy, &grouped] {
+            let actual = moe.forward_chunk_with_exact_groups(&chunk, 2).unwrap();
+            let expected = ops::concatenate(
+                &[
+                    moe.forward_chunk(&chunk.try_index(0..2).unwrap()).unwrap(),
+                    moe.forward_chunk(&chunk.try_index(2..4).unwrap()).unwrap(),
+                ],
+                0,
+            )
+            .unwrap();
+            assert_same_output(&actual, &expected);
+        }
+        assert!(grouped.forward_chunk_with_exact_groups(&chunk, 0).is_err());
+        assert!(grouped.forward_chunk_with_exact_groups(&chunk, 3).is_err());
     }
 
     #[test]

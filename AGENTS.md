@@ -17,8 +17,9 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/ops.rs`: dense/Q8 linear, GatedNorm, clipped SwiGLU, soft cap, YaRN.
 - `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, serial fused kernel, and opt-in non-NAX C=8 chunked prefill experiment.
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories.
-- `src/moe.rs`: legacy and grouped-Q8 routing/expert execution.
-- `src/engine.rs`: full 32-layer model, state, prefill, greedy generation.
+- `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including exact request-group routing and pooled expert gather for cohorts.
+- `src/engine.rs`: full 32-layer model, independent state, single/packed prefill, and single/compacted greedy generation.
+- `src/batch.rs`: bounded ordinary-greedy cohort sessions, stable request IDs, cancellation/EOS/limit removal, exact-output tests, and per-request timing.
 - `src/bench.rs`: repeated local round trips, isolated/serial/concurrent real-HTTP cohorts, per-prompt output hashes, JSON reports, and summaries.
 - `src/doctor.rs`: Apple Silicon/RAM/macOS/Metal detection and synthetic-profile compatibility tests.
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
@@ -43,7 +44,7 @@ cargo test --release --all-targets
 
 Run these on the final deliverable, not only on an intermediate edit. **Run the full release test suite before every commit and before every push**, not just before a milestone or release. Also run `git diff --check` and inspect `git status` before committing. Do not commit `target/`, model artifacts, native captures, or generated benchmark output unless the user explicitly requests an artifact.
 
-Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when using a nondefault path. Missing required fixtures must fail clearly rather than silently passing.
+Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when using a nondefault path. Missing required fixtures must fail clearly rather than silently passing. Tests that load the full model must hold `test_support::REAL_MODEL_TEST_LOCK`; parallel full-model fixtures can exceed a 64 GB machine.
 
 ## Numerical correctness
 
