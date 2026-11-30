@@ -126,13 +126,14 @@ struct LocalBenchmarkReport {
 pub fn run_local(config: LocalBenchmarkConfig) -> Result<()> {
     validate_sample_count(config.samples)?;
     let load_start = Instant::now();
-    let model = GigaChat4::load_with_moe_backend(&config.model_dir, config.moe_backend)
-        .with_context(|| {
-            format!(
-                "could not initialize model at {}",
-                config.model_dir.display()
-            )
-        })?;
+    let model =
+        GigaChat4::load_with_speculation(&config.model_dir, config.moe_backend, config.speculation)
+            .with_context(|| {
+                format!(
+                    "could not initialize model at {}",
+                    config.model_dir.display()
+                )
+            })?;
     let model_load_seconds = load_start.elapsed().as_secs_f64();
     let tokenizer = LocalTokenizer::load(model.package())
         .context("could not load the local tokenizer and chat template")?;
@@ -369,6 +370,7 @@ fn print_local_report(report: &LocalBenchmarkReport) {
         "speculation: {}",
         match report.settings.speculation {
             Some(SpeculationMode::NextN) => "nextn",
+            Some(SpeculationMode::DFlash) => "dflash",
             _ => "off",
         }
     );
@@ -396,7 +398,11 @@ fn print_local_report(report: &LocalBenchmarkReport) {
         );
         if let Some(speculation) = &sample.speculation {
             println!(
-                "  NextN: {}/{} accepted ({:.1}%), {} blocks, {} verified positions, {} corrections, {} bonuses",
+                "  {}: {}/{} accepted ({:.1}%), {} blocks, {} verified positions, {} corrections, {} bonuses",
+                match report.settings.speculation {
+                    Some(SpeculationMode::DFlash) => "DFlash",
+                    _ => "NextN",
+                },
                 speculation.accepted_tokens,
                 speculation.proposed_tokens,
                 100.0 * speculation.acceptance_rate,

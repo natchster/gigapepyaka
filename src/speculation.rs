@@ -9,6 +9,7 @@ pub enum SpeculationMode {
     #[default]
     Off,
     NextN,
+    DFlash,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -47,6 +48,7 @@ pub struct SpeculativeOutcome<H> {
 struct Verification<H> {
     accepted: usize,
     next_token: u32,
+    anchor_hidden: H,
     final_hidden: H,
     replay: Vec<(u32, H)>,
     verified_positions: usize,
@@ -67,6 +69,7 @@ pub fn generate_speculative<S, D, H>(
     eos_token_id: u32,
     mut propose: impl FnMut(u32, &H, &mut D) -> Result<Vec<u32>>,
     mut target: impl FnMut(u32, &mut S) -> Result<(u32, H)>,
+    mut commit_anchor: impl FnMut(&H, &mut D) -> Result<()>,
     mut replay: impl FnMut(u32, &H, &mut D) -> Result<()>,
     mut on_token: impl FnMut(u32) -> Result<()>,
 ) -> Result<SpeculativeOutcome<H>>
@@ -123,6 +126,7 @@ where
         }
 
         let replay_start = Instant::now();
+        commit_anchor(&verification.anchor_hidden, draft_state)?;
         for (accepted, previous_hidden) in &verification.replay {
             replay(*accepted, previous_hidden, draft_state)?;
         }
@@ -180,6 +184,7 @@ where
     Ok(Verification {
         accepted,
         next_token: prediction,
+        anchor_hidden: checkpoints[0].1.clone(),
         final_hidden: final_hidden.clone(),
         replay,
         verified_positions: checkpoints.len(),
@@ -234,6 +239,7 @@ mod tests {
                 Ok(result)
             },
             scripted_target(predictions),
+            |_, _| Ok(()),
             |token, previous_hidden, state| {
                 state.tokens.push(token);
                 state.position += 1;
@@ -346,6 +352,7 @@ mod tests {
                 Ok(vec![11])
             },
             scripted_target(predictions(&[(10, 11)])),
+            |_, _| Ok(()),
             |_, _, _| Ok(()),
             |_| Ok(()),
         )
@@ -360,6 +367,39 @@ mod tests {
         assert_eq!(target.tokens, [10, 11]);
         assert_eq!(replayed, [vec![11, 110]]);
         assert_eq!(outcome.telemetry.bonus_tokens, 0);
+    }
+
+    #[test]
+    fn every_successful_block_observes_its_anchor_even_without_acceptance() {
+        let mut target_state = ToyState::default();
+        let mut draft_state = ToyState::default();
+        let mut anchors = Vec::new();
+        let outcome = generate_speculative(
+            10,
+            0,
+            &mut target_state,
+            &mut draft_state,
+            3,
+            2,
+            |_, _, _| Ok(vec![99]),
+            |token, state| {
+                state.tokens.push(token);
+                state.position += 1;
+                Ok((token + 1, token + 100))
+            },
+            |hidden, _| {
+                anchors.push(*hidden);
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.output_ids, [10, 11, 12]);
+        assert_eq!(anchors, [110, 111]);
+        assert_eq!(outcome.telemetry.accepted_tokens, 0);
+        assert_eq!(outcome.telemetry.correction_tokens, 2);
     }
 
     #[test]

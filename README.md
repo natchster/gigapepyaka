@@ -60,7 +60,7 @@ target/release/giga generate \
   --max-tokens 24
 ```
 
-For deterministic input, replace `--prompt` with `--prompt-ids` and comma-separated IDs. `--speculation off|nextn` selects ordinary or one-proposal NextN greedy generation; the default is `off`, and the server always remains off. See the [generation options and exact-ID example](docs/USER_GUIDE.md#generate-text).
+For deterministic input, replace `--prompt` with `--prompt-ids` and comma-separated IDs. `--speculation off|nextn|dflash` selects ordinary, one-proposal NextN, or seven-proposal DFlash2 greedy generation; all three are validated on the documented real prompt. The default is `off`, and the server always remains off. See the [generation options and exact-ID example](docs/USER_GUIDE.md#generate-text).
 
 ## Run the local server
 
@@ -95,17 +95,18 @@ The public Qwen3-Coder Q8 reference is **779.2 prefill tok/s at 1K**. Current wa
 
 ### Decode and text round trip
 
-Real instant Russian prompt, 19 input tokens, 64 output tokens, EOS disabled. Current off/NextN values combine two processes per mode in sequential ABBA order, with two warmups and five samples per process. Both modes use 1024-token prefill chunks and identical output IDs.
+Real instant Russian prompt, 19 input tokens, 64 output tokens, EOS disabled. Current off/DFlash values combine two processes per mode in sequential ABBA order, with two warmups and five samples per process; the NextN row retains its preceding controlled comparison. All modes use 1024-token prefill chunks and identical output IDs.
 
 | Implementation | Conditions | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | Original Python | Cold/first run | 11.9 | — |
 | Original Python | Warm/second run | 25.4 | — |
 | Rust baseline `6ca3b41` | Warm, one warmup/three samples | 35.5 | 32.6 |
-| Current Rust, speculation off | Warm ABBA, ten samples | **43.2** | **41.0** |
-| Current Rust, `--speculation nextn` | Warm ABBA, ten samples | 36.4 | 34.8 |
+| Current Rust, speculation off | Warm ABBA, ten samples | **43.5** | **41.3** |
+| Current Rust, `--speculation nextn` | Prior warm ABBA, ten samples | 36.4 | 34.8 |
+| Current Rust, `--speculation dflash` | Warm ABBA, ten samples | 33.0 | 31.8 |
 
-The Qwen reference is **53.7 decode tok/s**. Current ordinary decode is 80.4% of that reference; parity is not achieved. NextN accepted 56.1% of proposals but was 15.8% slower than ordinary decode, so it remains opt-in and is not a demonstrated win. All current off/NextN warmup/sample outputs retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
+The Qwen reference is **53.7 decode tok/s**. Current ordinary decode is 81.0% of that reference; parity is not achieved. NextN accepted 56.1% of proposals but was 15.8% slower than its 43.2 tok/s ordinary control. DFlash accepted 14.4% and was 24.1% slower than the current off control. Both speculative modes remain opt-in and are not demonstrated wins. Every current off/DFlash warmup/sample and the prior NextN series retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
 
 Raw Qwen parity is a stretch goal. Architecture-normalized planning scenarios are **about 670–740 prefill tok/s at 1K** and **46–48 decode tok/s**, based on active bytes, FLOPs, cache/state traffic, and expert reuse. These are estimates, not measured replacements for the public reference; see [the normalization analysis](docs/RESEARCH.md#architecture-normalized-qwen-comparison).
 

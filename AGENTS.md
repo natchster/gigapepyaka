@@ -24,6 +24,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
 - `src/serve.rs`: local HTTP API, dedicated generation worker, and output parsing.
 - `src/speculation.rs`: transactional greedy verification, accepted replay, EOS/limit semantics, and speculation telemetry.
+- `src/dflash.rs`: pinned single-file DFlash2 draft loading, five-layer proposals, target-feature context, and candidate selection.
 - `src/main.rs`: CLI and server entry points.
 - `docs/PLAN.md`: performance targets, architecture roadmap, and validation contract.
 - `README.md`: concise project introduction, requirements, main commands, and current core TTFT/prefill/decode summary.

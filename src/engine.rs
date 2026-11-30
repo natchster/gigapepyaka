@@ -9,6 +9,7 @@ use mlx_rs::{Array, Dtype, ops, ops::indexing::TryIndexOp, transforms};
 use serde::Serialize;
 
 use crate::{
+    dflash::{DFLASH_TARGET_LAYERS, DFlashDraft, DFlashState},
     gdn::{GatedDeltaNet, GatedDeltaNetState, GatedDeltaNetWeights},
     mla::{IndexerWeights, Mla, MlaConfig, MlaState, MlaWeights},
     model::ModelPackage,
@@ -174,6 +175,17 @@ struct NextNState {
     position: usize,
 }
 
+#[derive(Debug)]
+enum DraftState {
+    NextN(NextNState),
+    DFlash(DFlashState),
+}
+
+#[derive(Debug, Clone)]
+struct DFlashHidden {
+    features: Vec<Array>,
+}
+
 impl NextNState {
     fn new() -> Result<Self> {
         Ok(Self {
@@ -239,6 +251,7 @@ pub struct GigaChat4 {
     final_norm: GatedNorm,
     lm_head: Linear,
     nextn: NextN,
+    dflash: Option<DFlashDraft>,
 }
 
 impl GigaChat4 {
@@ -247,6 +260,14 @@ impl GigaChat4 {
     }
 
     pub fn load_with_moe_backend(model_dir: &Path, moe_backend: MoeBackend) -> Result<Self> {
+        Self::load_with_speculation(model_dir, moe_backend, SpeculationMode::Off)
+    }
+
+    pub fn load_with_speculation(
+        model_dir: &Path,
+        moe_backend: MoeBackend,
+        speculation: SpeculationMode,
+    ) -> Result<Self> {
         let package = ModelPackage::load(model_dir)
             .with_context(|| format!("could not load model at {}", model_dir.display()))?;
         let root = PathBuf::from(&package.summary().model_path);
@@ -281,6 +302,14 @@ impl GigaChat4 {
                     .with_context(|| format!("layer {index}"))?,
             );
         }
+        let dflash = if speculation == SpeculationMode::DFlash {
+            Some(
+                DFlashDraft::load(package.root())
+                    .context("could not load the matching local DFlash2 draft")?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             package,
             embeddings,
@@ -288,6 +317,7 @@ impl GigaChat4 {
             final_norm,
             lm_head,
             nextn,
+            dflash,
         })
     }
 
@@ -342,6 +372,16 @@ impl GigaChat4 {
         token: &Array,
         state: &mut GenerationState,
     ) -> Result<Array> {
+        self.forward_hidden_token_array_internal(token, state, false)
+            .map(|(hidden, _)| hidden)
+    }
+
+    fn forward_hidden_token_array_internal(
+        &self,
+        token: &Array,
+        state: &mut GenerationState,
+        capture_features: bool,
+    ) -> Result<(Array, Vec<Array>)> {
         self.validate_state(state)?;
 
         let index = token.reshape(&[1])?;
@@ -349,14 +389,23 @@ impl GigaChat4 {
             .embeddings
             .take_axis(&index, 0)?
             .reshape(&[HIDDEN_SIZE])?;
-        for (layer, layer_state) in self.layers.iter().zip(&mut state.layers) {
+        let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
+        for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
             x = layer.forward(&x, layer_state)?;
+            if capture_features && DFLASH_TARGET_LAYERS.contains(&index) {
+                features.push(x.clone());
+            }
         }
         state.position += 1;
-        Ok(x)
+        Ok((x, features))
     }
 
-    fn forward_hidden_chunk(&self, tokens: &[u32], state: &mut GenerationState) -> Result<Array> {
+    fn forward_hidden_chunk(
+        &self,
+        tokens: &[u32],
+        state: &mut GenerationState,
+        capture_features: bool,
+    ) -> Result<(Array, Vec<Array>)> {
         if tokens.is_empty() {
             bail!("token chunk must contain at least one token ID");
         }
@@ -368,14 +417,18 @@ impl GigaChat4 {
 
         let index = Array::from_slice(tokens, &[token_count]);
         let mut x = self.embeddings.take_axis(&index, 0)?;
-        for (layer, layer_state) in self.layers.iter().zip(&mut state.layers) {
+        let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
+        for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
             x = layer.forward_chunk(&x, layer_state)?;
+            if capture_features && DFLASH_TARGET_LAYERS.contains(&index) {
+                features.push(x.clone());
+            }
         }
         state.position = state
             .position
             .checked_add(tokens.len())
             .context("generation position overflow")?;
-        Ok(x)
+        Ok((x, features))
     }
 
     fn validate_state(&self, state: &GenerationState) -> Result<()> {
@@ -406,7 +459,7 @@ impl GigaChat4 {
         prompt_ids: &[u32],
         state: &mut GenerationState,
         chunk_size: usize,
-        mut draft_state: Option<&mut NextNState>,
+        mut draft_state: Option<&mut DraftState>,
     ) -> Result<(Array, Array)> {
         if prompt_ids.is_empty() {
             bail!("prompt must contain at least one token ID");
@@ -417,16 +470,28 @@ impl GigaChat4 {
         let mut final_hidden = None;
         let mut previous_hidden = None;
         for range in chunk_ranges(prompt_ids.len(), chunk_size)? {
-            let hidden = self.forward_hidden_chunk(&prompt_ids[range.clone()], state)?;
+            let capture_features = matches!(draft_state.as_deref(), Some(DraftState::DFlash(_)));
+            let (hidden, features) =
+                self.forward_hidden_chunk(&prompt_ids[range.clone()], state, capture_features)?;
             evaluate_prefill_boundary(&hidden, state)?;
-            if let Some(draft_state) = draft_state.as_deref_mut() {
-                for (offset, &token) in prompt_ids[range.clone()].iter().enumerate() {
-                    if let Some(previous_hidden) = &previous_hidden {
-                        self.nextn.forward(token, previous_hidden, draft_state)?;
-                        draft_state.evaluate()?;
+            match draft_state.as_deref_mut() {
+                Some(DraftState::NextN(draft_state)) => {
+                    for (offset, &token) in prompt_ids[range.clone()].iter().enumerate() {
+                        if let Some(previous_hidden) = &previous_hidden {
+                            self.nextn.forward(token, previous_hidden, draft_state)?;
+                            draft_state.evaluate()?;
+                        }
+                        previous_hidden = Some(hidden.try_index(offset as i32)?);
                     }
-                    previous_hidden = Some(hidden.try_index(offset as i32)?);
                 }
+                Some(DraftState::DFlash(draft_state)) => {
+                    draft_state.observe_chunk(
+                        self.dflash.as_ref().expect("loaded DFlash draft"),
+                        &features,
+                    )?;
+                    draft_state.evaluate()?;
+                }
+                None => {}
             }
             if range.end == prompt_ids.len() {
                 final_hidden = Some(hidden.try_index(hidden.shape()[0] - 1)?);
@@ -515,7 +580,8 @@ impl GigaChat4 {
         let mut state = self.initial_state()?;
         let mut draft_state = match speculation {
             SpeculationMode::Off => None,
-            SpeculationMode::NextN => Some(NextNState::new()?),
+            SpeculationMode::NextN => Some(DraftState::NextN(NextNState::new()?)),
+            SpeculationMode::DFlash => Some(DraftState::DFlash(DFlashState::default())),
         };
         let prefill_start = Instant::now();
         let (logits, final_hidden) = self.prefill_internal(
@@ -558,7 +624,9 @@ impl GigaChat4 {
             }
             SpeculationMode::NextN => {
                 let initial_token = candidate.read()?;
-                let draft_state = draft_state.as_mut().expect("NextN draft state");
+                let Some(DraftState::NextN(draft_state)) = draft_state.as_mut() else {
+                    unreachable!()
+                };
                 let outcome = generate_speculative(
                     initial_token,
                     final_hidden,
@@ -578,9 +646,58 @@ impl GigaChat4 {
                         let prediction = greedy_candidate(&logits, true)?.read()?;
                         Ok((prediction, hidden))
                     },
+                    |_, _| Ok(()),
                     |token, previous_hidden, draft_state| {
                         self.nextn.forward(token, previous_hidden, draft_state)?;
                         draft_state.evaluate()
+                    },
+                    &mut on_token,
+                )?;
+                (
+                    outcome.output_ids,
+                    outcome.stopped_on_eos,
+                    Some(outcome.telemetry),
+                )
+            }
+            SpeculationMode::DFlash => {
+                let initial_token = candidate.read()?;
+                let Some(DraftState::DFlash(draft_state)) = draft_state.as_mut() else {
+                    unreachable!()
+                };
+                let outcome = generate_speculative(
+                    initial_token,
+                    DFlashHidden {
+                        features: Vec::new(),
+                    },
+                    &mut state,
+                    draft_state,
+                    max_tokens,
+                    eos_token_id,
+                    |token, _, draft_state| {
+                        self.dflash.as_ref().expect("loaded DFlash draft").propose(
+                            token,
+                            &self.embeddings,
+                            &self.lm_head,
+                            draft_state,
+                        )
+                    },
+                    |token, state| {
+                        let (hidden, features) = self.forward_hidden_token_array_internal(
+                            &Array::from_slice(&[token], &[1]),
+                            state,
+                            true,
+                        )?;
+                        let logits = self.uncapped_output_logits(&hidden)?;
+                        let prediction = greedy_candidate(&logits, true)?.read()?;
+                        Ok((prediction, DFlashHidden { features }))
+                    },
+                    |hidden, draft_state| {
+                        draft_state.observe(hidden.features.clone());
+                        Ok(())
+                    },
+                    |_, previous_hidden, draft_state| {
+                        draft_state.observe(previous_hidden.features.clone());
+                        Ok(())
                     },
                     &mut on_token,
                 )?;

@@ -42,6 +42,8 @@ enum SpeculationArg {
     Off,
     #[value(name = "nextn")]
     NextN,
+    #[value(name = "dflash")]
+    DFlash,
 }
 
 impl From<SpeculationArg> for SpeculationMode {
@@ -49,6 +51,7 @@ impl From<SpeculationArg> for SpeculationMode {
         match value {
             SpeculationArg::Off => Self::Off,
             SpeculationArg::NextN => Self::NextN,
+            SpeculationArg::DFlash => Self::DFlash,
         }
     }
 }
@@ -107,7 +110,7 @@ enum Command {
         /// Routed expert implementation; gather-qmm packs Q8 weights per layer at load time.
         #[arg(long, value_enum, default_value_t)]
         moe_backend: MoeBackendArg,
-        /// Greedy speculation mode; NextN proposes one token per block.
+        /// Greedy speculation mode; NextN proposes one token and DFlash a seven-token block.
         #[arg(long, value_enum, default_value_t)]
         speculation: SpeculationArg,
     },
@@ -185,7 +188,7 @@ enum Command {
         /// Routed expert implementation; gather-qmm packs Q8 weights per layer at load time.
         #[arg(long, value_enum, default_value_t)]
         moe_backend: MoeBackendArg,
-        /// Greedy speculation mode; NextN proposes one token per block.
+        /// Greedy speculation mode; NextN proposes one token and DFlash a seven-token block.
         #[arg(long, value_enum, default_value_t)]
         speculation: SpeculationArg,
     },
@@ -289,10 +292,12 @@ fn main() -> Result<()> {
             moe_backend,
             speculation,
         } => {
-            let model = GigaChat4::load_with_moe_backend(&model_dir, moe_backend.into())
-                .with_context(|| {
-                    format!("could not initialize model at {}", model_dir.display())
-                })?;
+            let model = GigaChat4::load_with_speculation(
+                &model_dir,
+                moe_backend.into(),
+                speculation.into(),
+            )
+            .with_context(|| format!("could not initialize model at {}", model_dir.display()))?;
             let tokenizer = LocalTokenizer::load(model.package())
                 .context("could not load the local tokenizer and chat template")?;
             let prompt_ids = match (prompt, prompt_ids) {
@@ -424,6 +429,22 @@ mod tests {
             unreachable!()
         };
         assert!(matches!(speculation, SpeculationArg::NextN));
+
+        let dflash = Cli::try_parse_from([
+            "giga",
+            "generate",
+            "--model-dir",
+            "model",
+            "--prompt",
+            "hello",
+            "--speculation",
+            "dflash",
+        ])
+        .unwrap();
+        let Command::Generate { speculation, .. } = dflash.command else {
+            unreachable!()
+        };
+        assert!(matches!(speculation, SpeculationArg::DFlash));
     }
 
     #[test]

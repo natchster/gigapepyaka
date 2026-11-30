@@ -224,6 +224,25 @@ Every NextN sample had identical deterministic telemetry: 41 blocks, 41 proposal
 
 All 28 warmups/samples across the four processes retained output SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. Separate seven-token off and NextN generation both returned `[9375,10383,2356,3712,783,21900,16]` and `Столица России — Москва.` This establishes equality on the documented prompt, not universal numerical equivalence.
 
+### Current DFlash2 comparison
+
+Working tree based on clean, pushed `755131d`, adding the five-layer BF16 DFlash2 draft and transactional seven-proposal verification. The matching draft is pinned to source revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e` and SHA-256 `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`; target config/index hashes are unchanged from the reference setup. The real instant prompt `Назови столицу России.` has 19 input tokens and every generation emitted 64 tokens with EOS disabled. Both modes used grouped QMM, 1024-token chunks, and greedy selection.
+
+Four fresh processes ran sequentially in ABBA order (`off`, `dflash`, `dflash`, `off`) on the reference M4 Pro/64 GB under AC power, macOS 27.0, with `pmset` reporting `powermode=2`. No concurrent GPU benchmark was running; thermal state was not independently logged. Each process performed two warmups and five measured samples, giving ten measured samples per mode. The table reports arithmetic means over per-sample values.
+
+| Speculation | Decode tok/s | TPOT, ms | TTFT, s | Decode, s | Round trip, s | Round-trip output tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| off | **43.5** | 22.99 | 0.10 | 1.45 | 1.55 | **41.3** |
+| dflash | 33.0 | 30.29 | 0.10 | 1.91 | 2.01 | 31.8 |
+
+The two off-process decode means were 43.5 and 43.5 tok/s; the two DFlash means were 33.2 and 32.9 tok/s. Combined decode ranges were 43.4–43.6 off and 32.7–33.3 DFlash. Combined round-trip ranges were 1.55–1.55 s off and 1.99–2.03 s DFlash. DFlash is 24.1% slower in decode and 22.9% slower in round-trip output throughput. It is a validated correctness mode, not a speed win, and remains disabled by default.
+
+Every DFlash sample had identical telemetry: 32 blocks, 216 proposals, 31 accepted proposals (14.4%), 63 verified target positions, 31 emitted corrections, and one emitted bonus. Mean phase times were 0.34 s draft, 1.57 s target verification, and 0.00 s committed-position observation. These phases are included in decode time and are attribution, not an independent additive budget. Prompt features are projected in chunks without prompt-position LM heads. Each proposal performs seven device-side greedy predecessor/successor selections and one final combined validity/path host readback. Verification stops at the first rejection and observes only the committed anchor and accepted positions; rejected target suffixes do not enter draft context.
+
+Mean active MLX memory after DFlash generation was 38.47 GiB and mean peak was 39.01 GiB, versus 37.30 and 37.39 GiB off. DFlash model initialization averaged 10.50 s versus 8.29 s off; model-load time is excluded from measured generation summaries.
+
+All 28 warmups/samples retained output SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`. The real release-test fixture and a separate seven-token generation returned `[9375,10383,2356,3712,783,21900,16]` and `Столица России — Москва.` This establishes exact agreement on the documented prompt, not universal numerical equivalence or performance on other content.
+
 ### Historical ordinary decode
 
 Commit `f7b2a41`, using the real instant prompt `Назови столицу России.`, 19 prompt tokens, 64 output tokens, EOS disabled, grouped QMM, 256-token prefill chunks, one warmup and three samples:
@@ -269,8 +288,9 @@ The HTTP benchmark uses real TCP/HTTP requests and distinguishes client latency 
 |---|---:|---:|---|
 | 1K prefill | 530.8 tok/s | 779.2 tok/s | 68.1%; parity not reached |
 | 1K TTFT | 1.93 s | 1.35 s target | Target not reached |
-| Ordinary decode, speculation off | 43.2 tok/s | 53.7 tok/s | 80.4%; parity not reached |
-| One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than off; opt-in |
+| Ordinary decode, speculation off | 43.5 tok/s | 53.7 tok/s | 81.0%; parity not reached |
+| One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than its off control; opt-in |
+| Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than current off; opt-in |
 | 4K decode | Not cleanly measured | 45.3 tok/s | Open |
 | 8K decode | Not cleanly measured | 37.9 tok/s | Open |
 
@@ -308,7 +328,7 @@ Long-response median decode results:
 
 All 27 measured answers matched ordinary mode for 256/256 IDs. The report also fixes DFlash attention's softmax axis and adds early verification rejection. Port requirements therefore include the [constant-value attention test](reference/bf16/test_dflash_attention.py), full-sequence ID comparison, early rejection, and separate mode labels rather than assuming speculation is beneficial.
 
-The matching DFlash2 artifact was downloaded from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`, only `dflash_draft/config.json` and `dflash_draft/model.safetensors`. The model's SHA-256 is `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`, exactly matching the Q8 package's existing `sha256.json` manifest. A legacy Python DFlash2 smoke test using the Q8 target returned `Столица России — Москва.` This validates the artifact and legacy execution, not yet Rust DFlash execution or performance.
+The matching DFlash2 artifact came from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`, only `dflash_draft/config.json` and `dflash_draft/model.safetensors`. The model's SHA-256 is `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`, exactly matching the Q8 package's existing `sha256.json` manifest. Legacy Python and current Rust DFlash2 both returned `Столица России — Москва.`; the current Rust fixed-64 result and controlled performance comparison are documented above.
 
 ## Numerical and measurement limitations
 
@@ -381,7 +401,7 @@ target/release/giga bench \
   --warmups 2
 ```
 
-For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. NextN generation also accepts the same flag; `serve` has no speculation option and remains off.
+For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). For DFlash use `--speculation dflash` and ABBA order (`off`, `dflash`, `dflash`, `off`). Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. `generate` accepts all three modes; `serve` has no speculation option and remains off.
 
 With a separately running server:
 

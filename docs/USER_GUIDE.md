@@ -81,7 +81,7 @@ target/release/giga generate \
   --max-tokens 24
 ```
 
-Use exactly one of `--prompt` or `--prompt-ids`. Output JSON contains token IDs, decoded text when available, EOS status, prefill/decode times, and throughput. With NextN enabled, a `speculation` object also reports blocks, proposed/accepted tokens, acceptance rate, verified target positions, correction/bonus counts, and draft/verification/replay times.
+Use exactly one of `--prompt` or `--prompt-ids`. Output JSON contains token IDs, decoded text when available, EOS status, prefill/decode times, and throughput. With NextN or DFlash enabled, a `speculation` object also reports blocks, proposed/accepted tokens, acceptance rate, verified target positions, correction/bonus counts, and draft/verification/replay times.
 
 ### Generation options
 
@@ -89,7 +89,7 @@ Use exactly one of `--prompt` or `--prompt-ids`. Output JSON contains token IDs,
 - `--eos-token-id N`: EOS ID; default 2. EOS itself is not included in output IDs.
 - `--prefill-chunk-size N`: prompt chunk size; current default 1024. It must be positive.
 - `--moe-backend gather-qmm|legacy`: grouped device-side expert execution or the original host-dispatch fallback.
-- `--speculation off|nextn`: ordinary greedy decoding or one-proposal NextN using the checkpoint's `model.layers.32`; default `off`. NextN preserves greedy output through transactional target verification, early rejection, and accepted-token draft replay. Draft prefill and verification currently use synchronous token-by-token execution rather than a fused batched verifier. NextN was slower than ordinary decoding on the reference prompt and is not a promised speedup. The HTTP server does not expose this option and always uses ordinary decoding.
+- `--speculation off|nextn|dflash`: ordinary greedy decoding, one-proposal NextN using `model.layers.32`, or DFlash2 using the matching local `dflash_draft/` artifact; default `off`. NextN preserves greedy output through transactional target verification, early rejection, and accepted-token draft replay. DFlash captures target features at layers 1, 8, 15, 22, and 29, proposes seven tokens, and commits only the accepted prefix plus correction/bonus state. Both reject EOS and limit overflow transactionally and report telemetry. Draft verification currently uses synchronous token-by-token target execution rather than a fused batched verifier. On the documented 64-token prompt, NextN and DFlash were both slower than ordinary decoding (36.4 and 33.0 tok/s versus their respective 43.2 and 43.5 tok/s controls), so neither is a promised speedup. The HTTP server does not expose speculation and always uses ordinary decoding.
 
 For fixed-length benchmarks, use `--eos-token-id 4294967295` to prevent early termination. This intentionally allows EOS IDs to be fed back into subsequent decode steps and is not a normal content-generation setting.
 
@@ -178,7 +178,7 @@ target/release/giga bench \
   --warmups 2
 ```
 
-Use exactly one prompt form. The model loads once. `--speculation off|nextn` has the same meaning and default as in `generate`; NextN telemetry is saved per sample and printed as acceptance/cost counts. The benchmark reports per-sample token IDs/text, output hashes, and min/median/mean/max for template rendering, tokenization, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip time, and round-trip output TPS. It also reports MLX active/cache/peak memory after model loading and for each generation. The per-generation peak counter is reset immediately before generation; active memory is measured after the generation state is released, while peak memory includes transient prefill state and workspaces. Use `--output PATH` to save JSON.
+Use exactly one prompt form. The model loads once. `--speculation off|nextn|dflash` has the same meaning and default as in `generate`; speculation telemetry is saved per sample and printed as acceptance/cost counts. The benchmark reports per-sample token IDs/text, output hashes, and min/median/mean/max for template rendering, tokenization, prefill/TTFT, decode time/TPS/TPOT, detokenization, full round-trip time, and round-trip output TPS. It also reports MLX active/cache/peak memory after model loading and for each generation. The per-generation peak counter is reset immediately before generation; active memory is measured after the generation state is released, while peak memory includes transient prefill state and workspaces. Use `--output PATH` to save JSON.
 
 Decode uses `N-1` intervals when prefill supplies the first token; round-trip TPS uses all emitted tokens. One-token prefill benchmarks do not measure decode throughput.
 
@@ -208,13 +208,13 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
   cargo test --release --all-targets
 ```
 
-Tests cover local package validation, malformed SafeTensors, Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, speculative acceptance/rejection/EOS/limits and rollback, tokenization, chat templates, server behavior, real TCP exchange, and output hashes.
+Tests cover local package validation, malformed SafeTensors, Q8 arithmetic, model operations, recurrent/attention state, grouped MoE, chunk boundaries, DFlash convolution/attention/selection, speculative acceptance/rejection/EOS/limits and rollback, tokenization, chat templates, server behavior, and real TCP exchange. The real-model DFlash fixture checks both the seven-token answer and fixed-64 output hash.
 
 Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when it is not at the default path. Missing required fixtures fail rather than silently passing.
 
 ## Experimental controls and fallbacks
 
-The matching DFlash2 draft is available locally from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`. Only its `dflash_draft/` files were downloaded. Its model SHA-256 is `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`, matching the Q8 manifest. A legacy Python DFlash2 smoke test succeeded with `Столица России — Москва.` Rust DFlash support and performance are not yet claimed; ordinary generation remains the default.
+DFlash2 requires the matching local `dflash_draft/config.json` and `dflash_draft/model.safetensors` from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`. The loader never downloads them; it validates the complete configuration, all 165 BF16 tensor names/shapes, strict SafeTensors offsets, and weight SHA-256 `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`. Missing or mismatched files fail before generation. Rust DFlash returns the documented seven IDs and fixed-64 golden hash, but its measured 33.0 decode tok/s is 24.1% slower than ordinary decoding on that fixture. Ordinary generation remains the default.
 
 The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
 

@@ -128,6 +128,41 @@ pub struct WeightRepository {
 }
 
 impl WeightRepository {
+    pub fn load_single_file(path: &Path) -> Result<Self, WeightRepositoryError> {
+        let root = path
+            .parent()
+            .ok_or_else(|| WeightRepositoryError::InvalidShardPath {
+                path: path.display().to_string(),
+            })?;
+        let root = fs::canonicalize(root).map_err(|source| WeightRepositoryError::Access {
+            path: root.to_owned(),
+            source,
+        })?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| WeightRepositoryError::InvalidShardPath {
+                path: path.display().to_string(),
+            })?;
+        if !is_safe_relative_path(name) || Path::new(name).components().count() != 1 {
+            return Err(WeightRepositoryError::InvalidShardPath {
+                path: path.display().to_string(),
+            });
+        }
+        let (shard, shard_tensors) = map_shard(&root, name, 0)?;
+        let mut tensors = BTreeMap::new();
+        for tensor in shard_tensors {
+            tensors.insert(tensor.name.clone(), tensor);
+        }
+        let q8_triplets = validate_q8_triplets(&tensors)?;
+        Ok(Self {
+            mapped_bytes: shard.metadata.size_bytes,
+            shards: vec![shard],
+            tensors,
+            q8_triplets,
+        })
+    }
+
     pub fn load(model_root: &Path) -> Result<Self, WeightRepositoryError> {
         let root =
             fs::canonicalize(model_root).map_err(|source| WeightRepositoryError::Access {
@@ -992,6 +1027,27 @@ mod tests {
             repository.tensor("plain.weight").unwrap().data,
             [1, 0, 2, 0]
         );
+    }
+
+    #[test]
+    fn loads_one_strict_safetensors_file_without_an_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("model.safetensors");
+        fs::write(&path, encode_shard(&[plain_tensor("plain.weight")])).unwrap();
+
+        let repository = WeightRepository::load_single_file(&path).unwrap();
+
+        assert_eq!(repository.tensor_count(), 1);
+        assert_eq!(
+            repository.tensor("plain.weight").unwrap().data,
+            [1, 0, 2, 0]
+        );
+        assert_eq!(repository.shards().len(), 1);
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            WeightRepository::load_single_file(&path),
+            Err(WeightRepositoryError::MissingShard(_))
+        ));
     }
 
     #[test]
