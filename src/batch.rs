@@ -101,8 +101,10 @@ struct BatchStepPhaseDurations {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BatchStepObservation {
     pub sequence: usize,
-    /// Total observed step time, which can exceed the sum of the phase fields.
+    /// Total real observed step time, excluding sacrificial work; it can exceed the phase sum.
     pub elapsed_seconds: f64,
+    /// Opt-in diagnostic work before step zero; nonzero values invalidate wall-speed comparisons.
+    pub sacrificial_decode_seconds: f64,
     pub consume_seconds: f64,
     pub forward_seconds: f64,
     pub readback_seconds: f64,
@@ -121,12 +123,14 @@ impl BatchStepObservation {
         sequence: usize,
         active_requests: usize,
         elapsed: Duration,
+        sacrificial_decode: Duration,
         phases: BatchStepPhaseDurations,
         step: BatchStep,
     ) -> Self {
         Self {
             sequence,
             elapsed_seconds: elapsed.as_secs_f64(),
+            sacrificial_decode_seconds: sacrificial_decode.as_secs_f64(),
             consume_seconds: phases.consume.as_secs_f64(),
             forward_seconds: phases.forward.as_secs_f64(),
             readback_seconds: phases.readback.as_secs_f64(),
@@ -392,6 +396,44 @@ impl BatchSession {
         Ok(())
     }
 
+    fn sacrificial_decode(&self, model: &GigaChat4) -> Result<Duration> {
+        self.validate_decode_step()?;
+        let started = Instant::now();
+        let mut continuations = Vec::with_capacity(self.active.len());
+        let mut request_ids = Vec::with_capacity(self.active.len());
+        let mut cloned_states = Vec::with_capacity(self.active.len());
+        for slot in &self.active {
+            let candidate = slot.candidate.expect("candidate checked above");
+            if eligible_sacrificial_continuation(
+                candidate,
+                slot.eos_token_id,
+                slot.output_ids.len(),
+                slot.max_tokens,
+            )
+            .is_some()
+            {
+                continuations.push(candidate);
+                request_ids.push(slot.request_id);
+                cloned_states.push(slot.state.clone());
+            }
+        }
+        if continuations.is_empty() {
+            return Ok(Duration::ZERO);
+        }
+
+        let logits = {
+            let mut states = cloned_states.iter_mut().collect::<Vec<_>>();
+            model.forward_batch_tokens_for_greedy(&continuations, &mut states)?
+        };
+        let candidate_ids = BatchGreedyCandidate::new(&logits)?.read(&request_ids)?;
+        drop(candidate_ids);
+        drop(logits);
+        drop(cloned_states);
+        drop(request_ids);
+        drop(continuations);
+        Ok(started.elapsed())
+    }
+
     fn decode_step_observed(
         &mut self,
         model: &GigaChat4,
@@ -468,6 +510,23 @@ impl BatchSession {
     }
 }
 
+fn eligible_sacrificial_continuation(
+    candidate: u32,
+    eos_token_id: u32,
+    output_count: usize,
+    max_tokens: usize,
+) -> Option<u32> {
+    if candidate == eos_token_id {
+        return None;
+    }
+    let next_output_count = output_count.checked_add(1)?;
+    (next_output_count < max_tokens).then_some(candidate)
+}
+
+fn sacrificial_decode_enabled() -> bool {
+    std::env::var("GIGA_BATCH_SACRIFICIAL_DECODE").is_ok_and(|value| value == "on")
+}
+
 fn time_decode_phase<T>(work: impl FnOnce() -> Result<T>) -> Result<(T, Duration)> {
     let started = Instant::now();
     let output = work()?;
@@ -506,6 +565,7 @@ fn run_timed_decode_step<T>(
 fn observe_decode_step(
     sequence: usize,
     active_requests: usize,
+    sacrificial_decode: Duration,
     decode_step: impl FnOnce() -> Result<(BatchStep, BatchStepPhaseDurations)>,
 ) -> Result<BatchStepObservation> {
     let started = Instant::now();
@@ -514,6 +574,7 @@ fn observe_decode_step(
         sequence,
         active_requests,
         started.elapsed(),
+        sacrificial_decode,
         phases,
         step,
     ))
@@ -534,11 +595,18 @@ impl GigaChat4 {
         let mut session =
             self.new_batch_session(requests, prefill_chunk_size, SpeculationMode::Off)?;
         session.prefill(self)?;
+        let sacrificial_enabled = sacrificial_decode_enabled();
         let mut sequence = 0;
         while !session.is_finished() {
-            let observation = observe_decode_step(sequence, session.active_len(), || {
-                session.decode_step_observed(self)
-            })?;
+            let sacrificial_decode = if sequence == 0 && sacrificial_enabled {
+                session.sacrificial_decode(self)?
+            } else {
+                Duration::ZERO
+            };
+            let observation =
+                observe_decode_step(sequence, session.active_len(), sacrificial_decode, || {
+                    session.decode_step_observed(self)
+                })?;
             on_step(observation);
             sequence += 1;
         }
@@ -843,6 +911,21 @@ mod tests {
     }
 
     #[test]
+    fn sacrificial_continuations_exclude_eos_limit_and_invalid_rows() {
+        assert_eq!(eligible_sacrificial_continuation(11, 2, 0, 4), Some(11));
+        assert_eq!(eligible_sacrificial_continuation(11, 2, 2, 4), Some(11));
+        assert_eq!(eligible_sacrificial_continuation(2, 2, 0, 4), None);
+        assert_eq!(eligible_sacrificial_continuation(11, 2, 3, 4), None);
+        assert_eq!(eligible_sacrificial_continuation(11, 2, 4, 4), None);
+        assert_eq!(eligible_sacrificial_continuation(11, 2, 0, 1), None);
+        assert_eq!(eligible_sacrificial_continuation(11, 2, 0, 0), None);
+        assert_eq!(
+            eligible_sacrificial_continuation(11, 2, usize::MAX, usize::MAX),
+            None
+        );
+    }
+
+    #[test]
     fn step_observation_accounts_for_normal_phases_and_completion_order() {
         let mut session = scheduling_session(vec![
             scheduling_slot(0, 2, 4, 0),
@@ -851,25 +934,27 @@ mod tests {
             scheduling_slot(3, 13, 1, 0),
         ]);
 
-        let observation = observe_decode_step(0, session.active_len(), || {
-            run_timed_decode_step(
-                &mut session,
-                |session| session.consume_candidates(),
-                |_session, continuations| {
-                    assert_eq!(continuations, [11]);
-                    Ok(vec![12])
-                },
-                |session, candidates| {
-                    assert_eq!(candidates, [12]);
-                    session.active[0].candidate = Some(candidates[0]);
-                    Ok(BatchReadbackPhaseDurations::default())
-                },
-            )
-        })
-        .unwrap();
+        let observation =
+            observe_decode_step(0, session.active_len(), Duration::from_millis(3), || {
+                run_timed_decode_step(
+                    &mut session,
+                    |session| session.consume_candidates(),
+                    |_session, continuations| {
+                        assert_eq!(continuations, [11]);
+                        Ok(vec![12])
+                    },
+                    |session, candidates| {
+                        assert_eq!(candidates, [12]);
+                        session.active[0].candidate = Some(candidates[0]);
+                        Ok(BatchReadbackPhaseDurations::default())
+                    },
+                )
+            })
+            .unwrap();
 
         assert_eq!(observation.sequence, 0);
         assert_eq!(observation.active_requests, 4);
+        assert_eq!(observation.sacrificial_decode_seconds, 0.003);
         for elapsed in [
             observation.elapsed_seconds,
             observation.consume_seconds,
@@ -918,6 +1003,7 @@ mod tests {
             7,
             2,
             Duration::from_micros(2_000),
+            Duration::ZERO,
             BatchStepPhaseDurations {
                 consume: Duration::from_micros(250),
                 forward: Duration::from_micros(500),
@@ -933,6 +1019,7 @@ mod tests {
             BatchStep::default(),
         );
         assert_eq!(fixed_duration.elapsed_seconds, 0.002);
+        assert_eq!(fixed_duration.sacrificial_decode_seconds, 0.0);
         assert_eq!(fixed_duration.consume_seconds, 0.00025);
         assert_eq!(fixed_duration.forward_seconds, 0.0005);
         assert_eq!(fixed_duration.readback_seconds, 0.00075);
@@ -946,7 +1033,7 @@ mod tests {
     #[test]
     fn final_step_observation_zeroes_forward_and_readback_without_running_them() {
         let mut session = scheduling_session(vec![scheduling_slot(0, 2, 4, 0)]);
-        let observation = observe_decode_step(1, session.active_len(), || {
+        let observation = observe_decode_step(1, session.active_len(), Duration::ZERO, || {
             run_timed_decode_step(
                 &mut session,
                 |session| session.consume_candidates(),
@@ -962,6 +1049,7 @@ mod tests {
 
         assert_eq!(observation.sequence, 1);
         assert_eq!(observation.active_requests, 1);
+        assert_eq!(observation.sacrificial_decode_seconds, 0.0);
         assert!(observation.consume_seconds.is_finite());
         assert!(observation.elapsed_seconds >= observation.consume_seconds);
         assert_eq!(observation.forward_seconds, 0.0);

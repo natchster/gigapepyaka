@@ -770,7 +770,7 @@ fn run_local_parallel(config: LocalBenchmarkConfig) -> Result<()> {
     let summaries = local_parallel_summaries(&samples);
     let repeatability = local_parallel_repeatability(&prompts, &warmups, &samples);
     let report = LocalParallelBenchmarkReport {
-        schema_version: 4,
+        schema_version: 5,
         mode: "local-parallel-isolated-serial-vs-batched-cohort",
         model_dir: config.model_dir.clone(),
         model_load_seconds,
@@ -2735,8 +2735,9 @@ mod tests {
         let (_, mut sample) =
             test_local_parallel_sample(&[vec![1, 2], vec![3, 4]], &[vec![1, 2], vec![3, 4]]);
         sample.batched_cohort.decode_steps = vec![BatchStepObservation {
-            sequence: 3,
+            sequence: 0,
             elapsed_seconds: 0.125,
+            sacrificial_decode_seconds: 0.25,
             consume_seconds: 0.001,
             forward_seconds: 0.09,
             readback_seconds: 0.034,
@@ -2767,8 +2768,9 @@ mod tests {
         assert_eq!(
             json["batched_cohort"]["decode_steps"],
             serde_json::json!([{
-                "sequence": 3,
+                "sequence": 0,
                 "elapsed_seconds": 0.125,
+                "sacrificial_decode_seconds": 0.25,
                 "consume_seconds": 0.001,
                 "forward_seconds": 0.09,
                 "readback_seconds": 0.034,
