@@ -121,6 +121,7 @@ impl Router {
                 (selected_scores / (denominator + OFFICIAL_ROUTER_EPSILON)) * ROUTED_SCALING_FACTOR
             }
         };
+        record_route_stats(&ids)?;
 
         Ok(Routing {
             scores,
@@ -128,6 +129,69 @@ impl Router {
             weights,
         })
     }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct RouteStats {
+    distinct_experts: usize,
+    mean_rows_per_expert: f64,
+    min_rows_per_expert: usize,
+    max_rows_per_expert: usize,
+    bm16_useful_fraction: f64,
+}
+
+fn route_stats(ids: &[u32], expert_count: usize) -> RouteStats {
+    let mut counts = vec![0_usize; expert_count];
+    for &expert in ids {
+        counts[expert as usize] += 1;
+    }
+    let distinct_experts = counts.iter().filter(|&&count| count > 0).count();
+    let min_rows_per_expert = counts.iter().copied().min().unwrap_or(0);
+    let max_rows_per_expert = counts.iter().copied().max().unwrap_or(0);
+    let mean_rows_per_expert = if distinct_experts == 0 {
+        0.0
+    } else {
+        ids.len() as f64 / distinct_experts as f64
+    };
+    RouteStats {
+        distinct_experts,
+        mean_rows_per_expert,
+        min_rows_per_expert,
+        max_rows_per_expert,
+        bm16_useful_fraction: mean_rows_per_expert / 16.0,
+    }
+}
+
+fn record_route_stats(ids: &Array) -> Result<()> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var("GIGA_MOE_ROUTE_STATS").as_deref() == Ok("on")) {
+        return Ok(());
+    }
+    let ids = ids
+        .contiguous()?
+        .to_vec_exact::<u32>()
+        .map_err(|error| Exception::from(error.to_string().as_str()))?;
+    let stats = route_stats(&ids, 192);
+    let mut counts = vec![0_usize; 192];
+    for &expert in &ids {
+        counts[expert as usize] += 1;
+    }
+    let call = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "route_stats_call": call,
+            "tokens": ids.len() / EXPERTS_PER_TOKEN,
+            "distinct_experts": stats.distinct_experts,
+            "mean_rows_per_expert": stats.mean_rows_per_expert,
+            "min_rows_per_expert": stats.min_rows_per_expert,
+            "max_rows_per_expert": stats.max_rows_per_expert,
+            "bm16_useful_fraction": stats.bm16_useful_fraction,
+            "counts": counts,
+        })
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -3288,6 +3352,18 @@ mod tests {
             .collect::<Vec<_>>();
         let chunk = bf16_array(&values, &[3, 64]);
         assert_chunk_route_matches_single(&grouped.router, &chunk);
+    }
+
+    #[test]
+    fn route_stats_measure_real_occupancy_and_padding() {
+        let stats = route_stats(&[0, 0, 0, 2, 2, 4, 4, 4, 4, 4, 4], 8);
+        assert_eq!(stats.distinct_experts, 3);
+        assert_eq!(stats.mean_rows_per_expert, 11.0 / 3.0);
+        assert_eq!(stats.min_rows_per_expert, 0);
+        assert_eq!(stats.max_rows_per_expert, 6);
+        assert_eq!(stats.bm16_useful_fraction, 11.0 / 48.0);
+        let empty = route_stats(&[], 8);
+        assert_eq!(empty, RouteStats::default());
     }
 
     #[test]

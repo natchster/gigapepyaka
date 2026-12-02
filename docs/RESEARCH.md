@@ -197,6 +197,12 @@ Each routed/shared expert has 5,898,240 parameters, or 6.27 MB in affine Q8 incl
 
 The 128 instrumented feedforward time of 324.60 ms corresponds to an effective **115 GB/s**, only 42% of theoretical M4 Pro bandwidth, not a hardware counter. The absolute once-per-expert stream floor is **137.34 ms** at 273 GB/s, or **249.72 ms** at 55% efficiency before GDN/MLA. Thus 128 should not be expected to reach 1K throughput by scheduling alone. Its stock BM16 tiles produce only about 33% useful rows at the average 5.33-row occupancy. Larger prompts reuse the same expert bank and increase useful rows to 21.33/42.67, while 2K streams it twice and adds recurrent/causal work.
 
+### Measured routing skew
+
+`GIGA_MOE_ROUTE_STATS=on` replaces the uniform estimate for the 128 seed-zero prompt. Across 31 MoE layers, distinct experts range from 79 to 181 (mean 119.16). Mean rows/expert range from 5.66 to 12.96, and the largest expert ranges from 41 to 127 rows. Thus BM16 useful fraction ranges from 35% to 81% (mean 56%), not a uniform 33%. This is a mixed heavy/light occupancy problem, not merely average padding.
+
+Only 3,694 expert-layer banks are selected, versus 5,952 in the full-bank upper bound. Routed+shared traffic under the measured selection model is **23.34 GB**, giving an **85.51 ms** ideal floor at 273 GB/s and **155.47 ms** at 55% efficiency. The 324.60 ms instrumented feedforward time corresponds to **71.9 GB/s**, about 26% of theoretical bandwidth. This is not a DRAM counter, but it demonstrates substantial headroom from tile occupancy, reduction latency, and dispatch before the physical ceiling.
+
 ### Experiment order
 
 1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel below the existing threshold, preserving reduction structure and exact outputs. Do not rerun rejected BM32/64 small-M variants.
