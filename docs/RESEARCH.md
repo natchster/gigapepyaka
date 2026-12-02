@@ -205,9 +205,9 @@ Only 3,694 expert-layer banks are selected, versus 5,952 in the full-bank upper 
 
 ### Experiment order
 
-1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel below the existing threshold, preserving reduction structure and exact outputs. Do not rerun rejected BM32/64 small-M variants.
+1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel was implemented and rejected. Sorted RHS/down probes passed, but gate/up uses generic gathered QMM rather than `gather_qmm_rhs`; its different tile geometry broke stock parity. The implementation was removed without real-model or performance runs. Do not rerun rejected BM32/64 small-M variants.
 2. If BM=8 remains below the useful 50–55% bandwidth region, a separate weight-stationary 4–8-row split-K experiment is justified only with per-operation tolerances and real golden checks.
-3. GDN normalization/decay preparation or layout fusion only after confirming its smaller phase contribution. Factored GatedNorm and C=64 recurrence are independent higher-risk work, not combined with BM=8.
+3. GDN normalization/decay preparation is implemented behind `GIGA_GDN_PREPARE=fused`. It passes exact output/state checks, but warm ABBA changes by −0.005% and cold effects are inconsistent. It remains unpromoted because its smaller phase contribution does not overcome dominant MoE cost. Factored GatedNorm and C=64 recurrence are independent higher-risk work, not combined with BM=8.
 4. Reject any claim based solely on dense small-M Q8, M5/NAX results, cold first-touch, or an isolated microkernel. Stock MLX already beats the existing direct dense custom tiles at the tested small shapes.
 
 ## Memory-residency guidance

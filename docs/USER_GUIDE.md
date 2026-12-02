@@ -260,6 +260,7 @@ DFlash2 requires the matching local `dflash_draft/config.json` and `dflash_draft
 
 The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
 
+- `GIGA_GDN_PREPARE=fused`: enable the unpromoted GigaChat-shaped Metal prefill prologue for repeated FP32 Q/K, FP32 decay, and BF16 beta. It preserves the exact serial recurrence, tested FP32/BF16 arrays and state, real 128-token hash, and Russian fixed64 golden. Unset or any other value retains the separate preparation operations. It does not change decode or the C=8 chunked path. Warm ABBA changes by −0.005% and cold effects are inconsistent, so it remains an unpromoted diagnostic rather than a speedup.
 - `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence and use the original per-token tensor operations.
 - `GIGA_GDN_PREFILL=fused`: explicitly select the default GPU-resident serial DeltaNet prefill recurrence.
 - `GIGA_GDN_PREFILL=chunked`: enable the experimental non-NAX C=8 simdgroup DeltaNet prefill. It preserves the state layout and cast boundaries but changes reduction order; it is not bitwise-identical and does not preserve the fixed-64 text golden when forced on that short prompt. The default remains serial, and decode/speculative target verification do not use the chunked path. See `docs/BENCHMARKS.md` for tolerances, hashes, and cold/warm results.

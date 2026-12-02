@@ -316,30 +316,6 @@ impl GatedDeltaNet {
                 &self.weights.conv1d_weight,
             )?
         };
-        let mut conv = conv.split_at_indices(
-            &[
-                self.shape.num_key_heads * self.shape.head_dim,
-                2 * self.shape.num_key_heads * self.shape.head_dim,
-            ],
-            1,
-        )?;
-        let q = normalize_and_repeat(&conv.remove(0), &self.shape)?;
-        let k = normalize_and_repeat(&conv.remove(0), &self.shape)?;
-        let v = conv.remove(0);
-
-        let ba = self.weights.in_proj_ba.forward(x)?.reshape(&[
-            tokens,
-            self.shape.num_key_heads,
-            2 * self.shape.head_repeat(),
-        ])?;
-        let mut ba = ba.split_equal(2, -1)?;
-        let b = ba
-            .remove(0)
-            .reshape(&[tokens, self.shape.num_value_heads])?;
-        let a = ba
-            .remove(0)
-            .reshape(&[tokens, self.shape.num_value_heads])?;
-
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PrefillMode {
             Fused,
@@ -352,6 +328,50 @@ impl GatedDeltaNet {
             Ok("chunked") => PrefillMode::Chunked,
             _ => PrefillMode::Fused,
         });
+        let split_conv = || -> Result<(Array, Array, Array)> {
+            let mut conv = conv.split_at_indices(
+                &[
+                    self.shape.num_key_heads * self.shape.head_dim,
+                    2 * self.shape.num_key_heads * self.shape.head_dim,
+                ],
+                1,
+            )?;
+            Ok((conv.remove(0), conv.remove(0), conv.remove(0)))
+        };
+        let project_ba = || -> Result<(Array, Array)> {
+            let ba = self.weights.in_proj_ba.forward(x)?.reshape(&[
+                tokens,
+                self.shape.num_key_heads,
+                2 * self.shape.head_repeat(),
+            ])?;
+            let mut ba = ba.split_equal(2, -1)?;
+            let b = ba
+                .remove(0)
+                .reshape(&[tokens, self.shape.num_value_heads])?;
+            let a = ba
+                .remove(0)
+                .reshape(&[tokens, self.shape.num_value_heads])?;
+            Ok((b, a))
+        };
+        let use_fused_prologue = mode != PrefillMode::Chunked
+            && self.shape == GatedDeltaNetShape::GIGACHAT4
+            && fused_prefill_prologue_enabled();
+        let (prepared, q, k, v, b, a) = if use_fused_prologue {
+            let (b, a) = project_ba()?;
+            let prepared =
+                fused_prefill_prologue(&conv, &a, &b, &self.weights.a_log, &self.weights.dt_bias)?;
+            let (_, _, v) = split_conv()?;
+            let q = prepared.q.clone();
+            let k = prepared.k.clone();
+            (Some(prepared), q, k, v, b, a)
+        } else {
+            let (q, k, v) = split_conv()?;
+            let q = normalize_and_repeat(&q, &self.shape)?;
+            let k = normalize_and_repeat(&k, &self.shape)?;
+            let (b, a) = project_ba()?;
+            (None, q, k, v, b, a)
+        };
+
         let (recurrent_state, out) =
             if mode == PrefillMode::Chunked && self.shape == GatedDeltaNetShape::GIGACHAT4 {
                 let log_decay = decay_log_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
@@ -365,17 +385,31 @@ impl GatedDeltaNet {
                     &self.shape,
                 )?
             } else {
-                let decay = decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
+                let decay = match &prepared {
+                    Some(prepared) => prepared.decay.clone(),
+                    None => decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?,
+                };
                 if mode == PrefillMode::Fused && self.shape == GatedDeltaNetShape::GIGACHAT4 {
-                    fused_recurrent_prefill(
-                        &state.recurrent_state,
-                        &q,
-                        &k,
-                        &v,
-                        &b,
-                        &decay,
-                        &self.shape,
-                    )?
+                    match &prepared {
+                        Some(prepared) => fused_recurrent_prefill_with_beta(
+                            &state.recurrent_state,
+                            &q,
+                            &k,
+                            &v,
+                            &prepared.beta,
+                            &decay,
+                            &self.shape,
+                        )?,
+                        None => fused_recurrent_prefill(
+                            &state.recurrent_state,
+                            &q,
+                            &k,
+                            &v,
+                            &b,
+                            &decay,
+                            &self.shape,
+                        )?,
+                    }
                 } else {
                     let mut recurrent_state = state.recurrent_state.clone();
                     let mut outputs = Vec::with_capacity(tokens as usize);
@@ -646,6 +680,135 @@ fn decay_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     decay_log_factor(a, a_log, dt_bias)?.exp()
 }
 
+fn fused_prefill_prologue_enabled() -> bool {
+    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FUSED.get_or_init(|| std::env::var("GIGA_GDN_PREPARE").as_deref() == Ok("fused"))
+}
+
+struct FusedPrefillPrologue {
+    q: Array,
+    k: Array,
+    decay: Array,
+    beta: Array,
+}
+
+fn fused_prefill_prologue(
+    conv: &Array,
+    a: &Array,
+    b: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+) -> Result<FusedPrefillPrologue> {
+    let tokens = conv.shape()[0];
+    assert!(tokens > 0);
+    assert_eq!(conv.shape(), [tokens, 8192]);
+    assert_eq!(conv.dtype(), Dtype::Bfloat16);
+    assert_eq!(a.shape(), [tokens, 32]);
+    assert_eq!(a.dtype(), Dtype::Bfloat16);
+    assert_eq!(b.shape(), [tokens, 32]);
+    assert_eq!(b.dtype(), Dtype::Bfloat16);
+    assert_eq!(a_log.shape(), [32]);
+    assert_eq!(a_log.dtype(), Dtype::Bfloat16);
+    assert_eq!(dt_bias.shape(), [32]);
+    assert_eq!(dt_bias.dtype(), Dtype::Bfloat16);
+    let kernel = MetalKernel::new(
+        "giga_gdn_prefill_prologue",
+        &["conv", "a", "b", "a_log", "dt_bias"],
+        &["q", "k", "decay", "beta"],
+        r#"
+#pragma METAL fp math_mode(safe)
+constexpr int Hk = 16;
+constexpr int Hv = 32;
+constexpr int Dk = 128;
+constexpr int Mixed = 8192;
+const uint lane = thread_index_in_simdgroup;
+const int key_head = thread_position_in_grid.y;
+const int token = thread_position_in_grid.z;
+float q_values[4];
+float k_values[4];
+float q_sum = 0.0f;
+float k_sum = 0.0f;
+for (int i = 0; i < 4; ++i) {
+    int element = lane * 4 + i;
+    int q_index = token * Mixed + key_head * Dk + element;
+    q_values[i] = float(conv[q_index]);
+    k_values[i] = float(conv[q_index + Hk * Dk]);
+    volatile float q_square = q_values[i] * q_values[i];
+    volatile float k_square = k_values[i] * k_values[i];
+    q_sum = q_square + q_sum;
+    k_sum = k_square + k_sum;
+}
+q_sum = simd_sum(q_sum);
+k_sum = simd_sum(k_sum);
+float q_scale = metal::precise::rsqrt(q_sum + 1e-6f);
+float k_scale = metal::precise::rsqrt(k_sum + 1e-6f);
+for (int repeat = 0; repeat < Hv / Hk; ++repeat) {
+    int value_head = key_head * (Hv / Hk) + repeat;
+    for (int i = 0; i < 4; ++i) {
+        int element = lane * 4 + i;
+        int output_index = (token * Hv + value_head) * Dk + element;
+        q[output_index] = q_values[i] * q_scale;
+        k[output_index] = k_values[i] * k_scale;
+    }
+}
+if (lane < Hv / Hk) {
+    int value_head = key_head * (Hv / Hk) + lane;
+    int index = token * Hv + value_head;
+    float rate = metal::precise::exp(float(a_log[value_head]));
+    float a_value = float(a[index]) + float(dt_bias[value_head]);
+    float max_value = metal::max(a_value, 0.0f);
+    float min_value = metal::min(a_value, 0.0f);
+    float exp_value = metal::precise::exp(min_value - max_value);
+    float exp_plus_one = 1.0f + exp_value;
+    float log1p_value = exp_plus_one == 1.0f
+        ? exp_value
+        : exp_value * (metal::precise::log(exp_plus_one) / (exp_plus_one - 1.0f));
+    float softplus = max_value + log1p_value;
+    decay[index] = metal::precise::exp(-(rate * softplus));
+    bfloat x = b[index];
+    bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+    beta[index] = x < 0 ? y : bfloat(1.0f) - y;
+}
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: lanes write disjoint Q/K elements; lanes zero and one write disjoint decay/beta elements.
+        kernel.apply(
+            &[conv, a, b, a_log, dt_bias],
+            &[
+                MetalKernelOutput {
+                    shape: vec![tokens, 32, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![tokens, 32, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![tokens, 32],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![tokens, 32],
+                    dtype: Dtype::Bfloat16,
+                },
+            ],
+            (32, 16, tokens),
+            (32, 1, 1),
+            Default::default(),
+        )?
+    };
+    let beta = outputs.remove(3);
+    let decay = outputs.remove(2);
+    let k = outputs.remove(1);
+    let q = outputs.remove(0);
+    Ok(FusedPrefillPrologue { q, k, decay, beta })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recurrent_step_decode(
     state: &Array,
@@ -797,6 +960,19 @@ fn fused_recurrent_prefill(
     decay: &Array,
     shape: &GatedDeltaNetShape,
 ) -> Result<(Array, Array)> {
+    let beta = nn::sigmoid(b)?;
+    fused_recurrent_prefill_with_beta(state, q, k, v, &beta, decay, shape)
+}
+
+fn fused_recurrent_prefill_with_beta(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    beta: &Array,
+    decay: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
     assert_eq!(*shape, GatedDeltaNetShape::GIGACHAT4);
     let tokens = q.shape()[0];
     assert!(tokens > 0);
@@ -808,11 +984,10 @@ fn fused_recurrent_prefill(
     assert_eq!(k.dtype(), Dtype::Float32);
     assert_eq!(v.shape(), [tokens, 32 * 128]);
     assert_eq!(v.dtype(), Dtype::Bfloat16);
-    assert_eq!(b.shape(), [tokens, 32]);
-    assert_eq!(b.dtype(), Dtype::Bfloat16);
+    assert_eq!(beta.shape(), [tokens, 32]);
+    assert_eq!(beta.dtype(), Dtype::Bfloat16);
     assert_eq!(decay.shape(), [tokens, 32]);
     assert_eq!(decay.dtype(), Dtype::Float32);
-    let beta = nn::sigmoid(b)?;
     let kernel = MetalKernel::new(
         "giga_gdn_recurrent_prefill",
         &["state_in", "q", "k", "v", "beta", "decay"],
@@ -893,7 +1068,7 @@ for (int i = 0; i < values_per_lane; ++i) {
     let mut outputs = unsafe {
         // SAFETY: each value row owns disjoint state elements; one lane writes each output.
         kernel.apply(
-            &[state, q, k, v, &beta, decay],
+            &[state, q, k, v, beta, decay],
             &[
                 MetalKernelOutput {
                     shape: vec![32, 128, 128],
@@ -2182,6 +2357,389 @@ mod tests {
             outputs.push(out);
         }
         (state, ops::stack(&outputs, 0).unwrap())
+    }
+
+    struct ProloguePrefill {
+        initial: Array,
+        conv: Array,
+        a: Array,
+        b: Array,
+        a_log: Array,
+        dt_bias: Array,
+    }
+
+    fn prologue_gigachat_prefill(tokens: i32, decay_profile: &str) -> ProloguePrefill {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let tokens_usize = tokens as usize;
+        let key_width = (shape.num_key_heads * shape.head_dim) as usize;
+        let mixed_size = shape.mixed_size() as usize;
+        let heads = shape.num_value_heads as usize;
+        let dim = shape.head_dim as usize;
+        let mut conv = vec![0.0; tokens_usize * mixed_size];
+        for token in 0..tokens_usize {
+            let row = &mut conv[token * mixed_size..(token + 1) * mixed_size];
+            for (index, value) in row[..key_width].iter_mut().enumerate() {
+                *value = ((index * 13 + token * 7 + 1) % 257) as f32 / 128.0 - 1.0;
+            }
+            for (index, value) in row[key_width..2 * key_width].iter_mut().enumerate() {
+                *value = ((index * 17 + token * 11 + 7) % 251) as f32 / 128.0 - 1.0;
+            }
+            for (index, value) in row[2 * key_width..].iter_mut().enumerate() {
+                *value = ((index * 11 + token * 5 + 3) % 127) as f32 / 128.0 - 0.5;
+            }
+            let q_zero_head = token % shape.num_key_heads as usize;
+            let k_zero_head = (token + 1) % shape.num_key_heads as usize;
+            row[q_zero_head * dim..(q_zero_head + 1) * dim].fill(0.0);
+            row[key_width + k_zero_head * dim..key_width + (k_zero_head + 1) * dim].fill(0.0);
+        }
+        let a = match decay_profile {
+            "strong" => vec![20.0; tokens_usize * heads],
+            "weak" => vec![-12.0; tokens_usize * heads],
+            "normal" => (0..tokens_usize * heads)
+                .map(|index| (index % 37) as f32 / 32.0 - 0.5)
+                .collect::<Vec<_>>(),
+            _ => panic!("unknown decay profile"),
+        };
+        let initial = Array::from_slice(
+            &(0..heads * dim * dim)
+                .map(|index| ((index * 13 % 257) as f32 - 128.0) / 512.0)
+                .collect::<Vec<_>>(),
+            &[shape.num_value_heads, shape.head_dim, shape.head_dim],
+        );
+        ProloguePrefill {
+            initial,
+            conv: bf16_array(&conv, &[tokens, shape.mixed_size()]),
+            a: bf16_array(&a, &[tokens, shape.num_value_heads]),
+            b: bf16_array(
+                &(0..tokens_usize * heads)
+                    .map(|index| (index % 31) as f32 / 4.0 - 4.0)
+                    .collect::<Vec<_>>(),
+                &[tokens, shape.num_value_heads],
+            ),
+            a_log: bf16_array(
+                &(0..heads)
+                    .map(|head| match decay_profile {
+                        "normal" => head as f32 / 64.0 - 0.25,
+                        _ => 0.0,
+                    })
+                    .collect::<Vec<_>>(),
+                &[shape.num_value_heads],
+            ),
+            dt_bias: bf16_array(
+                &(0..heads)
+                    .map(|head| match decay_profile {
+                        "normal" => 0.5 - head as f32 / 64.0,
+                        _ => 0.0,
+                    })
+                    .collect::<Vec<_>>(),
+                &[shape.num_value_heads],
+            ),
+        }
+    }
+
+    fn existing_prefill_prologue(input: &ProloguePrefill) -> FusedPrefillPrologue {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let mut conv = input.conv.split_at_indices(&[2_048, 4_096], 1).unwrap();
+        let q = normalize_and_repeat(&conv.remove(0), &shape).unwrap();
+        let k = normalize_and_repeat(&conv.remove(0), &shape).unwrap();
+        FusedPrefillPrologue {
+            q,
+            k,
+            decay: decay_factor(&input.a, &input.a_log, &input.dt_bias).unwrap(),
+            beta: nn::sigmoid(&input.b).unwrap(),
+        }
+    }
+
+    fn prepared_prologue_prefill(
+        input: &ProloguePrefill,
+        prepared: &FusedPrefillPrologue,
+    ) -> PreparedPrefill {
+        PreparedPrefill {
+            initial: input.initial.clone(),
+            q: prepared.q.clone(),
+            k: prepared.k.clone(),
+            v: input.conv.try_index((.., 4_096..)).unwrap(),
+            b: input.b.clone(),
+            log_decay: decay_log_factor(&input.a, &input.a_log, &input.dt_bias).unwrap(),
+            decay: prepared.decay.clone(),
+        }
+    }
+
+    fn assert_exact_f32(actual: &Array, expected: &Array, context: &str) {
+        let actual = actual.to_vec_exact::<f32>().unwrap();
+        let expected = expected.to_vec_exact::<f32>().unwrap();
+        assert!(actual.iter().all(|value| value.is_finite()), "{context}");
+        if let Some(index) = actual
+            .iter()
+            .zip(&expected)
+            .position(|(actual, expected)| actual != expected)
+        {
+            panic!(
+                "{context}: element {index}: got {:#010x} ({:.9}), expected {:#010x} ({:.9})",
+                actual[index].to_bits(),
+                actual[index],
+                expected[index].to_bits(),
+                expected[index],
+            );
+        }
+    }
+
+    fn assert_recurrent_exact(actual: &(Array, Array), expected: &(Array, Array), context: &str) {
+        assert_eq!(actual.0.dtype(), Dtype::Float32, "{context}");
+        assert_eq!(actual.1.dtype(), Dtype::Float32, "{context}");
+        assert_exact_f32(&actual.0, &expected.0, context);
+        let actual_out = actual.1.as_dtype(Dtype::Bfloat16).unwrap();
+        let expected_out = expected.1.as_dtype(Dtype::Bfloat16).unwrap();
+        assert_eq!(actual_out.dtype(), Dtype::Bfloat16, "{context}");
+        assert_eq!(
+            actual_out.to_vec_cast::<f32>().unwrap(),
+            expected_out.to_vec_cast::<f32>().unwrap(),
+            "{context}: final BF16 output"
+        );
+    }
+
+    fn assert_prologue_arrays_exact(
+        actual: &FusedPrefillPrologue,
+        expected: &FusedPrefillPrologue,
+        context: &str,
+    ) {
+        assert_eq!(actual.q.dtype(), Dtype::Float32, "{context}");
+        assert_eq!(actual.k.dtype(), Dtype::Float32, "{context}");
+        assert_eq!(actual.decay.dtype(), Dtype::Float32, "{context}");
+        assert_eq!(actual.beta.dtype(), Dtype::Bfloat16, "{context}");
+        assert_exact_f32(&actual.q, &expected.q, &format!("{context}: Q"));
+        assert_exact_f32(&actual.k, &expected.k, &format!("{context}: K"));
+        assert_exact_f32(&actual.decay, &expected.decay, &format!("{context}: decay"));
+        assert_eq!(
+            actual.beta.to_vec_cast::<f32>().unwrap(),
+            expected.beta.to_vec_cast::<f32>().unwrap(),
+            "{context}: beta"
+        );
+    }
+
+    fn prologue_slice(input: &ProloguePrefill, range: std::ops::Range<i32>) -> ProloguePrefill {
+        ProloguePrefill {
+            initial: input.initial.clone(),
+            conv: input.conv.try_index((range.clone(), ..)).unwrap(),
+            a: input.a.try_index((range.clone(), ..)).unwrap(),
+            b: input.b.try_index((range, ..)).unwrap(),
+            a_log: input.a_log.clone(),
+            dt_bias: input.dt_bias.clone(),
+        }
+    }
+
+    fn assert_fused_prologue_prefill(input: &ProloguePrefill, context: &str) {
+        assert!(
+            input
+                .initial
+                .to_vec_exact::<f32>()
+                .unwrap()
+                .iter()
+                .any(|value| *value != 0.0),
+            "{context}: nonzero prefix"
+        );
+        let expected = existing_prefill_prologue(input);
+        let actual = fused_prefill_prologue(
+            &input.conv,
+            &input.a,
+            &input.b,
+            &input.a_log,
+            &input.dt_bias,
+        )
+        .unwrap();
+        assert_prologue_arrays_exact(&actual, &expected, context);
+        let expected_prepared = prepared_prologue_prefill(input, &expected);
+        let actual_prepared = prepared_prologue_prefill(input, &actual);
+
+        let expected_fused = fused_recurrent_prefill(
+            &expected_prepared.initial,
+            &expected_prepared.q,
+            &expected_prepared.k,
+            &expected_prepared.v,
+            &expected_prepared.b,
+            &expected_prepared.decay,
+            &GatedDeltaNetShape::GIGACHAT4,
+        )
+        .unwrap();
+        let actual_fused = fused_recurrent_prefill_with_beta(
+            &actual_prepared.initial,
+            &actual_prepared.q,
+            &actual_prepared.k,
+            &actual_prepared.v,
+            &actual.beta,
+            &actual_prepared.decay,
+            &GatedDeltaNetShape::GIGACHAT4,
+        )
+        .unwrap();
+        assert_recurrent_exact(&actual_fused, &expected_fused, &format!("{context}: fused"));
+
+        let expected_legacy = serial_prepared_prefill(&expected_prepared);
+        let actual_legacy = serial_prepared_prefill(&actual_prepared);
+        assert_recurrent_exact(
+            &actual_legacy,
+            &expected_legacy,
+            &format!("{context}: legacy"),
+        );
+        assert_recurrent_exact(
+            &actual_fused,
+            &expected_legacy,
+            &format!("{context}: fused versus legacy"),
+        );
+    }
+
+    #[test]
+    fn fused_prefill_prologue_matches_existing_at_gigachat_lengths_and_recurrent_modes() {
+        for tokens in [1, 2, 5, 8, 64, 127, 128, 129] {
+            let input = prologue_gigachat_prefill(tokens, "normal");
+            assert_fused_prologue_prefill(&input, &format!("length {tokens}"));
+        }
+    }
+
+    #[test]
+    fn fused_prefill_prologue_matches_existing_with_strong_and_weak_decay() {
+        for profile in ["strong", "weak"] {
+            for tokens in [5, 129] {
+                let input = prologue_gigachat_prefill(tokens, profile);
+                assert_fused_prologue_prefill(&input, &format!("{profile}, length {tokens}"));
+            }
+        }
+    }
+
+    #[test]
+    fn fused_prefill_prologue_decay_matches_wide_bf16_values() {
+        let tokens = 512;
+        let mut input = prologue_gigachat_prefill(tokens, "normal");
+        input.a = bf16_array(&diverse_values(tokens as usize * 32, 101), &[tokens, 32]);
+        input.a_log = bf16_array(&diverse_values(32, 102), &[32]);
+        input.dt_bias = bf16_array(&diverse_values(32, 103), &[32]);
+        let expected = decay_factor(&input.a, &input.a_log, &input.dt_bias).unwrap();
+        let actual = fused_prefill_prologue(
+            &input.conv,
+            &input.a,
+            &input.b,
+            &input.a_log,
+            &input.dt_bias,
+        )
+        .unwrap();
+        let actual_values = actual.decay.to_vec_exact::<f32>().unwrap();
+        let expected_values = expected.to_vec_exact::<f32>().unwrap();
+        if let Some(index) = actual_values
+            .iter()
+            .zip(&expected_values)
+            .position(|(actual, expected)| actual != expected)
+        {
+            panic!(
+                "element {index}: got {:#010x} ({:.9}), expected {:#010x} ({:.9}); a={:?}, a_log={:?}, dt_bias={:?}",
+                actual_values[index].to_bits(),
+                actual_values[index],
+                expected_values[index].to_bits(),
+                expected_values[index],
+                input.a.to_vec_cast::<f32>().unwrap()[index],
+                input.a_log.to_vec_cast::<f32>().unwrap()[index % 32],
+                input.dt_bias.to_vec_cast::<f32>().unwrap()[index % 32],
+            );
+        }
+    }
+
+    #[test]
+    fn fused_prefill_prologue_matches_existing_across_ragged_partitions() {
+        let input = prologue_gigachat_prefill(129, "normal");
+        let expected = existing_prefill_prologue(&input);
+        let expected = prepared_prologue_prefill(&input, &expected);
+        let expected = fused_recurrent_prefill(
+            &expected.initial,
+            &expected.q,
+            &expected.k,
+            &expected.v,
+            &expected.b,
+            &expected.decay,
+            &GatedDeltaNetShape::GIGACHAT4,
+        )
+        .unwrap();
+        for partition in [
+            &[129_i32][..],
+            &[128, 1][..],
+            &[127, 2][..],
+            &[64, 64, 1][..],
+            &[1, 2, 5, 8, 64, 31, 17, 1][..],
+        ] {
+            let mut state = input.initial.clone();
+            let mut outputs = Vec::new();
+            let mut offset = 0;
+            for &length in partition {
+                let chunk = prologue_slice(&input, offset..offset + length);
+                let prepared = fused_prefill_prologue(
+                    &chunk.conv,
+                    &chunk.a,
+                    &chunk.b,
+                    &chunk.a_log,
+                    &chunk.dt_bias,
+                )
+                .unwrap();
+                let chunk = prepared_prologue_prefill(&chunk, &prepared);
+                let (next, out) = fused_recurrent_prefill_with_beta(
+                    &state,
+                    &chunk.q,
+                    &chunk.k,
+                    &chunk.v,
+                    &prepared.beta,
+                    &chunk.decay,
+                    &GatedDeltaNetShape::GIGACHAT4,
+                )
+                .unwrap();
+                state = next;
+                outputs.push(out.as_dtype(Dtype::Bfloat16).unwrap());
+                offset += length;
+            }
+            assert_eq!(offset, 129);
+            let output = ops::concatenate(&outputs.iter().collect::<Vec<_>>(), 0).unwrap();
+            let expected_out = expected.1.as_dtype(Dtype::Bfloat16).unwrap();
+            assert_exact_f32(&state, &expected.0, &format!("partition {partition:?}"));
+            assert_eq!(
+                output.to_vec_cast::<f32>().unwrap(),
+                expected_out.to_vec_cast::<f32>().unwrap(),
+                "partition {partition:?}: final BF16 output"
+            );
+        }
+
+        let input = prologue_gigachat_prefill(8, "normal");
+        let expected = existing_prefill_prologue(&input);
+        let expected = prepared_prologue_prefill(&input, &expected);
+        let expected = serial_prepared_prefill(&expected);
+        for partition in [&[1_i32, 2, 5][..], &[5, 2, 1][..], &[3, 1, 4][..]] {
+            let mut state = input.initial.clone();
+            let mut outputs = Vec::new();
+            let mut offset = 0;
+            for &length in partition {
+                let chunk = prologue_slice(&input, offset..offset + length);
+                let prepared = fused_prefill_prologue(
+                    &chunk.conv,
+                    &chunk.a,
+                    &chunk.b,
+                    &chunk.a_log,
+                    &chunk.dt_bias,
+                )
+                .unwrap();
+                let mut chunk = prepared_prologue_prefill(&chunk, &prepared);
+                chunk.initial = state;
+                let (next, out) = serial_prepared_prefill(&chunk);
+                state = next;
+                outputs.push(out.as_dtype(Dtype::Bfloat16).unwrap());
+                offset += length;
+            }
+            let output = ops::concatenate(&outputs.iter().collect::<Vec<_>>(), 0).unwrap();
+            let expected_out = expected.1.as_dtype(Dtype::Bfloat16).unwrap();
+            assert_exact_f32(
+                &state,
+                &expected.0,
+                &format!("legacy partition {partition:?}"),
+            );
+            assert_eq!(
+                output.to_vec_cast::<f32>().unwrap(),
+                expected_out.to_vec_cast::<f32>().unwrap(),
+                "legacy partition {partition:?}: final BF16 output"
+            );
+        }
     }
 
     fn assert_chunked_matches_serial(input: &PreparedPrefill, context: &str) {
