@@ -163,6 +163,47 @@ The `GIGA_MLA_SDPA=fast` experiment preserves FP32 accumulation/output and the o
 
 Synthetic dense, causal-partition, and 2048/2049 DSA probes are finite and match within `2e-6`; MLA histories and ordered DSA indices are bitwise unchanged. Seven-token real output also matches. However, forced-fast fixed64 changes SHA-256 from `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` to `2ef4af747dee9b74c6b40fcc78b44cf8d3a7c4bbdcd4019eb6a21bce8fbd9b73`, first diverging at token 10. It therefore remains an unpromoted diagnostic, with no ABBA timing or performance claim. Full tolerances, shapes, and release-test evidence are in `docs/BENCHMARKS.md`.
 
+## 10. December 2026 GigaChat and 128-token updates
+
+### Official model/runtime changes
+
+The current official models are [GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B) revision `af4aac63c24348e7bcfce5c3b8fd57824364fb65` and the larger [GigaChat4-708B-A41B](https://huggingface.co/ai-sage/GigaChat4-708B-A41B) revision `4606462222c96128c055763cebb5285a99c8f0e2`, both updated 2026-12-01. The 37B model retains 32 layers and 192 routed experts; 708B has 64 layers and 256 experts. The [technical report](https://github.com/salute-developers/gigachat4/blob/81b0dd849dcbbd4c2f909214386c7e5e90680327/GigaChat_4.pdf) and [SGLang integration](https://github.com/sgl-project/sglang/pull/50613) provide GDN/MLA mechanisms, not Apple results. The official 708B cookbook uses 16×H100 with 8192-token inputs; no 37B, M4 Pro, or 128-token benchmark was found.
+
+The official dense-prefill/K-only-indexer handoff skips query-side DSA work through 2048 tokens. Current `Mla::prefill_chunk` already has this property: `sparse_history` performs query projection, relevance scoring, and top-K only after the boundary. The compiled DSA head-sum update in [mlx-lm PR #2046](https://github.com/ml-explore/mlx-lm/pull/2046) therefore offers no 128-token win here. Sparse MLA in [PR #2027](https://github.com/ml-explore/mlx-lm/pull/2027) is long-context work, and approximate indexer-head pruning is quality-affecting and excluded.
+
+GDN projection/prologue/layout fusion and factored GatedNorm are plausible secondary experiments, but official evidence is CUDA/H800 and mostly larger shapes. One reported 128-row prologue microkernel gain produced only 0.364% end-to-end improvement at 1K on a different model. A C=64 WY recurrence would change reduction order and requires a separate opt-in; it is not a default candidate. Preserve `gdn_round_beta_to_input_dtype=True`, recurrent state, BF16 convolution products, FP32 statistics, and all reduction/cast boundaries. NVIDIA FlashInfer, DeepGEMM, FP8-KV, TP/EP scheduling, and warp-tile settings are not portable recommendations.
+
+### Model and backend pins
+
+The Q8 repository remains at `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`; BF16 methodology remains at `42273b290500138935910b4dd5f388d48cfd3412`. No newer weights, `generate.py`, benchmark scripts, or DFlash artifacts exist to adopt. DFlash hashes still match the pinned artifact.
+
+There is no compatible released Rust backend upgrade: `mlx-rs` remains 0.34.0 with native MLX 0.32.2. Upstream pins MLX 0.32.4 and mlx-c 0.8.0; MLX 0.32.5 still does not compile through that tuple. The previous 0.32.4 numerical rejection remains controlling. Relevant source mechanisms include:
+
+- [PR #4572](https://github.com/ml-explore/mlx/pull/4572), expert-offset grouped-Q8 row scheduling in 0.32.3. The custom large-prefill path already has expert ranges; the useful experiment is the stock small-M path, not copying the same scheduling again.
+- [PR #4787](https://github.com/ml-explore/mlx/pull/4787), non-NAX small-M dense affine QMM. It does not establish a grouped-MoE win at GigaChat's 5.33 rows/expert.
+- [PR #4760](https://github.com/ml-explore/mlx/pull/4760), FP32 GDN beta. GigaChat requires BF16 beta behavior, so this is not a compatible numerical update.
+- [PR #4568](https://github.com/ml-explore/mlx/pull/4568), custom-kernel source caching. Giga recreates `MetalKernel` per operation and would need object retention to benefit; host construction is only about 1% of 128 TTFT.
+
+### Hardware model for the 128 ceiling
+
+Each routed/shared expert has 5,898,240 parameters, or 6.27 MB in affine Q8 including scales/biases. Across 31 MoE layers, one pass over all 192 routed experts plus one shared expert is **37.49 GB** before attention, activations, and temporary state. This is a once-per-expert model, not a measured DRAM counter; heavy experts can require more reads.
+
+| Tokens | Mean routed rows/expert | Routed+shared traffic | Useful MoE arithmetic intensity | Dominant path |
+|---:|---:|---:|---:|---|
+| 128 | 5.33 | ≈37.32 GB | 11.29 FLOP/B | Stock BM=16 |
+| 512 | 21.33 | ≈37.49 GB | 44.94 FLOP/B | Custom paired gate/up |
+| 1024 | 42.67 | ≈37.49 GB | 89.88 FLOP/B | Custom separate projections |
+| 2048 | 42.67 per chunk | ≈74.99 GB across two chunks | 89.88 FLOP/B | Two 1K chunks |
+
+The 128 instrumented feedforward time of 324.60 ms corresponds to an effective **115 GB/s**, only 42% of theoretical M4 Pro bandwidth, not a hardware counter. The absolute once-per-expert stream floor is **137.34 ms** at 273 GB/s, or **249.72 ms** at 55% efficiency before GDN/MLA. Thus 128 should not be expected to reach 1K throughput by scheduling alone. Its stock BM16 tiles produce only about 33% useful rows at the average 5.33-row occupancy. Larger prompts reuse the same expert bank and increase useful rows to 21.33/42.67, while 2K streams it twice and adds recurrent/causal work.
+
+### Experiment order
+
+1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel below the existing threshold, preserving reduction structure and exact outputs. Do not rerun rejected BM32/64 small-M variants.
+2. If BM=8 remains below the useful 50–55% bandwidth region, a separate weight-stationary 4–8-row split-K experiment is justified only with per-operation tolerances and real golden checks.
+3. GDN normalization/decay preparation or layout fusion only after confirming its smaller phase contribution. Factored GatedNorm and C=64 recurrence are independent higher-risk work, not combined with BM=8.
+4. Reject any claim based solely on dense small-M Q8, M5/NAX results, cold first-touch, or an isolated microkernel. Stock MLX already beats the existing direct dense custom tiles at the tested small shapes.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.
