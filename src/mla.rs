@@ -3,6 +3,7 @@ use mlx_rs::{
     error::{Exception, Result},
     fast, nn, ops,
     ops::indexing::{IntoStrideBy, TryIndexOp},
+    transforms,
 };
 
 use crate::ops::{GatedNorm, Linear, RMS_EPSILON, yarn_frequencies};
@@ -220,21 +221,86 @@ impl MlaState {
 }
 
 #[derive(Debug, Clone)]
+struct SplitKvProjection {
+    embed_q: Array,
+    unembed_out: Array,
+}
+
+impl SplitKvProjection {
+    fn new(linear: &Linear, config: &MlaConfig) -> Result<Self> {
+        let weight = match linear {
+            Linear::Dense { weight } => weight.clone(),
+            Linear::AffineQ8 {
+                weight,
+                scales,
+                biases,
+            } => ops::dequantize(
+                weight,
+                scales,
+                Some(biases),
+                ops::DequantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(8),
+                },
+            )?,
+        };
+        let weight = weight.reshape(&[
+            config.num_heads,
+            config.qk_nope_head_dim + config.v_head_dim,
+            config.kv_lora_rank,
+        ])?;
+        let embed_q = weight
+            .try_index((.., 0..config.qk_nope_head_dim, ..))?
+            .swap_axes(-1, -2)?
+            .contiguous()?;
+        let unembed_out = weight
+            .try_index((.., config.qk_nope_head_dim.., ..))?
+            .contiguous()?;
+        transforms::eval([&embed_q, &unembed_out])?;
+        Ok(Self {
+            embed_q,
+            unembed_out,
+        })
+    }
+
+    fn forward(&self, latent: &Array, tokens: i32) -> Result<(Array, Array)> {
+        let latent = latent.reshape(&[1, 1, tokens, -1])?;
+        let k = latent
+            .matmul(&self.embed_q)?
+            .try_index(0)?
+            .swap_axes(0, 1)?;
+        let v = latent
+            .matmul(&self.unembed_out.swap_axes(-1, -2)?)?
+            .try_index(0)?
+            .swap_axes(0, 1)?;
+        Ok((k, v))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Mla {
     pub config: MlaConfig,
     pub weights: MlaWeights,
     frequencies: Array,
     attention_backend: AttentionBackend,
+    split_kv_prefill: Option<SplitKvProjection>,
 }
 
 impl Mla {
     pub fn new(config: MlaConfig, weights: MlaWeights) -> Result<Self> {
         weights.validate(&config)?;
+        let split_kv_prefill = if std::env::var("GIGA_MLA_KV_B").as_deref() == Ok("bf16") {
+            Some(SplitKvProjection::new(&weights.kv_b_proj, &config)?)
+        } else {
+            None
+        };
         Ok(Self {
             config,
             weights,
             frequencies: yarn_frequencies()?,
             attention_backend: AttentionBackend::from_env(),
+            split_kv_prefill,
         })
     }
 
@@ -377,13 +443,19 @@ impl Mla {
             ))
             .as_dtype(Dtype::Bfloat16)?,
         )?;
-        let kv = self.weights.kv_b_proj.forward(&kv_latent)?.reshape(&[
-            tokens,
-            heads,
-            nope + self.config.v_head_dim,
-        ])?;
-        let k_nope = kv.try_index((.., .., 0..nope))?;
-        let v = kv.try_index((.., .., nope..))?;
+        let (k_nope, v) = if let Some(split) = &self.split_kv_prefill {
+            split.forward(&kv_latent, tokens)?
+        } else {
+            let kv = self.weights.kv_b_proj.forward(&kv_latent)?.reshape(&[
+                tokens,
+                heads,
+                nope + self.config.v_head_dim,
+            ])?;
+            (
+                kv.try_index((.., .., 0..nope))?,
+                kv.try_index((.., .., nope..))?,
+            )
+        };
         let k_rope = self
             .rotary_chunk(&k_rope, position, true)?
             .reshape(&[tokens, 1, rope])?;
@@ -980,6 +1052,39 @@ mod tests {
 
     fn assert_finite(values: &[f32]) {
         assert!(values.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn split_kv_projection_matches_composed_rows_and_shape() {
+        let config = mini_config();
+        let mla = mini_mla(true);
+        let split = SplitKvProjection::new(&mla.weights.kv_b_proj, &config).unwrap();
+        let latent = bf16_array(
+            &pattern(5 * config.kv_lora_rank as usize, 3, 1),
+            &[5, config.kv_lora_rank],
+        );
+        let (k, v) = split.forward(&latent, 5).unwrap();
+        let expected = mla
+            .weights
+            .kv_b_proj
+            .forward(&latent)
+            .unwrap()
+            .reshape(&[
+                5,
+                config.num_heads,
+                config.qk_nope_head_dim + config.v_head_dim,
+            ])
+            .unwrap();
+        let expected_k = expected
+            .try_index((.., .., 0..config.qk_nope_head_dim))
+            .unwrap();
+        let expected_v = expected
+            .try_index((.., .., config.qk_nope_head_dim..))
+            .unwrap();
+        assert_eq!(k.shape(), [5, config.num_heads, config.qk_nope_head_dim]);
+        assert_eq!(v.shape(), [5, config.num_heads, config.v_head_dim]);
+        assert_close(&values(&k), &values(&expected_k), 0.03125);
+        assert_close(&values(&v), &values(&expected_v), 0.03125);
     }
 
     #[test]

@@ -360,7 +360,9 @@ Use `GIGA_MOE_Q8_GATHER=rhs` to force the path at other sizes and `stock` for th
 
 The follow-up 512 experiment tests the actual applerum-equivalent **stock** sorted-RHS graph instead of feeding the custom large-tile path. Four clean ABBA rounds improve the pooled mean from 520.1 to **559.2 tok/s**, every round favors the candidate, seed 1 improves from 549.8 to 592.3, and cold is neutral at 165.1 versus 164.8 tok/s. It is now the exact-512 default with the previous custom path available through `GIGA_MOE_Q8_GATHER=stock`. A contested pair under four unrelated CPU jobs is retained separately. The initial 1K ABBA campaign had severe tails in both arms and was not promoted. A later quiet two-round rerun was clean in both arms and improved warm 1K from 541.5 to **596.5 tok/s** (+10.2%), with matching hashes. However, cold 1K regressed from 228.2 to 219.7 tok/s in both rounds, so single-chunk 1K retains custom execution. Multi-chunk 1024-token execution is promoted at 2048: two clean rounds improve warm throughput from 524.2 to **560.0 tok/s** (+6.8%) and cold from 226.6 to **233.0 tok/s**, with matching hashes and no severe tails. This demonstrates that custom tiling is not inherently superior to the correctly dispatched stock layout.
 
-Further parity work should repeat 1K under quiet conditions and evaluate compiled chunk routing, GDN packing, and the BF16 `kv_b_proj` layout one at a time.
+The prefill-only BF16 `kv_b_proj` experiment dequantizes once at load, splits the weights into per-head key/value matrices, and avoids requantization. Focused dense-layout tests match the composed rows within the existing BF16 tolerance, and real seven-token acceptance passes, but fixed64 changes to `e983295dec9e5efa84336717df93596b829c06646a3efcb6069f971b984129d7`. It therefore remains `GIGA_MLA_KV_B=bf16` diagnostic-only with no timing claim. Applerum's absorbed decode cache representation is a separate, untested redesign.
+
+Further parity work should address the single-chunk 1K cold regression and evaluate absorbed MLA decode independently.
 
 ## 17. Dispatch-equivalence postmortem: why sorted RHS was missed
 

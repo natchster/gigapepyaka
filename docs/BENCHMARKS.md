@@ -261,6 +261,12 @@ Cold 1024 TTFT means are 4.49/4.67 s for prior/candidate. The 2048 warm round me
 
 Default stock sorted RHS therefore covers exact 512 and 1024-token chunks only when the total prompt is longer than 1024. Single-chunk 1024 retains custom execution despite its warm candidate win. `GIGA_MOE_Q8_GATHER=stock` restores the prior custom path. Raw reports are under `target/applerum-parity/stock-rhs-*.json`.
 
+## Split-BF16 `kv_b_proj` numerical rejection
+
+`GIGA_MLA_KV_B=bf16` implements applerum's prefill projection layout: affine Q8 weights are dequantized once at load, reshaped by head, and split into key/value matrices without requantization. Decode and its cache representation are unchanged. A focused five-row synthetic test checks key/value shapes and values against the original composed dense projection within 0.03125 absolute tolerance.
+
+Real seven-token Russian acceptance remains `[9375,10383,2356,3712,783,21900,16]`, but fixed64 SHA-256 changes from `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` to `e983295dec9e5efa84336717df93596b829c06646a3efcb6069f971b984129d7`. This is a numerical rejection, not a no-gain result. No warm/cold timing or promotion claim is made. Raw output is `target/applerum-parity/split-kv-fixed64.json`.
+
 ## Expert-offset small-M isolated probe
 
 A 2026-12-05 probe evaluated the expert-offset scheduler from [MLX PR #4572](https://github.com/ml-explore/mlx/pull/4572) without changing the production backend. The control was the pinned MLX 0.32.2; the candidate was the existing MLX 0.32.4 build at native `36969c094354086e15d2a327a9c50feb20b9cf11`. Both used E=192, affine Q8/group 64, 1,024 sorted slots, and the first real MoE layer's 128-token seed-zero histogram, including empty experts and a 41-row maximum. Gate/up used `(N=768,K=2560)` with reversed `lhs_indices`; down used `(N=2560,K=768)` without gather. Each of four fresh ABBA processes per backend ran five warmups and 20 measured calls per shape. All 80 outputs per backend/shape were finite and their FNV-1a hashes matched across backends: `baefbb7c42e32325` gate/up and `1aa015b9a16f2325` down.
