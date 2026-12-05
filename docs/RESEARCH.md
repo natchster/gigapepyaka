@@ -5,6 +5,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 ## Current implementation facts
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
+- At 128-token prefill, MoE gathers sorted activations once and routes all three expert projections through the exact expert-offset BM16 sorted-RHS implementation. `GIGA_MOE_Q8_GATHER=rhs` forces this layout elsewhere and `stock` restores the previous generic-LHS gate/up layout. `GIGA_MOE_Q8=mlx` only disables the custom tiled path and is not a general layout selector; the pre-`c23ba38` comparison retained generic-LHS gate/up, while the current 128 default selects sorted RHS independently.
 - MoE prefill uses exact one-thread-per-slot inverse-route scatter for 768–1,408 slots (96–176 tokens) and 2048–3072 slots (256–384 tokens) after combined warm/cold qualification. `GIGA_MOE_INVERSE=scatter` forces it elsewhere; `argsort` restores the fallback. Promotion above 176 is blocked by the 191 cold regression and the earlier 1K warm regression.
 - Ordinary MoE decode fuses post-selection router normalization by default, while gathered projections, weighted reduction, and shared-expert addition remain separate. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing and custom M=1 down/combine occupancy are available through `GIGA_MOE_DECODE=packed` and `occupancy`, but remain unpromoted after warm and cold fixed64 regressions.
 - GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
@@ -188,14 +189,14 @@ There is no compatible released Rust backend upgrade: `mlx-rs` remains 0.34.0 wi
 
 Each routed/shared expert has 5,898,240 parameters, or 6.27 MB in affine Q8 including scales/biases. Across 31 MoE layers, one pass over all 192 routed experts plus one shared expert is **37.49 GB** before attention, activations, and temporary state. This is a once-per-expert model, not a measured DRAM counter; heavy experts can require more reads.
 
-| Tokens | Mean routed rows/expert | Routed+shared traffic | Useful MoE arithmetic intensity | Dominant path |
+| Tokens | Mean routed rows/expert | Routed+shared traffic | Useful MoE arithmetic intensity | Profiled pre-`c23ba38` path |
 |---:|---:|---:|---:|---|
-| 128 | 5.33 | ≈37.32 GB | 11.29 FLOP/B | Stock BM=16 |
+| 128 | 5.33 | ≈37.32 GB | 11.29 FLOP/B | Generic-LHS gate/up; stock BM16 down |
 | 512 | 21.33 | ≈37.49 GB | 44.94 FLOP/B | Custom paired gate/up |
 | 1024 | 42.67 | ≈37.49 GB | 89.88 FLOP/B | Custom separate projections |
 | 2048 | 42.67 per chunk | ≈74.99 GB across two chunks | 89.88 FLOP/B | Two 1K chunks |
 
-The 128 instrumented feedforward time of 324.60 ms corresponds to an effective **115 GB/s**, only 42% of theoretical M4 Pro bandwidth, not a hardware counter. The absolute once-per-expert stream floor is **137.34 ms** at 273 GB/s, or **249.72 ms** at 55% efficiency before GDN/MLA. Thus 128 should not be expected to reach 1K throughput by scheduling alone. Its stock BM16 tiles produce only about 33% useful rows at the average 5.33-row occupancy. Larger prompts reuse the same expert bank and increase useful rows to 21.33/42.67, while 2K streams it twice and adds recurrent/causal work.
+The 128 instrumented feedforward time of 324.60 ms corresponds to an effective **115 GB/s**, only 42% of theoretical M4 Pro bandwidth, not a hardware counter. The absolute once-per-expert stream floor is **137.34 ms** at 273 GB/s, or **249.72 ms** at 55% efficiency before GDN/MLA. Thus 128 should not be expected to reach 1K throughput by scheduling alone. A sorted-RHS BM16 tile model produces only about 33% useful rows at the average 5.33-row occupancy. Larger prompts reuse the same expert bank and increase useful rows to 21.33/42.67, while 2K streams it twice and adds recurrent/causal work.
 
 ### Measured routing skew
 
@@ -205,7 +206,7 @@ Only 3,694 expert-layer banks are selected, versus 5,952 in the full-bank upper 
 
 ### Experiment order
 
-1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel was implemented and rejected. Sorted RHS/down probes passed, but gate/up uses generic gathered QMM rather than `gather_qmm_rhs`; its different tile geometry broke stock parity. The implementation was removed without real-model or performance runs. Do not rerun rejected BM32/64 small-M variants.
+1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel was implemented and rejected. Sorted RHS/down probes passed, but gate/up used generic gathered QMM rather than `gather_qmm_rhs`; its different tile geometry broke stock parity. The implementation was removed without real-model or performance runs. Do not rerun rejected BM32/64 small-M variants unchanged. That custom-kernel rejection did not test or reject a stock gate/up call with pre-gathered activations and no `lhs_indices`; section 17 records that missing control and the later sorted-RHS promotion.
 2. If BM=8 remains below the useful 50–55% bandwidth region, a separate weight-stationary 4–8-row split-K experiment is justified only with per-operation tolerances and real golden checks.
 3. GDN normalization/decay preparation passes exact output/state checks. Alone, warm ABBA changes by −0.005% and cold effects are inconsistent. It is promoted for 96–176 and 256–384-token chunks in the validated combinations; `GIGA_GDN_PREPARE=fused` forces it elsewhere and `unfused` restores separate operations. Factored GatedNorm and C=64 recurrence are independent higher-risk work.
 4. Reject any claim based solely on dense small-M Q8, M5/NAX results, cold first-touch, or an isolated microkernel. Stock MLX already beats the existing direct dense custom tiles at the tested small shapes.
@@ -248,7 +249,7 @@ MLX [PR #4572](https://github.com/ml-explore/mlx/pull/4572), included in 0.32.3+
 | Gate/up `(768,2560)` | 3.67 mean; 3.65 median | 3.63 mean; 3.61 median | 1.0% less time |
 | Down `(2560,768)` | 3.02 mean; 3.00 median | 2.46 mean; 2.43 median | 18.5% less time |
 
-The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result, not an end-to-end claim or permission to upgrade the numerically rejected whole backend. The resulting down-only `GIGA_MOE_Q8_OFFSETS=down` port matches stock bitwise at boundary and real shapes. Alone, one two-warmup process has repeated multi-second tails, and seven-warmup rounds produce only 0.9% pooled mean gain with one paired-process regression. In the exact 128-token combination with fused prepare and scatter, it passes repeated warm/cold no-regression and becomes the default at 1,024 slots. Gate/up remains stock. Full tables are in `docs/BENCHMARKS.md`; raw reports are under `target/research-qwen4-scheduling/`.
+The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result, not an end-to-end claim or permission to upgrade the numerically rejected whole backend. Because the probe holds operand layouts fixed while changing backends, its down-dominated result scopes the backend/scheduler comparison to those layouts; it does not compare generic-LHS gate/up with pre-gathered sorted-RHS gate/up. The resulting down-only `GIGA_MOE_Q8_OFFSETS=down` port matches stock bitwise at boundary and real shapes. Alone, one two-warmup process has repeated multi-second tails, and seven-warmup rounds produce only 0.9% pooled mean gain with one paired-process regression. In the exact 128-token combination with fused prepare and scatter, it passes repeated warm/cold no-regression and becomes the default at 1,024 slots. Gate/up remained generic-LHS stock in that campaign; `c23ba38` subsequently applies pre-gathered sorted RHS and the offset scheduler to gate/up at 128. Full tables are in `docs/BENCHMARKS.md`; raw reports are under `target/research-qwen4-scheduling/`.
 
 ### Updated experiment order
 
@@ -281,7 +282,7 @@ All existing experimental paths were audited before combining them. “Excluded�
 | Preallocated MLA/DSA caches | Removed after cold decode regression | No source available to combine |
 | BM=8 small-M and NAX tiles | Removed after numerical/instability failures | No source available to combine |
 
-Fallback-only switches (`GIGA_MOE_Q8=mlx`, `GIGA_MOE_PREFILL=unsorted`, `GIGA_MOE_Q8_PAIR=separate`, `GIGA_GDN_CONV=legacy`, and eager decode) are controls, not disabled performance candidates. Route statistics are instrumentation.
+Fallback-only switches (`GIGA_MOE_Q8=mlx`, `GIGA_MOE_PREFILL=unsorted`, `GIGA_MOE_Q8_PAIR=separate`, `GIGA_GDN_CONV=legacy`, and eager decode) are controls for their specific branches, not disabled performance candidates or evidence that every stock operand layout was tested. In particular, `GIGA_MOE_Q8=mlx` does not itself choose an operand layout: the pre-`c23ba38` diagnostic campaign retained generic-LHS gate/up and was not equivalent to applerum's pre-gathered sorted-RHS `SwitchGLU`; the current 128 default now selects sorted RHS independently. Route statistics are instrumentation.
 
 The exact 128 combination of offset-down + fused prepare + scatter passes two warm ABBA rounds and two cold ABBA rounds, improving warm mean throughput from 330.4 to 340.1 tok/s and cold from 31.3 to 31.9 tok/s. Independent `stock`/`unfused`/`argsort` fallbacks remain. The subsequent 1–256 campaign extends this default to 96–176 tokens, and section 14 adds 256–384. The 512, 1K, and 2K combinations are not promoted. Full raw conditions and distributions are in `docs/BENCHMARKS.md`.
 
@@ -289,8 +290,8 @@ The exact 128 combination of offset-down + fused prepare + scatter passes two wa
 
 Optimal small-prefill dispatch cannot be inferred from the 128 point alone. The relevant native regimes are:
 
-- Below 96 tokens, fewer than four sorted slots per expert disable the stock RHS matrix path; tiny shapes also have different recurrent/prologue overhead.
-- From 96 through 191 tokens, the exact expert-offset down kernel is technically eligible while gate/up remain stock. The default uses it only through 176 because 191 has a repeatable cold regression.
+- Below 96 tokens, fewer than four sorted slots per expert disable the stock RHS matrix path for a call without `lhs_indices`; tiny shapes also have different recurrent/prologue overhead. This predicate did not describe the old gate/up calls: supplying `lhs_indices` made them ineligible for that RHS branch at every token count.
+- From 96 through 191 tokens, the exact expert-offset down kernel is technically eligible. Outside the 128-only sorted-RHS promotion, gate/up retain the generic-LHS stock layout; at 128 they are pre-gathered and use the offset BM16 implementation too. The combined small-M default uses offset down only through 176 because 191 has a repeatable cold regression.
 - At 192 tokens, the existing large custom Q8 path starts; offset-down no longer runs. Gate/up co-scheduling applies in this medium-occupancy regime.
 - Fused GDN preparation and inverse scatter have independent shape costs, so their 128-token promotion does not justify a range-wide default.
 
@@ -312,11 +313,13 @@ Separate + argsort │ Offset + fused + scatter│ Stock       │ Separate + ar
 | Tokens | Down/MoE execution | GDN prepare / inverse route | Why this switch exists |
 |---:|---|---|---|
 | 1–95 | Stock small-M | Separate / `argsort` | Fewer than four sorted slots per expert; no validated combined gain |
-| 96–176 | Expert-offset BM16 down; stock gate/up | Fused / scatter | Repeated warm gains, seed-1 agreement, no repeatable cold regression |
+| 96–176 | Expert-offset BM16 down; generic-LHS gate/up except at 128 | Fused / scatter | Repeated warm gains, seed-1 agreement, no repeatable cold regression |
 | 177–191 | Stock down | Separate / `argsort` | Warm gains continue, but 191 cold throughput regresses in both rounds |
 | 192–255 | Existing large custom Q8 | Separate / `argsort` | Large-tile regime starts at 192; prepare/scatter is neutral through 240 and not qualified at 255 |
 | 256–384 | Existing large custom Q8 | Fused / scatter | Seed-1 warm gains are 3.0%/2.3% at 256/384; cold is neutral/positive |
 | 385–512 | Existing large custom Q8 | Separate / `argsort` | No range-wide qualification; at 512 seed-1 warm throughput regresses despite a cold gain |
+
+Section 16 adds a 128-only exception to this historical switch graph: sorted activations are materialized once, `lhs_indices` is omitted, and gate/up join down on the exact offset BM16 implementation. The other points in 96–176 retain generic-LHS gate/up. This later change does not extend sorted RHS to other sizes without their own campaigns.
 
 The 256–384 addition uses slots 2048–3072 for scatter. Offset-down remains limited to its validated 768–1,408-slot range because larger prompts already use the custom large path. The second regime improves small GDN/route overhead without reintroducing fused SwiGLU, which caused the earlier 512 regression.
 
@@ -345,13 +348,39 @@ The selected local Qwen4 checkpoint was `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` a
 
 ## 16. Applerum performance analysis and sorted-RHS promotion
 
-Applerum is not simply faster because it uses newer MLX. Its vendored GigaChat4 implementation uses MLX-LM `SwitchGLU`: routes are sorted, activations are gathered once, and stock grouped projections run on the sorted RHS. Gigapepyaka instead passed `lhs_indices` to gate/up, selecting generic gathered QMM. Its custom large-prefill path remains relevant because forcing stock MLX 0.32.2 was much slower: 216.5/323.0/354.7/322.0 tok/s at 128/512/1K/2K in the diagnostic campaign.
+Applerum is not simply faster because it uses newer MLX. Its vendored GigaChat4 implementation uses MLX-LM `SwitchGLU`: routes are sorted, activations are gathered once, and stock grouped projections run on the sorted RHS. Gigapepyaka instead passed `lhs_indices` to gate/up, selecting generic gathered QMM. Its custom large-prefill path remains relevant because forcing the previous stock graph on MLX 0.32.2 was much slower: 216.5/323.0/354.7/322.0 tok/s at 128/512/1K/2K in the diagnostic campaign. That fallback retained generic-LHS gate/up, so these numbers are not a stock-versus-stock bound on the applerum-equivalent sorted-RHS layout.
 
 A forced-evaluation applerum profile at 128 assigned 263.74 ms to MoE, 81.87 ms to GDN, 86.46 ms to GatedNorm, and 33.72 ms to MLA in a 460.24 ms instrumented run. Routed execution is therefore the first target, followed by GDN/norm work. Applerum also dequantizes `kv_b_proj` while splitting its per-head layout and compiles router selection; those are independent later experiments, not assumed wins.
 
 The sorted-RHS port gathers activations once and applies the exact-tested expert-offset scheduler to gate/up as well as down. Direct stock-RHS output is bitwise at both real projection shapes; real hashes and Russian acceptance pass. After separating first-use tails with seven warmups, two fresh ABBA rounds improve 128 warm prefill from 341.3 to **450.7 tok/s**, **32.1%** over the prior path and **6.6%** above applerum's 422.6 baseline. Cold round directions are mixed, with means of 28.1/27.8 tok/s. Only 128 is promoted by this step; other ranges require their own campaigns.
 
 Use `GIGA_MOE_Q8_GATHER=rhs` to force the path at other sizes and `stock` for the prior implementation. The default fixed64 hash is unchanged. Full failed-initial and successful-repeat evidence is in `docs/BENCHMARKS.md`. Further parity work should measure 512/1K/2K independently and evaluate compiled chunk routing, GDN packing, and the BF16 `kv_b_proj` layout one at a time.
+
+## 17. Dispatch-equivalence postmortem: why sorted RHS was missed
+
+### Confirmed failure chain
+
+The delayed discovery is explained by incomplete experiment coverage, not by a demonstrated hardware or backend ceiling:
+
+1. **The old graph sorted expert IDs but not the activations consumed by gate/up.** Before `c23ba38`, `forward_gather_chunk_ordered` sorted `ids` and `token_indices`, then passed the latter as `lhs_indices` to gate/up. Down received already-sorted hidden rows and omitted `lhs_indices`. Thus gate/up and down were not equivalent native calls even though both used the Rust `gather_qmm` wrapper with `sorted_indices=true`.
+2. **The pinned API makes index presence part of sorted-RHS dispatch.** In native MLX 0.32.2 at `1f8e74e3f12f31365464a6867c6579f0e9b29d85`, `mlx/ops.cpp` constructs `GatherQMM` with `right_sorted = sorted_indices && !lhs_indices_`. The Metal evaluator's specialized RHS branch also requires `M == 1`, `B >= 16`, and `B / E >= 4`. Supplying explicit LHS gather indices therefore makes the RHS branch ineligible; setting the sorted flag alone does not establish sorted-RHS execution.
+3. **The available “stock” control retained the same blind spot.** `GIGA_MOE_Q8=mlx` bypassed custom tiled execution but did not remove gate/up `lhs_indices` or materialize sorted activations. Its 128/512/1K/2K diagnostic results consequently compare custom execution with the old generic-LHS stock graph, not with applerum's stock graph. Calling this arm simply “stock MLX” hid the untested operand-layout cell.
+4. **Earlier work observed the distinction but did not make it an independent candidate.** The BM=8 rejection explicitly records generic gathered gate/up versus `gather_qmm_rhs`, but compares a custom gate/up kernel with the old generic-LHS output and stops when tile geometry changes numerics. The later 0.32.2/0.32.4 expert-offset probe likewise keeps gate/up gather indices and down RHS fixed while changing backend and scheduler. Neither committed experiment includes the stock-to-stock arm “gather sorted activations, omit `lhs_indices`, keep the backend unchanged.” The numerical rejection remains valid for the rejected custom kernel; it was not evidence against that missing stock arm.
+5. **The cross-implementation comparison could generate, but not isolate, the hypothesis.** Applerum's `_gather_sort` returns gathered, sorted activations and `QuantizedSwitchLinear` supplies only `rhs_indices`. Its end-to-end comparison also changes MLX 0.32.2 to 0.32.5 and uses a different model implementation. Reading `SwitchGLU` exposed the missing graph/layout arm; the original throughput gap alone could not assign the cause to backend, layout, scheduler, or another model difference.
+
+The first-use campaign is a separate validation issue, not an explanation for the earlier discovery gap. After the candidate had been identified, its first screen reached 445.7 tok/s, but the initial two-warmup ABBA campaign had first-measurement tails in both arms and failed outlier-inclusive promotion. Seven-warmup fresh-process ABBA rounds then established 341.3 to **450.7 warm tok/s** without deleting outliers. This supports retaining a candidate through properly warmed replication, not retrospectively blaming warm tails for the earlier missing dispatch coverage.
+
+The **32.1%** result belongs to the whole `c23ba38` change: pre-gathering, omission of gate/up `lhs_indices`, and the resulting expert-offset BM16 execution. Existing records do not separately measure stock sorted-RHS gate/up versus offset-BM16 sorted-RHS gate/up, so they do not decompose the gain among those mechanisms. They do establish that MLX 0.32.5 was not necessary for this win on the pinned 0.32.2 backend.
+
+### Required experiment protocol
+
+1. **Inventory dispatch before selecting kernels.** For each projection and representative token/chunk size, record `M/N/K`, batch and expert counts, dtypes, quantization/transpose mode, operand contiguity, index presence, and sorted flags. Follow those values through the pinned native constructor and evaluator predicates. Confirm the executed kernel with a Metal trace or native kernel log where available; otherwise label the conclusion source-derived rather than claiming a trace.
+2. **Fill a layout matrix before custom work.** At minimum compare (a) unsorted activations plus explicit `lhs_indices`, (b) pre-gathered sorted activations with no `lhs_indices`, and (c) any custom candidate fed the same layout as the stock reference. Run gate/up `(N=768,K=2560)` and down `(N=2560,K=768)` separately at the real route histogram, then test the full graph including gather/restore costs. Cover both sides of native thresholds rather than extrapolating from 128 tokens.
+3. **Order controlled comparisons by one changed factor.** First compare stock layouts on one backend; then scheduler on one layout; then fusion on that scheduler; then backend revision with graph and layouts fixed. An external implementation supplies candidate call paths and hypotheses. Its different backend, model code, and end-to-end throughput are not a controlled ablation.
+4. **Make negative results addressable.** Name the exact operand layout, native branch, shape, and numerical or performance failure that was tested. “Custom BM8 differs from generic-LHS gate/up” is a valid rejection; “sorted MoE gate/up is rejected” is broader than the evidence. Maintain a short list of untested equivalent-stock cells so a custom-kernel failure cannot silently close them.
+5. **Propagate promoted dispatch back into old summaries.** Update current-facts, switch graphs, and earlier experiment scopes when a later commit changes a path. Historical tables must be labeled by revision, and a fallback flag's name must not be treated as a complete description of its graph.
+
+This retrospective establishes process corrections, not individual motives. It does not show that examining applerum was theoretically necessary: a native predicate audit plus the matrix above could have exposed the same missing arm. Nor does it predict that every stock-derived layout will win; each cell still requires numerical qualification and repeatable end-to-end evidence.
 
 ## Memory-residency guidance
 
