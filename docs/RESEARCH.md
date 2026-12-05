@@ -366,7 +366,9 @@ A later C=8 plus stock-RHS campaign supersedes the single-chunk 1K restriction: 
 
 The prefill-only BF16 `kv_b_proj` experiment dequantizes once at load, splits the weights into per-head key/value matrices, and avoids requantization. Focused dense-layout tests match the composed rows within the existing BF16 tolerance, and real seven-token acceptance passes, but fixed64 changes to `e983295dec9e5efa84336717df93596b829c06646a3efcb6069f971b984129d7`. It therefore remains `GIGA_MLA_KV_B=bf16` diagnostic-only with no timing claim. Applerum's absorbed decode cache representation is a separate, untested redesign.
 
-The C=8 plus stock-RHS combination removes the single-chunk 1K cold blocker and becomes the default at 656.9 warm tok/s. Further parity work should close the remaining warm gaps and evaluate absorbed MLA decode independently.
+The C=8 plus stock-RHS combination removes the single-chunk 1K cold blocker and becomes the default at 656.9 warm tok/s. Retesting compiled chunk routing on the C=8/stock-RHS default gives 627.1/660.0/598.2 tok/s at 512/1024/2048. The old 1K tails do not recur, but the 1K gain is only 0.5% and 2K regresses; it remains unpromoted and does not close the applerum gap.
+
+Further parity work should close the remaining warm gaps and evaluate absorbed MLA decode independently.
 
 ## 17. Dispatch-equivalence postmortem: why sorted RHS was missed
 

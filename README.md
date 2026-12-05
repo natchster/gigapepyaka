@@ -91,14 +91,16 @@ Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-
 | GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | 620.1 | 656.9 | 624.2 |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
 
-### Gigapepyaka TTFT and cold prefill
+### TTFT and cold prefill
 
-| Prompt tokens | Warm TTFT, s | Cold TTFT, s | Cold prefill tok/s |
-|---:|---:|---:|---:|
-| 128 | 0.28 | 4.61 | 27.8 |
-| 512 | 0.83 | 4.29 | 119.6 |
-| 1024 | 1.56 | 4.56 | 224.5 |
-| 2048 | 3.28 | 8.72 | 235.8 |
+TTFT is in seconds; cold prefill is in tok/s. Cold applerum/Qwen4 values are means of two fresh processes.
+
+| Model | Implementation | Warm TTFT<br>128 | Warm TTFT<br>512 | Warm TTFT<br>1024 | Warm TTFT<br>2048 | Cold TTFT<br>128 | Cold TTFT<br>512 | Cold TTFT<br>1024 | Cold TTFT<br>2048 | Cold prefill<br>128 | Cold prefill<br>512 | Cold prefill<br>1024 | Cold prefill<br>2048 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| GigaChat4-37B Q8 | lesa80 Python | 4.73 | 22.06 | 139.28 | — | 8.96 | 23.74 | 88.52 | — | 14.3 | 21.6 | 11.6 | — |
+| GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | **0.76** | **1.51** | **2.91** | 2.37 | 3.97 | 5.25 | 5.73 | 54.0 | 138.3 | 195.1 | 357.2 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | 0.83 | 1.56 | 3.28 | 4.61 | 4.29 | 4.56 | 8.72 | 27.8 | 119.6 | 224.5 | 235.8 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 | 0.81 | 1.77 | 3.63 | **1.70** | **2.53** | **3.33** | **5.00** | **79.5** | **202.6** | **307.5** | **409.3** |
 
 ### Decode and round trip
 

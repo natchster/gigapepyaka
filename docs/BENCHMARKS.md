@@ -201,7 +201,11 @@ Two independent opt-in candidates were screened after the sorted-RHS step. `GIGA
 | 1024 | 556.8 | 433.8 | 533.4 |
 | 2048 | 522.2 | 469.0 | 503.2 |
 
-Compiled-router means at 1K/2K retain 4.50/5.72 s TTFT maxima. Packed GDN has no severe tail in this screen, but regresses at 1K/2K. Neither candidate is promoted globally or combined with another experiment. Small positive 128/512 screens need a separate repeated no-regression campaign before any shape-specific promotion. Raw reports are under `target/applerum-parity/`.
+Compiled-router means at 1K/2K retain 4.50/5.72 s TTFT maxima. Packed GDN has no severe tail in this screen, but regresses at 1K/2K. Neither candidate is promoted globally or combined with another experiment. Small positive 128/512 screens need a separate repeated no-regression campaign before any shape-specific promotion.
+
+A later compiled-router screen on the C=8 plus stock-RHS default measures 627.1/660.0/598.2 tok/s at 512/1024/2048, versus 620.1/656.9/624.2 without it. The 1K TTFT range is 1.52–1.60 s, so the old severe tail did not recur, but the 1K gain is only 0.5% and 2K regresses 4.2%. It remains unpromoted and does not exceed applerum. All output hashes match. Raw reports are `target/applerum-parity/compiled-router-c8-*.json`.
+
+Raw reports are under `target/applerum-parity/`.
 
 ## Sorted-RHS applerum parity step
 
@@ -1077,6 +1081,19 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 Applerum deterministic output IDs match this version at every measured size. Local Qwen4 runs use the same raw IDs, MLX 0.32.5, MLX-VLM 0.8.3, 1024-token prefill chunks, and ordinary greedy decoding without MTP. Its warm TTFT means are 0.36/0.81/1.77/3.63 s. The public oMLX session remains a separate oQ4e+MTP cross-check, not the source of the local table.
 
 For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 43.6/41.4 for this version and 25.4/— for warm previous Python. Local Qwen4 measures **41.5 decode tok/s** and **36.8 round-trip output tok/s** on the same raw 19-ID/64-output fixture; its fixed64 SHA-256 is `d86e5304a0342e7a2558e65040bce9db2954ab03b01593033e35628991ecbfb4`. The public oQ4e+MTP session's 37.0 decode tok/s remains a separate cross-check. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-{prefill,fixed64}.json`; the ignored harnesses are `target/applerum_raw_bench.py` and `target/qwen_raw_bench.py`.
+
+### Cross-runtime TTFT and cold prefill
+
+The README's wide comparison uses these exact values. Warm rows are the established mean campaigns above. Cold applerum/Qwen4 values pool two fresh processes per size with no warmup and one output token; Python cold values are the earlier single measurements and use lazy rather than eager grouped-weight initialization.
+
+| Model | Implementation | Warm TTFT 128/512/1024/2048, s | Cold TTFT 128/512/1024/2048, s | Cold prefill 128/512/1024/2048, tok/s |
+|---|---|---|---|---|
+| GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
+| GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.83 / 1.56 / 3.28 | 4.61 / 4.29 / 4.56 / 8.72 | 27.8 / 119.6 / 224.5 / 235.8 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
+
+Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; Qwen4 ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Qwen4's first-token hash is `c9ef9bd66be720a334bfda5cb425f28b35f20c5c82cf95c86a41995bdaab34c9` at each size. Raw reports are under `target/comparison-cold/`.
 
 ## Qwen target comparison
 
