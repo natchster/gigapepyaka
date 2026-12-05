@@ -88,7 +88,7 @@ Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 27.0 | 23.3 | 7.4 | — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 422.6 | **675.1** | **676.9** | **704.0** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | 559.2 | 556.8 | 560.0 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | 620.1 | 656.9 | 624.2 |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
 
 ### Gigapepyaka TTFT and cold prefill
@@ -96,9 +96,9 @@ Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-
 | Prompt tokens | Warm TTFT, s | Cold TTFT, s | Cold prefill tok/s |
 |---:|---:|---:|---:|
 | 128 | 0.28 | 4.61 | 27.8 |
-| 512 | 0.92 | 3.11 | 165.1 |
-| 1024 | 1.84 | 4.87 | 210.5 |
-| 2048 | 3.66 | 8.80 | 233.0 |
+| 512 | 0.83 | 4.29 | 119.6 |
+| 1024 | 1.56 | 4.56 | 224.5 |
+| 2048 | 3.28 | 8.72 | 235.8 |
 
 ### Decode and round trip
 

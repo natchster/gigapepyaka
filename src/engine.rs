@@ -119,14 +119,13 @@ impl DecoderLayer {
                 bail!("final-row pruning requires a MoE feedforward layer");
             };
             let last = normalized.shape()[0] - 1;
-            let feedforward =
-                moe.forward_chunk_for_prompt(&normalized.try_index(last..)?, prompt_tokens)?;
+            let feedforward = moe.forward_chunk(&normalized.try_index(last..)?)?;
             let x = x.try_index(last..)?;
             return Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?);
         }
         let feedforward = match &self.feedforward {
             FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
-            FeedForward::MoE(moe) => moe.forward_chunk_for_prompt(&normalized, prompt_tokens)?,
+            FeedForward::MoE(moe) => moe.forward_chunk(&normalized)?,
         };
         Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
     }

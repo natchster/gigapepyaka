@@ -339,6 +339,7 @@ impl GatedDeltaNet {
         };
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PrefillMode {
+            Auto,
             Fused,
             Legacy,
             Chunked,
@@ -347,8 +348,12 @@ impl GatedDeltaNet {
         let mode = *MODE.get_or_init(|| match std::env::var("GIGA_GDN_PREFILL").as_deref() {
             Ok("legacy") => PrefillMode::Legacy,
             Ok("chunked") => PrefillMode::Chunked,
-            _ => PrefillMode::Fused,
+            Ok("fused") => PrefillMode::Fused,
+            _ => PrefillMode::Auto,
         });
+        let chunked = (mode == PrefillMode::Chunked
+            || (mode == PrefillMode::Auto && chunked_prefill_default(tokens as usize)))
+            && self.shape == GatedDeltaNetShape::GIGACHAT4;
         let split_conv = || -> Result<(Array, Array, Array)> {
             let mut conv = conv.split_at_indices(
                 &[
@@ -374,7 +379,7 @@ impl GatedDeltaNet {
                 .reshape(&[tokens, self.shape.num_value_heads])?;
             Ok((b, a))
         };
-        let use_fused_prologue = mode != PrefillMode::Chunked
+        let use_fused_prologue = !chunked
             && self.shape == GatedDeltaNetShape::GIGACHAT4
             && fused_prefill_prologue_enabled(tokens as usize);
         let (prepared, q, k, v, b, a) = if use_fused_prologue {
@@ -393,63 +398,62 @@ impl GatedDeltaNet {
             (None, q, k, v, b, a)
         };
 
-        let (recurrent_state, out) =
-            if mode == PrefillMode::Chunked && self.shape == GatedDeltaNetShape::GIGACHAT4 {
-                let log_decay = decay_log_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
-                chunked_recurrent_prefill(
-                    &state.recurrent_state,
-                    &q,
-                    &k,
-                    &v,
-                    &b,
-                    &log_decay,
-                    &self.shape,
-                )?
-            } else {
-                let decay = match &prepared {
-                    Some(prepared) => prepared.decay.clone(),
-                    None => decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?,
-                };
-                if mode == PrefillMode::Fused && self.shape == GatedDeltaNetShape::GIGACHAT4 {
-                    match &prepared {
-                        Some(prepared) => fused_recurrent_prefill_with_beta(
-                            &state.recurrent_state,
-                            &q,
-                            &k,
-                            &v,
-                            &prepared.beta,
-                            &decay,
-                            &self.shape,
-                        )?,
-                        None => fused_recurrent_prefill(
-                            &state.recurrent_state,
-                            &q,
-                            &k,
-                            &v,
-                            &b,
-                            &decay,
-                            &self.shape,
-                        )?,
-                    }
-                } else {
-                    let mut recurrent_state = state.recurrent_state.clone();
-                    let mut outputs = Vec::with_capacity(tokens as usize);
-                    for token in 0..tokens {
-                        let (next_state, out) = recurrent_step(
-                            &recurrent_state,
-                            &q.try_index(token)?,
-                            &k.try_index(token)?,
-                            &v.try_index(token)?,
-                            &b.try_index(token)?,
-                            &decay.try_index(token)?,
-                            &self.shape,
-                        )?;
-                        recurrent_state = next_state;
-                        outputs.push(out);
-                    }
-                    (recurrent_state, ops::stack(&outputs, 0)?)
-                }
+        let (recurrent_state, out) = if chunked {
+            let log_decay = decay_log_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
+            chunked_recurrent_prefill(
+                &state.recurrent_state,
+                &q,
+                &k,
+                &v,
+                &b,
+                &log_decay,
+                &self.shape,
+            )?
+        } else {
+            let decay = match &prepared {
+                Some(prepared) => prepared.decay.clone(),
+                None => decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?,
             };
+            if mode != PrefillMode::Legacy && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+                match &prepared {
+                    Some(prepared) => fused_recurrent_prefill_with_beta(
+                        &state.recurrent_state,
+                        &q,
+                        &k,
+                        &v,
+                        &prepared.beta,
+                        &decay,
+                        &self.shape,
+                    )?,
+                    None => fused_recurrent_prefill(
+                        &state.recurrent_state,
+                        &q,
+                        &k,
+                        &v,
+                        &b,
+                        &decay,
+                        &self.shape,
+                    )?,
+                }
+            } else {
+                let mut recurrent_state = state.recurrent_state.clone();
+                let mut outputs = Vec::with_capacity(tokens as usize);
+                for token in 0..tokens {
+                    let (next_state, out) = recurrent_step(
+                        &recurrent_state,
+                        &q.try_index(token)?,
+                        &k.try_index(token)?,
+                        &v.try_index(token)?,
+                        &b.try_index(token)?,
+                        &decay.try_index(token)?,
+                        &self.shape,
+                    )?;
+                    recurrent_state = next_state;
+                    outputs.push(out);
+                }
+                (recurrent_state, ops::stack(&outputs, 0)?)
+            }
+        };
 
         let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
         let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
@@ -736,6 +740,10 @@ fn decay_log_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> 
 
 fn decay_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     decay_log_factor(a, a_log, dt_bias)?.exp()
+}
+
+fn chunked_prefill_default(tokens: usize) -> bool {
+    tokens >= 512
 }
 
 fn fused_prefill_prologue_enabled(tokens: usize) -> bool {
@@ -1810,6 +1818,16 @@ mod tests {
                 .unwrap(),
             expected_ba.to_vec_exact::<bf16>().unwrap()
         );
+    }
+
+    #[test]
+    fn chunked_prefill_default_starts_above_the_text_fixture_range() {
+        for tokens in [1, 19, 128, 255, 256, 384, 511] {
+            assert!(!chunked_prefill_default(tokens), "tokens={tokens}");
+        }
+        for tokens in [512, 513, 1024, 2048] {
+            assert!(chunked_prefill_default(tokens), "tokens={tokens}");
+        }
     }
 
     #[test]

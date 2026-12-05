@@ -15,14 +15,14 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512 tokens and in 1024-token chunks of longer prompts it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512 row pools four fresh-process layout ABBA rounds with the same warmup/sample count and four cold processes per arm. The 1024 row retains 40 measurements from two identical-default ABBA rounds after two lead-ins per process because stock RHS failed cold no-regression. The 2048 row uses 20 measurements per arm from two seven-warmup stock-layout rounds and four cold processes per arm. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512/2048 rows each use 20 warm measurements per arm from two seven-warmup C=8 ABBA rounds; 1024 uses the two-round C=8 plus stock-RHS combination campaign. All three use four cold processes per arm. The underlying stock-RHS layout campaigns remain documented below. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
-| 512 | 0.92 | 559.2 | 0.89 | 3.11 | 165.1 | 3.11 |
-| 1024 | 1.84 | 556.8 | 1.84 | 4.87 | 210.5 | 4.87 |
-| 2048 | 3.66 | 560.0 | 3.65 | 8.80 | 233.0 | 8.80 |
+| 512 | 0.83 | 620.1 | 0.82 | 4.29 | 119.6 | 4.29 |
+| 1024 | 1.56 | 656.9 | 1.55 | 4.56 | 224.5 | 4.56 |
+| 2048 | 3.28 | 624.2 | 3.29 | 8.72 | 235.8 | 8.72 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -721,7 +721,35 @@ Cold arms were separate processes with no warmup and one sample. Initial ABBA or
 | 1024 | 4.98 / 4.87 | 205.8 / 210.3 | 38.39 / 38.39 |
 | 2048 | 9.72 / 9.74 | 211.3 / 210.5 | 38.68 / 38.68 |
 
-The candidate is not promoted. Warm gains alone do not outweigh the fixed-64 golden mismatch and lack of a repeatable cold benefit across the matrix. README core tables and all default performance targets therefore remain unchanged.
+The candidate was not promoted globally. Warm gains alone did not outweigh the fixed-64 golden mismatch and lack of a repeatable cold benefit across the matrix.
+
+### Long-prompt shape-gated requalification
+
+The earlier numerical mismatch came from forcing C=8 on the 19-token text fixture; the same experiment preserved every deterministic 512/1024/2048 one-token hash. The new automatic policy therefore retains serial recurrence below 512 tokens and selects C=8 only at 512 and above. `GIGA_GDN_PREFILL=fused` forces the serial fallback, while `chunked` still forces C=8 everywhere for diagnostics. A unit test covers the 19/511/512 boundaries.
+
+Fresh screens with five warmups and five samples retain the established hashes and measure 623.3/599.6/568.4 tok/s at 512/1024/2048. Combining C=8 with stock sorted-RHS experts at single-chunk 1024 reaches 660.0 tok/s, compared with applerum's 676.9, with hash `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b`.
+
+Two clean seven-warmup/five-sample ABBA rounds then give:
+
+| Tokens | Serial warm mean/median tok/s | C=8 warm mean/median tok/s | Serial/C=8 TTFT mean, s |
+|---:|---:|---:|---:|
+| 512 | 587.4 / 590.6 | **620.1 / 624.5** | 0.87 / 0.83 |
+| 1024 | 560.4 / 565.6 | **608.5 / 611.7** | 1.83 / 1.68 |
+| 2048 | 571.8 / 569.5 | **624.2 / 622.3** | 3.58 / 3.28 |
+
+Both rounds favor C=8 at every size, with no severe tails. Ranges at 512 are 569.0–592.9 serial and 600.3–631.7 C=8; at 1024 they are 506.8–580.4 and 570.6–622.7; at 2048 they are 559.5–590.5 and 613.7–637.0. Every output hash matches.
+
+Cold C=8 also passes no-regression:
+
+| Tokens | Serial cold tok/s | C=8 cold tok/s | Serial/C=8 cold TTFT, s |
+|---:|---:|---:|---:|
+| 512 | 115.9 | **119.6** | 4.42 / 4.29 |
+| 1024 | 218.6 | **222.0** | 4.69 / 4.62 |
+| 2048 | 218.8 | **235.8** | 9.41 / 8.72 |
+
+The single-chunk 1024 stock-RHS combination then passes its own two-round campaign: **656.9/660.6 mean/median tok/s**, versus 613.1/616.2 for C=8 with custom experts. Warm ranges are 623.5–670.9 versus 588.0–624.8, and TTFT means are 1.56/1.67 s. Cold means are 224.5/224.7 tok/s with identical 4.56 s TTFT means; round directions are mixed, so cold is neutral rather than a claimed win. All hashes match. Stock RHS is therefore promoted at single-chunk 1024 as well, superseding the earlier serial-GDN cold rejection and multi-chunk-only restriction.
+
+Raw reports are under `target/applerum-parity/gdn-*.json`.
 
 ## Rejected preallocated MLA/DSA cache candidate
 
@@ -1042,7 +1070,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 559.2 | 556.8 | 560.0 |
+| This version warm prefill tok/s | 450.7 | 620.1 | 656.9 | 624.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 local prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 

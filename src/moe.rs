@@ -1876,20 +1876,18 @@ if (thread_index_in_threadgroup == 0) {
     }
 }
 
-fn gather_rhs_enabled(tokens: i32, prompt_tokens: usize) -> bool {
+fn gather_rhs_enabled(tokens: i32) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q8_GATHER").as_deref() {
         Ok("rhs") => Some(true),
         Ok("stock") => Some(false),
         _ => None,
     });
-    forced.unwrap_or(
-        tokens == 128 || tokens == 512 || (tokens == 1024 && prompt_tokens > tokens as usize),
-    )
+    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024))
 }
 
-fn prefer_stock_rhs(tokens: i32, prompt_tokens: usize) -> bool {
-    tokens == 512 || (tokens == 1024 && prompt_tokens > tokens as usize)
+fn prefer_stock_rhs(tokens: i32) -> bool {
+    matches!(tokens, 512 | 1024)
 }
 
 fn live_q8_enabled() -> bool {
@@ -2093,22 +2091,11 @@ impl GroupedExperts {
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
-    fn forward_gather_chunk(
-        &self,
-        x: &Array,
-        ids: &Array,
-        prompt_tokens: usize,
-    ) -> Result<(Array, Option<Array>)> {
+    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
         static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sorted =
             *SORTED.get_or_init(|| std::env::var("GIGA_MOE_PREFILL").as_deref() != Ok("unsorted"));
-        self.forward_gather_chunk_ordered(
-            x,
-            ids,
-            sorted,
-            gather_rhs_enabled(x.shape()[0], prompt_tokens),
-            prompt_tokens,
-        )
+        self.forward_gather_chunk_ordered(x, ids, sorted, gather_rhs_enabled(x.shape()[0]))
     }
 
     fn forward_gather_chunk_ordered(
@@ -2117,11 +2104,10 @@ impl GroupedExperts {
         ids: &Array,
         sorted: bool,
         gather_rhs: bool,
-        prompt_tokens: usize,
     ) -> Result<(Array, Option<Array>)> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
-        let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens, prompt_tokens);
+        let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens);
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
         let token_indices = Array::arange::<_, u32>(None, tokens, None)?;
@@ -2218,8 +2204,7 @@ impl GroupedExperts {
 
     #[cfg(test)]
     fn forward_gather_chunk_impl(&self, x: &Array, ids: &Array, sorted: bool) -> Result<Array> {
-        let (output, restore) =
-            self.forward_gather_chunk_ordered(x, ids, sorted, false, x.shape()[0] as usize)?;
+        let (output, restore) = self.forward_gather_chunk_ordered(x, ids, sorted, false)?;
         match restore {
             Some(restore) => output.take_axis(&restore, 0)?.reshape(&[
                 x.shape()[0],
@@ -2431,17 +2416,12 @@ impl RoutedExperts {
         }
     }
 
-    fn forward_gather_chunk(
-        &self,
-        x: &Array,
-        ids: &Array,
-        prompt_tokens: usize,
-    ) -> Result<(Array, Option<Array>)> {
+    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
         match &self.storage {
             ExpertStorage::Separate(_) => Err(Exception::custom(
                 "gather-qmm dispatch requires grouped routed experts",
             )),
-            ExpertStorage::Grouped(experts) => experts.forward_gather_chunk(x, ids, prompt_tokens),
+            ExpertStorage::Grouped(experts) => experts.forward_gather_chunk(x, ids),
         }
     }
 }
@@ -2659,10 +2639,6 @@ impl Moe {
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
     pub fn forward_chunk(&self, x: &Array) -> Result<Array> {
-        self.forward_chunk_for_prompt(x, x.shape()[0] as usize)
-    }
-
-    pub fn forward_chunk_for_prompt(&self, x: &Array, prompt_tokens: usize) -> Result<Array> {
         let routing = if compiled_prefill_router_enabled() {
             self.router.route_chunk_compiled(x)?
         } else {
@@ -2687,10 +2663,7 @@ impl Moe {
                     .collect::<Result<Vec<_>>>()?;
                 (ops::stack(&outputs, 0)?, None)
             }
-            MoeBackend::GatherQmm => {
-                self.experts
-                    .forward_gather_chunk(x, &routing.ids, prompt_tokens)?
-            }
+            MoeBackend::GatherQmm => self.experts.forward_gather_chunk(x, &routing.ids)?,
         };
         let routed = match restore {
             Some(restore) => reduce_sorted_experts(&experts, &restore, &routing.weights, tokens)?,
@@ -3863,7 +3836,7 @@ mod tests {
 
             let unsorted = experts.forward_gather_chunk_impl(&x, &ids, false).unwrap();
             let (sorted, _) = experts
-                .forward_gather_chunk_ordered(&x, &ids, true, false, x.shape()[0] as usize)
+                .forward_gather_chunk_ordered(&x, &ids, true, false)
                 .unwrap();
             let sorted = sorted
                 .take_axis(&actual, 0)
@@ -3903,15 +3876,11 @@ mod tests {
                 "tokens={tokens}"
             );
             assert_eq!(
-                gather_rhs_enabled(tokens, tokens as usize),
+                gather_rhs_enabled(tokens),
                 tokens == 128 || tokens == 512,
                 "tokens={tokens}"
             );
-            assert_eq!(
-                prefer_stock_rhs(tokens, tokens as usize),
-                tokens == 512,
-                "tokens={tokens}"
-            );
+            assert_eq!(prefer_stock_rhs(tokens), tokens == 512, "tokens={tokens}");
             assert_eq!(
                 large_tiled_eligible(rows, 192),
                 tokens >= 192,
@@ -3925,20 +3894,16 @@ mod tests {
         }
         for tokens in [128, 511, 512, 513, 1023, 1024, 1025, 2048] {
             assert_eq!(
-                gather_rhs_enabled(tokens, tokens as usize),
-                matches!(tokens, 128 | 512),
+                gather_rhs_enabled(tokens),
+                matches!(tokens, 128 | 512 | 1024),
                 "tokens={tokens}"
             );
             assert_eq!(
-                prefer_stock_rhs(tokens, tokens as usize),
-                tokens == 512,
+                prefer_stock_rhs(tokens),
+                matches!(tokens, 512 | 1024),
                 "tokens={tokens}"
             );
         }
-        assert!(gather_rhs_enabled(1024, 2048));
-        assert!(prefer_stock_rhs(1024, 2048));
-        assert!(gather_rhs_enabled(1024, 4096));
-        assert!(prefer_stock_rhs(1024, 4096));
         for rows in [768, 1024, 1535] {
             assert!(offset_down_eligible(rows, 192), "rows={rows}");
         }
@@ -4066,7 +4031,7 @@ mod tests {
         assert_same_output(&sorted, &expected);
 
         let (rhs, restore) = experts
-            .forward_gather_chunk_ordered(&chunk, &ids, true, true, chunk.shape()[0] as usize)
+            .forward_gather_chunk_ordered(&chunk, &ids, true, true)
             .unwrap();
         let rhs = rhs
             .take_axis(&restore.unwrap(), 0)

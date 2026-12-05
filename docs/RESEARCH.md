@@ -5,10 +5,10 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 ## Current implementation facts
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
-- At 128-token prefill, MoE gathers sorted activations once and routes all three expert projections through the exact expert-offset BM16 sorted-RHS implementation. At 512 tokens and in 1024-token chunks of longer prompts it instead uses stock MLX sorted-RHS projections after the same gather. `GIGA_MOE_Q8_GATHER=rhs` forces this layout elsewhere and `stock` restores the previous path. `GIGA_MOE_Q8=mlx` only disables the custom tiled path and is not a general layout selector; the pre-`c23ba38` comparison retained generic-LHS gate/up, while the current 128/512 defaults select sorted RHS independently.
+- At 128-token prefill, MoE gathers sorted activations once and routes all three expert projections through the exact expert-offset BM16 sorted-RHS implementation. At 512/1024 tokens it instead uses stock MLX sorted-RHS projections after the same gather. `GIGA_MOE_Q8_GATHER=rhs` forces this layout elsewhere and `stock` restores the previous path. `GIGA_MOE_Q8=mlx` only disables the custom tiled path and is not a general layout selector; the pre-`c23ba38` comparison retained generic-LHS gate/up, while the current 128/512 defaults select sorted RHS independently.
 - MoE prefill uses exact one-thread-per-slot inverse-route scatter for 768–1,408 slots (96–176 tokens) and 2048–3072 slots (256–384 tokens) after combined warm/cold qualification. `GIGA_MOE_INVERSE=scatter` forces it elsewhere; `argsort` restores the fallback. Promotion above 176 is blocked by the 191 cold regression and the earlier 1K warm regression.
 - Ordinary MoE decode fuses post-selection router normalization by default, while gathered projections, weighted reduction, and shared-expert addition remain separate. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing and custom M=1 down/combine occupancy are available through `GIGA_MOE_DECODE=packed` and `occupancy`, but remain unpromoted after warm and cold fixed64 regressions.
-- GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
+- GDN prefill uses fused serial token recurrence below 512 tokens and non-NAX C=8 chunked recurrence at 512+. `GIGA_GDN_PREFILL=fused` forces serial execution; `chunked` forces C=8 for diagnostics. This avoids the short-text fixed64 drift observed when C=8 was forced globally. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
 - MLA decode concatenates complete K/V/index histories on every token; prefill concatenates once per chunk.
 - Ordinary decode already has one-step-ahead asynchronous evaluation.
@@ -48,7 +48,7 @@ Port requirements:
 
 Chunking changes reduction order and must not be assumed bitwise-identical.
 
-The initial port is implemented behind `GIGA_GDN_PREFILL=chunked`. It passes synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retains the deterministic 128/512/1024/2048 hashes and tested real partitions. Warm 1024/2048 ABBA means improve to 582.5/548.8 tok/s from 514.7/513.1, but forcing it changes the short-text fixed64 hash and the cold 2048 benefit does not repeat. It therefore remains opt-in; full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`. Further work should address golden-output drift before reconsidering promotion.
+The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8. Adding stock sorted-RHS experts at single-chunk 1024 then reaches 656.9 tok/s with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
 
 ## 3. Compile larger stateless decode regions
 
@@ -337,10 +337,10 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 
 | Tokens | Previous Python | Applerum MLX-LM | Gigapepyaka |
 |---:|---:|---:|---:|
-| 128 | 27.0 | 422.6 | 340.1 |
-| 512 | 23.3 | 675.1 | 559.2 |
-| 1024 | 7.4 | 676.9 | 556.8 |
-| 2048 | — | 704.0 | 522.2 |
+| 128 | 27.0 | 422.6 | 450.7 |
+| 512 | 23.3 | 675.1 | 620.1 |
+| 1024 | 7.4 | 676.9 | 656.9 |
+| 2048 | — | 704.0 | 624.2 |
 
 Two fresh campaigns pool to warm TTFT means of 0.30/0.76/1.51/2.91 s. Its ranges are tight in this campaign: 0.30–0.30/0.76–0.76/1.48–1.52/2.85–2.95 s. This establishes a significant remaining prefill gap and a better current mainstream baseline than the original Python implementation.
 
@@ -354,15 +354,19 @@ Applerum is not simply faster because it uses newer MLX. Its vendored GigaChat4 
 
 A forced-evaluation applerum profile at 128 assigned 263.74 ms to MoE, 81.87 ms to GDN, 86.46 ms to GatedNorm, and 33.72 ms to MLA in a 460.24 ms instrumented run. Routed execution is therefore the first target, followed by GDN/norm work. Applerum also dequantizes `kv_b_proj` while splitting its per-head layout and compiles router selection; those are independent later experiments, not assumed wins.
 
+The extended applerum profile at 1024 records 1.01 s MoE, 0.47 s GDN, 0.19 s GatedNorm, and 0.16 s MLA in a 1.84 s instrumented run. At 2048 the corresponding phases are 2.23/0.90/0.45/0.36 s in 3.95 s. MLX's generator makes three model calls for a single-chunk one-token benchmark (pre-fill, final prompt token, and one precomputed decode), and four at 2048; these are not three duplicate prefill passes. Forced per-phase evaluation inflates production time and supplies attribution only. It motivated requalifying chunked GDN above the short-text numerical boundary. Raw records are `target/applerum-profile-{128,1024,2048}.json`.
+
 The sorted-RHS port gathers activations once and applies the exact-tested expert-offset scheduler to gate/up as well as down. Direct stock-RHS output is bitwise at both real projection shapes; real hashes and Russian acceptance pass. After separating first-use tails with seven warmups, two fresh ABBA rounds improve 128 warm prefill from 341.3 to **450.7 tok/s**, **32.1%** over the prior path and **6.6%** above applerum's 422.6 baseline. Cold round directions are mixed, with means of 28.1/27.8 tok/s. Only 128 is promoted by this step; other ranges require their own campaigns.
 
 Use `GIGA_MOE_Q8_GATHER=rhs` to force the path at other sizes and `stock` for the prior implementation. The default fixed64 hash is unchanged. Full failed-initial and successful-repeat evidence is in `docs/BENCHMARKS.md`.
 
 The follow-up 512 experiment tests the actual applerum-equivalent **stock** sorted-RHS graph instead of feeding the custom large-tile path. Four clean ABBA rounds improve the pooled mean from 520.1 to **559.2 tok/s**, every round favors the candidate, seed 1 improves from 549.8 to 592.3, and cold is neutral at 165.1 versus 164.8 tok/s. It is now the exact-512 default with the previous custom path available through `GIGA_MOE_Q8_GATHER=stock`. A contested pair under four unrelated CPU jobs is retained separately. The initial 1K ABBA campaign had severe tails in both arms and was not promoted. A later quiet two-round rerun was clean in both arms and improved warm 1K from 541.5 to **596.5 tok/s** (+10.2%), with matching hashes. However, cold 1K regressed from 228.2 to 219.7 tok/s in both rounds, so single-chunk 1K retains custom execution. Multi-chunk 1024-token execution is promoted at 2048: two clean rounds improve warm throughput from 524.2 to **560.0 tok/s** (+6.8%) and cold from 226.6 to **233.0 tok/s**, with matching hashes and no severe tails. This demonstrates that custom tiling is not inherently superior to the correctly dispatched stock layout.
 
+A later C=8 plus stock-RHS campaign supersedes the single-chunk 1K restriction: two clean rounds give **656.9 versus 613.1 tok/s** warm (+7.2%), and cold is neutral at 224.5 versus 224.7 tok/s with opposite round directions. Single-chunk 1024 therefore now uses stock sorted RHS too. The 1K result remains below applerum's 676.9 tok/s.
+
 The prefill-only BF16 `kv_b_proj` experiment dequantizes once at load, splits the weights into per-head key/value matrices, and avoids requantization. Focused dense-layout tests match the composed rows within the existing BF16 tolerance, and real seven-token acceptance passes, but fixed64 changes to `e983295dec9e5efa84336717df93596b829c06646a3efcb6069f971b984129d7`. It therefore remains `GIGA_MLA_KV_B=bf16` diagnostic-only with no timing claim. Applerum's absorbed decode cache representation is a separate, untested redesign.
 
-Further parity work should address the single-chunk 1K cold regression and evaluate absorbed MLA decode independently.
+The C=8 plus stock-RHS combination removes the single-chunk 1K cold blocker and becomes the default at 656.9 warm tok/s. Further parity work should close the remaining warm gaps and evaluate absorbed MLA decode independently.
 
 ## 17. Dispatch-equivalence postmortem: why sorted RHS was missed
 
@@ -417,7 +421,7 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 1. Add allocation/command/memory tracing; inverse-permutation scatter is promoted at 96–176 and 256–384 tokens and remains a forced diagnostic elsewhere.
 2. Implement preallocated MLA/DSA caches.
 3. Optimize GDN decode convolution and QKVZ layout; the full compiled M=1 MoE block is already an unpromoted opt-in.
-4. Port non-NAX C=8 GDN prefill behind an opt-in.
+4. Tune the promoted shape-gated non-NAX C=8 GDN prefill and its stock-RHS interaction.
 5. Decode-specific router fusion is promoted after repeated warm and cold no-regression; projection packing and custom M=1 down/combine occupancy remain unpromoted after warm/cold regressions.
 6. Evaluate a newer MLX backend separately, followed by fused SDPA. Bounded async prefill is implemented as an opt-in but remains unpromoted after neutral warm and regressive cold measurements.
 

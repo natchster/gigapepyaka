@@ -15,9 +15,9 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/model.rs`: local package configuration and validation.
 - `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
 - `src/ops.rs`: dense/Q8 linear, GatedNorm, clipped SwiGLU, soft cap, YaRN.
-- `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, serial fused kernel, opt-in fused prefill prologue, and opt-in non-NAX C=8 chunked prefill experiment.
+- `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, serial fused kernel, opt-in fused prefill prologue, and shape-gated non-NAX C=8 chunked prefill at 512+ tokens.
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories, and the numerically rejected opt-in split-BF16 prefill `kv_b_proj` diagnostic.
-- `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including promoted 128-token custom sorted-RHS, 512-token stock sorted-RHS, and multi-chunk 1024-token stock sorted-RHS execution and opt-in small-M/live-inner diagnostics.
+- `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including promoted 128-token custom sorted-RHS and 512/1024-token stock sorted-RHS execution and opt-in small-M/live-inner diagnostics.
 - `src/engine.rs`: full 32-layer model, independent state, single/packed prefill, and single/compacted greedy generation.
 - `src/batch.rs`: bounded ordinary-greedy cohort sessions, stable request IDs, cancellation/EOS/limit removal, exact-output tests, and per-request timing.
 - `src/bench.rs`: repeated local round trips, isolated-serial/batched local cohorts, isolated/serial/concurrent real-HTTP cohorts, per-prompt output hashes, JSON reports, and summaries.
