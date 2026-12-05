@@ -2,13 +2,13 @@
 
 The name **Gigapepyaka** comes from a simple truth: I really have no idea why anybody would need it. But it is still fun, and I’ll keep supporting and updating it in the future.
 
-Gigapepyaka is an experimental, local-only **GigaChat4-37B-A4B-MLX-Q8** inference engine for Apple Silicon. Rust owns the model, state, CLI, and serving orchestration; MLX and custom Metal kernels perform computation. The goal is a Splash-like, fixed-model engine with explicit local weights, no automatic model downloads, direct generation, benchmarks, and a small OpenAI-compatible API.
+Gigapepyaka is an experimental, local-only **GigaChat4-37B-A4B-MLX-Q8** inference engine for Apple Silicon. Rust owns the model, state, CLI, and serving orchestration; MLX and custom Metal kernels perform computation. It provides a Splash-like, fixed-model engine with explicit local weights, no automatic model downloads, direct generation, benchmarks, and a small OpenAI-compatible API.
 
 Read the [user guide](docs/USER_GUIDE.md) for detailed operation, [benchmark evidence](docs/BENCHMARKS.md) for complete measurements and limitations, and [optimization research](docs/RESEARCH.md) for further MLX/Metal experiments. The technical roadmap is in [PLAN.md](docs/PLAN.md).
 
 ## License and model sources
 
-**GigaChat4-37B-A4B is not a commercially licensed model.** It uses the *Noncommercial License for individuals 1.0*. Use is limited to permitted individual, personal, noncommercial purposes; commercial use, including commercial use of generated outputs, is prohibited. The license contains additional restrictions, including restrictions for organizations. Read the license supplied with the model before using, modifying, or redistributing it.
+**GigaChat4-37B-A4B is not commercially licensed.** The upstream model uses the *Noncommercial License 1.0*. Individuals and organizations may use it only for noncommercial purposes; commercial use, including commercially generating outputs, is prohibited. Read the upstream license and the terms supplied with the Q8 checkpoint before using, modifying, or redistributing the model.
 
 - [Original GigaChat4-37B-A4B model](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)
 - [Q8 version used by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8)
@@ -78,20 +78,20 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vectorized 64-wide K tiles and static 32/48/64-row paths selected from each expert's sorted range. Direct depthwise GDN convolution is the default only when total prompt and chunk lengths are both at most 1024 tokens; decode and longer prompts retain the original path. Warm rows use 40 samples from two fresh-process identical-default ABBA rounds at `b1f9d10`, retaining all raw samples but summarizing the five warm records after two lead-ins per process; no severe warm tail recurred. The 2048 median TTFT is 3.87 s (529.6 tok/s from the median). Cold rows retain the earlier separate first-touch controls. Full conditions, raw ranges, output hashes, memory, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vectorized 64-wide K tiles and static 32/48/64-row paths selected from each expert's sorted range. The promoted 128-token path additionally combines expert-offset down projection, fused GDN preparation, and inverse-route scatter. Direct depthwise GDN convolution is the default only when total prompt and chunk lengths are both at most 1024 tokens; decode and longer prompts retain the original path. The 128 result uses 20 warm samples per arm from two fresh-process ABBA rounds; other warm rows retain the established 40-sample campaign. The 2048 median TTFT is 3.87 s (529.6 tok/s from the median). Full conditions, raw ranges, output hashes, memory, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Prefill at different prompt sizes
 
 | Prompt tokens | Original Python warm tok/s | Rust baseline `f7b2a41` warm tok/s | Current warm TTFT, s | Current warm tok/s | Current cold TTFT, s | Current cold tok/s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 27.0 | 111.3 | 0.39 | 331.7 | 3.90 | 32.8 |
+| 128 | 27.0 | 111.3 | 0.38 | 340.1 | 4.02 | 31.9 |
 | 512 | 23.3 | 101.3 | 0.94 | 544.6 | 4.46 | 114.8 |
 | 1024 | 7.4 | 87.7 | 1.84 | 556.8 | 4.87 | 210.5 |
 | 2048 | — | — | 3.92 | 522.2 | 9.97 | 205.5 |
 
 The 2048 one-token output SHA-256 is `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`; all warmups and samples matched. Final warm 2048 runs peaked at 39.01 GiB of MLX memory. The 2049 sparse-DSA boundary also retained one hash across 512/1024/2049 chunk partitions, as detailed in the benchmark evidence.
 
-The public Qwen3-Coder Q8 reference is **779.2 prefill tok/s at 1K**. Current warm throughput is 71.5% of that reference; parity is not achieved.
+The public Qwen3-Coder Q8 comparison is **779.2 prefill tok/s at 1K**. Current warm throughput is 71.5% of that reference.
 
 ### Decode and text round trip
 
@@ -106,9 +106,7 @@ Real instant Russian prompt, 19 input tokens, 64 output tokens, EOS disabled. Cu
 | Current Rust, `--speculation nextn` | Prior warm ABBA, ten samples | 36.4 | 34.8 |
 | Current Rust, `--speculation dflash` | Warm ABBA, ten samples | 33.0 | 31.8 |
 
-The Qwen reference is **53.7 decode tok/s**. Current ordinary decode is 81.2% of that reference; parity is not achieved. NextN accepted 56.1% of proposals but was 15.8% slower than its 43.2 tok/s ordinary control. DFlash accepted 14.4% and was 24.1% slower than its 43.5 tok/s off control. Both speculative modes remain opt-in and are not demonstrated wins. Every current off/DFlash warmup/sample and the prior NextN series retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
-
-Raw Qwen parity is a stretch goal. Architecture-normalized planning scenarios are **about 670–740 prefill tok/s at 1K** and **46–48 decode tok/s**, based on active bytes, FLOPs, cache/state traffic, and expert reuse. These are estimates, not measured replacements for the public reference; see [the normalization analysis](docs/RESEARCH.md#architecture-normalized-qwen-comparison).
+The Qwen comparison is **53.7 decode tok/s**. Current ordinary decode is 81.2% of that reference. NextN accepted 56.1% of proposals but was 15.8% slower than its 43.2 tok/s ordinary control. DFlash accepted 14.4% and was 24.1% slower than its 43.5 tok/s off control. Both speculative modes remain opt-in and are not demonstrated wins. Every current off/DFlash warmup/sample and the prior NextN series retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
 
 Opt-in B=2/4 cohorts are numerically checked against each prompt's isolated output. At 128 fixed64 they improve aggregate throughput by **2.4%/4.7%**; at 1K prefill the mean change is **+2.9%/+14.0%**, with B=4's median gain **8.9%** because of a serial outlier. Results are mixed: 512 fixed64 regresses, while an initial B=4 2K regression did not reproduce in the second campaign. The current exact fallback does not pool model operations or experts. See [cohort ranges, outliers, and memory](docs/BENCHMARKS.md#measured-b24-cohorts-at-3e9c1ee).
 
@@ -144,6 +142,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-The engine reproduces the Python reference IDs for the documented Russian instant prompt and substantially beats its prefill throughput. **SGLang has no benchmark result here:** its current Apple MLX path lacks the GigaChat4 architecture and its launch also hits a CUDA-only capability check; see [the exact SGLang blockers](docs/BENCHMARKS.md#sglang-comparison). Qwen parity, universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Experimental kernels are opt-in unless a measured default is documented.
+The engine reproduces the Python reference IDs for the documented Russian instant prompt and substantially beats its prefill throughput. **SGLang has no benchmark result here:** its current Apple MLX path lacks the GigaChat4 architecture and its launch also hits a CUDA-only capability check; see [the exact SGLang blockers](docs/BENCHMARKS.md#sglang-comparison). Current throughput remains below the public Qwen comparison. Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Experimental kernels are opt-in unless a measured default is documented.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.

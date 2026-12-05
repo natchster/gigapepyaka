@@ -5,7 +5,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 ## Current implementation facts
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
-- MoE prefill performs a second `argsort` to recover the inverse route permutation by default. An exact one-thread-per-slot Metal scatter is available through `GIGA_MOE_INVERSE=scatter`, but remains unpromoted after outlier-inclusive 1K full-prefill regression.
+- MoE prefill performs a second `argsort` to recover the inverse route permutation except at 1,024 routes, where the exact one-thread-per-slot Metal scatter is promoted as part of the validated 128-token combination. `GIGA_MOE_INVERSE=scatter` forces it elsewhere; `argsort` restores the fallback. General promotion remains blocked by outlier-inclusive 1K regression.
 - Ordinary MoE decode fuses post-selection router normalization by default, while gathered projections, weighted reduction, and shared-expert addition remain separate. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing and custom M=1 down/combine occupancy are available through `GIGA_MOE_DECODE=packed` and `occupancy`, but remain unpromoted after warm and cold fixed64 regressions.
 - GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
@@ -79,7 +79,7 @@ Use a zeroed `u32[slots]` array, scatter `arange(slots)` at `order`, or a one-th
 
 A fixed 192-bin counting sort is a later experiment, not the starting point.
 
-The one-thread-per-slot `u32` Metal scatter is implemented behind `GIGA_MOE_INVERSE=scatter`; unset or other values retain the second `argsort`. It matches the former inverse exactly for balanced, skewed, repeated-expert, and all-one-expert routes, preserves bit-identical tested MoE outputs and real hashes, and improves isolated route preparation. Full 512/2K prefill is neutral, but outlier-inclusive 1K means regress across 30 samples per arm. It therefore remains opt-in; see `docs/BENCHMARKS.md` for measurements and outliers.
+The one-thread-per-slot `u32` Metal scatter is the default for 1,024-route permutations and can be forced elsewhere with `GIGA_MOE_INVERSE=scatter`; `argsort` restores the fallback. It matches the former inverse exactly for balanced, skewed, repeated-expert, and all-one-expert routes, preserves bit-identical tested MoE outputs and real hashes, and improves isolated route preparation. Full 512/2K prefill is neutral, and outlier-inclusive 1K means regress across 30 samples per arm, so it remains shape-gated. See `docs/BENCHMARKS.md` for measurements and the validated 128 combination.
 
 ## 5. Direct GDN convolution and projection layout
 
@@ -207,7 +207,7 @@ Only 3,694 expert-layer banks are selected, versus 5,952 in the full-bank upper 
 
 1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel was implemented and rejected. Sorted RHS/down probes passed, but gate/up uses generic gathered QMM rather than `gather_qmm_rhs`; its different tile geometry broke stock parity. The implementation was removed without real-model or performance runs. Do not rerun rejected BM32/64 small-M variants.
 2. If BM=8 remains below the useful 50–55% bandwidth region, a separate weight-stationary 4–8-row split-K experiment is justified only with per-operation tolerances and real golden checks.
-3. GDN normalization/decay preparation is implemented behind `GIGA_GDN_PREPARE=fused`. It passes exact output/state checks, but warm ABBA changes by −0.005% and cold effects are inconsistent. It remains unpromoted because its smaller phase contribution does not overcome dominant MoE cost. Factored GatedNorm and C=64 recurrence are independent higher-risk work, not combined with BM=8.
+3. GDN normalization/decay preparation passes exact output/state checks. Alone, warm ABBA changes by −0.005% and cold effects are inconsistent. It is promoted only for 128-token chunks in the validated MoE/scatter combination; `GIGA_GDN_PREPARE=fused` forces it elsewhere and `unfused` restores separate operations. Factored GatedNorm and C=64 recurrence are independent higher-risk work.
 4. Reject any claim based solely on dense small-M Q8, M5/NAX results, cold first-touch, or an isolated microkernel. Stock MLX already beats the existing direct dense custom tiles at the tested small shapes.
 
 ## 11. Qwen4, Splash, and GigaChat refresh (2026-12-05)
@@ -248,14 +248,42 @@ MLX [PR #4572](https://github.com/ml-explore/mlx/pull/4572), included in 0.32.3+
 | Gate/up `(768,2560)` | 3.67 mean; 3.65 median | 3.63 mean; 3.61 median | 1.0% less time |
 | Down `(2560,768)` | 3.02 mean; 3.00 median | 2.46 mean; 2.43 median | 18.5% less time |
 
-The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result, not an end-to-end claim or permission to upgrade the numerically rejected whole backend. The resulting down-only `GIGA_MOE_Q8_OFFSETS=down` port matches stock bitwise at boundary and real shapes, but full-model warm ABBA is not promotable: one two-warmup process has repeated multi-second tails, and seven-warmup rounds produce only 0.9% pooled mean gain with one paired-process regression. Gate/up remains stock. Full tables are in `docs/BENCHMARKS.md`; raw reports are under `target/research-qwen4-scheduling/`.
+The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result, not an end-to-end claim or permission to upgrade the numerically rejected whole backend. The resulting down-only `GIGA_MOE_Q8_OFFSETS=down` port matches stock bitwise at boundary and real shapes. Alone, one two-warmup process has repeated multi-second tails, and seven-warmup rounds produce only 0.9% pooled mean gain with one paired-process regression. In the exact 128-token combination with fused prepare and scatter, it passes repeated warm/cold no-regression and becomes the default at 1,024 slots. Gate/up remains stock. Full tables are in `docs/BENCHMARKS.md`; raw reports are under `target/research-qwen4-scheduling/`.
 
 ### Updated experiment order
 
-1. The down-only expert-offset BM16 port is implemented behind `GIGA_MOE_Q8_OFFSETS=down` with bitwise stock and real-hash checks, but fails consistent end-to-end no-regression and remains unpromoted. Do not combine it with live-row or fusion changes.
+1. The down-only expert-offset BM16 port has bitwise stock and real-hash checks. It was inconsistent alone but passes in the exact 128-token prepare/scatter combination and is now shape-gated default behavior. Do not extend this promotion to live-row or other fusion changes.
 2. The fixed-grid M32/live-inner candidate is implemented and rejected after fixed64 drift and a 265.9 tok/s warm 128 screen. A future retry needs genuine indirect occupied-tile dispatch and a new numerical qualification; keep the <=2-row column path separate because of reduction order.
 3. Final-row pruning remains `GIGA_FINAL_MOE=last-row` for diagnosis only; severe warm tails and mean regressions block promotion despite exact tested output/state.
 4. Broader GDN projection/prologue fusion and causal-convolution prefetch are later, independent experiments. Preserve GigaChat's BF16 beta, FP32 Q/K/decay/state, and exact fallback.
+
+## 12. Opt-in inventory and combined 128-token promotion
+
+All existing experimental paths were audited before combining them. “Excluded” does not imply a newly repeated failure; it records the controlling earlier evidence.
+
+| Candidate | Scope and controlling evidence | Combined test decision |
+|---|---|---|
+| `GIGA_MOE_Q8_OFFSETS=down` | Exact stock parity; inconsistent alone at 128 | Included at 128; promoted only at 1,024 slots in combination |
+| `GIGA_MOE_INVERSE=scatter` | Exact; neutral at 512/2K, regressive at 1K | Included at 128; promoted only at 1,024 routes in combination |
+| `GIGA_GDN_PREPARE=fused` | Exact; neutral warm, inconsistent cold alone | Included at every size; promoted only for 128-token chunks in combination |
+| `GIGA_MOE_Q8_SWIGLU=fused` | Exact custom-kernel policy; mixed 512 result, 1K no-win | Included at 512; combination regressed |
+| `GIGA_MOE_Q8_SWIGLU=whole` | Exact tested hashes; severe occupancy loss | Excluded |
+| `GIGA_PREFILL_ASYNC=on` | Bitwise state/output; neutral warm and regressive cold | Included at 2K, the only multi-chunk core size; combination regressed |
+| `GIGA_GDN_PREFILL=chunked` | Warm 1K/2K gain, but fixed64 drift and cold non-recurrence | Not promotion-eligible; excluded |
+| `GIGA_FINAL_MOE=last-row` | Bounded hidden drift and recurrent warm tails | Excluded |
+| `GIGA_MOE_Q8_LIVE=on` | Fixed64 drift and 265.9 tok/s at 128 | Excluded |
+| `GIGA_DENSE_Q8=tiled` | Exact tested hashes but all-shape dense regressions | Excluded |
+| `GIGA_MLA_SDPA=fast` | Fixed64 drift; no qualified timing | Excluded |
+| `GIGA_MOE_DECODE=compiled|packed` | Exact decode hashes but warm/cold regressions | Decode-only; not combined with prefill |
+| `GIGA_MOE_DECODE=occupancy` | Decode regression and fixed64 drift | Decode-only and numerically ineligible |
+| `GIGA_GDN_RECURRENT=fused` | Decode-only diagnostic | Not a prefill candidate |
+| `GIGA_BATCH_SACRIFICIAL_DECODE=on` | Extra diagnostic work; no net speedup | Not an optimization candidate |
+| Preallocated MLA/DSA caches | Removed after cold decode regression | No source available to combine |
+| BM=8 small-M and NAX tiles | Removed after numerical/instability failures | No source available to combine |
+
+Fallback-only switches (`GIGA_MOE_Q8=mlx`, `GIGA_MOE_PREFILL=unsorted`, `GIGA_MOE_Q8_PAIR=separate`, `GIGA_GDN_CONV=legacy`, and eager decode) are controls, not disabled performance candidates. Route statistics are instrumentation.
+
+The exact 128 combination of offset-down + fused prepare + scatter passes two warm ABBA rounds and two cold ABBA rounds, improving warm mean throughput from 330.4 to 340.1 tok/s and cold from 31.3 to 31.9 tok/s. It is the default only at the corresponding 128-token shapes, with independent `stock`/`unfused`/`argsort` fallbacks. The 512, 1K, and 2K combinations are not promoted. Full raw conditions and distributions are in `docs/BENCHMARKS.md`.
 
 ## Memory-residency guidance
 
@@ -281,7 +309,7 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 
 ## Suggested execution order
 
-1. Add allocation/command/memory tracing; inverse-permutation scatter is already available as an unpromoted opt-in.
+1. Add allocation/command/memory tracing; inverse-permutation scatter is promoted only at 128 tokens and remains a forced diagnostic elsewhere.
 2. Implement preallocated MLA/DSA caches.
 3. Optimize GDN decode convolution and QKVZ layout; the full compiled M=1 MoE block is already an unpromoted opt-in.
 4. Port non-NAX C=8 GDN prefill behind an opt-in.

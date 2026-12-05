@@ -15,11 +15,11 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation: clean, pushed `b1f9d10`, with vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. Decode and longer prompts retain the original convolution. Warm rows use two independent identical-default ABBA rounds at each size: four fresh processes per round, seven recorded samples per process, and 40 warm measurements after retaining but excluding the first two lead-in records from warm summaries. No severe warm tail recurred. Cold rows retain the earlier four fresh-process controls per 128/512/1K size and the 2K cold control. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally combines expert-offset down projection, fused GDN preparation, and inverse-route scatter. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with two warmups and five samples in each of four processes per arm, plus four cold processes per arm. Other warm rows retain 40 measurements from two identical-default ABBA rounds after two lead-ins per process; other cold rows retain their earlier controls. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.39 | 331.7 | 0.39 | 3.90 | 32.8 | 3.90 |
+| 128 | 0.38 | 340.1 | 0.38 | 4.02 | 31.9 | 4.02 |
 | 512 | 0.94 | 544.6 | 0.94 | 4.46 | 114.8 | 4.46 |
 | 1024 | 1.84 | 556.8 | 1.84 | 4.87 | 210.5 | 4.87 |
 | 2048 | 3.92 | 522.2 | 3.92 | 9.97 | 205.5 | 9.97 |
@@ -35,9 +35,9 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-Current warm TTFT ranges are 0.38–0.41 s at 128, 0.93–1.00 s at 512, 1.73–2.03 s at 1K, and 3.79–4.13 s at 2K, with warm CVs of 1.4%/2.1%/4.5%/2.7%. Median TTFT is 0.38/0.93/1.81/3.87 s. Lead-in TTFT ranges remain visible in raw reports: 1.58–4.20, 2.09–4.61, 2.45–4.82, and 4.49–9.37 s. The earlier 20/25-sample warm distributions and their retained outliers remain historical evidence below; they are not mixed into the new 40-sample means. Cold ranges and outputs are unchanged. Raw process conditions and reports are under `target/outliers-b1f9d10/`.
+Current warm TTFT ranges are 0.37–0.41 s at 128, 0.93–1.00 s at 512, 1.73–2.03 s at 1K, and 3.79–4.13 s at 2K, with warm CVs of 2.1%/2.1%/4.5%/2.7%. Median TTFT is 0.37/0.93/1.81/3.87 s. The new 128 cold range is 3.86–4.17 s. Historical lead-in ranges and earlier distributions remain visible in the old reports and are not mixed into current means. Raw 128 reports are under `target/candidate-combinations-88ef3fb/`; other raw process conditions and reports are under `target/outliers-b1f9d10/`.
 
-Two independent rounds therefore establish **non-recurrence of severe warm tails in the current single-prompt default**, not a permanent fix. All output hashes match. Explicit-default and unset-default process means differ by no more than 1.0% across the four shapes. Because no severe warm tail exceeded 1.25x its shape median in either round, the pre-registered kernel-bisection trigger was not reached and no code-path cause is claimed. No previously rejected variant became numerically or statistically eligible for promotion.
+Two independent rounds establish **non-recurrence of severe warm tails in the current single-prompt default**, not a permanent fix. All output hashes match. No severe warm tail exceeded 1.25x its shape median in either round. Only the exact 128-token combination became eligible for promotion; other rejected variants and sizes remain unchanged.
 
 ## December 2026 128-token research controls
 
@@ -48,6 +48,37 @@ The same source provides a dense Q8 microbenchmark at `(N=768,K=2560)`, with nin
 ## BM=8 small-M grouped-Q8 rejection
 
 A stock-derived BM=8/BN=32/BK=32 prototype used two simdgroups, sorted expert-run tiles, BF16 inputs/scales/biases, and FP32 accumulation. Sorted RHS/down arithmetic passed bitwise probes for K fragments, quantization groups, zero-length experts, expert-straddling tiles, skewed routes, occupancy boundaries, and repeated launches. Gate/up could not be made stock-compatible: with `lhs_indices`, MLX selects generic gathered QMM rather than `gather_qmm_rhs`, with different tile geometry and M=1 per gathered slot. A 47-row reversed-gather case produced `-18.75` versus stock `-18.5` at element 1. The one-active-row variant also failed. Assertions were not relaxed, no real-model or performance run was attempted, and the implementation was removed. This is a numerical rejection, not a no-gain benchmark. The remaining BM=8 source is not present in the repository.
+
+## Combined exact-output candidate evaluation
+
+A working tree based on `88ef3fb` tested compatible combinations rather than assuming individually rejected paths compose into a win. The combinations were:
+
+- 128: expert-offset down + fused GDN prepare + inverse-route scatter.
+- 512: fused gate/up/SwiGLU + fused GDN prepare + scatter.
+- 1024: fused GDN prepare + scatter. Async is identical-path for one chunk.
+- 2048: bounded async + fused GDN prepare + scatter.
+
+Candidates with fixed64 drift, known severe regressions, decode-only scope, or removed source were excluded. The complete inventory and reasons are in `docs/RESEARCH.md` section 12. Initial screens used one fresh process per arm, two warmups, five samples, seed-zero IDs, one output token, EOS disabled, and speculation off. All candidate/control output hashes matched the established values.
+
+| Prompt tokens | Control mean/median tok/s | Combined mean/median tok/s | Decision |
+|---|---:|---:|---|
+| 128 | 314.6 / 332.9 | 342.2 / 342.3 | Full ABBA qualification |
+| 512 | 537.8 / 545.4 | 535.8 / 540.8 | Reject: mean and median regress |
+| 1024 | 501.6 / 510.7 | 503.4 / 503.6 | Reject: median regresses; mean difference is noise |
+| 2048 | 510.7 / 506.5 | 411.7 / 442.4 | Reject: severe combined regression |
+
+The 128 full campaign used two fresh-process ABBA rounds, two warmups, five samples, and 20 measured samples per arm. Candidate process means are 337.7/341.7/340.0/340.9 tok/s, all above the 329.2–332.0 tok/s control process range. No severe warm tail recurred.
+
+| 128 warm metric | Control | Combined |
+|---|---:|---:|
+| TTFT mean/median/range, s | 0.39 / 0.38 / 0.38–0.41 | 0.38 / 0.37 / 0.37–0.41 |
+| Prefill mean/median/range, tok/s | 330.4 / 332.9 / 313.1–333.7 | 340.1 / 342.8 / 315.7–343.4 |
+| Round-trip mean, s | 0.39 | 0.38 |
+| Peak MLX memory, GiB | 37.52 | 37.52 |
+
+This is a **2.9% mean throughput improvement**, with every paired process improving and matching output hashes. Four fresh cold processes per arm in two ABBA rounds also both favor the candidate: cold prefill means are **31.3 control and 31.9 combined tok/s**, with TTFT means **4.09/4.02 s**, ranges **4.02–4.26/3.86–4.17 s**, and unchanged hashes.
+
+The combination is therefore promoted only for 128-token chunks: 1,024-slot expert-offset down, 128-token fused GDN prepare, and 1,024-route scatter. `GIGA_MOE_Q8_OFFSETS=stock`, `GIGA_GDN_PREPARE=unfused`, and `GIGA_MOE_INVERSE=argsort` provide independent fallbacks. Other prompt sizes retain their previous defaults. Raw reports are under `target/candidate-combinations-88ef3fb/`.
 
 ## Expert-offset small-M isolated probe
 
@@ -75,7 +106,7 @@ Two fresh-process warm ABBA rounds used two warmups and five samples per process
 
 Three good candidate process means are 340.7/338.6/339.7 tok/s, but the fourth is 131.0 tok/s and decays from a 6.26 s maximum to 0.38 s over five samples. All are retained. The favorable median cannot hide the mean regression.
 
-A second two-round campaign increased both arms to seven warmups. No severe tail recurred; default/candidate pooled TTFT means are 0.39/0.38 s and throughput means are 332.5/335.5 tok/s, with candidate median 340.8 versus 333.2 tok/s. However, one candidate process still regresses to 321.4 tok/s against its 330.7 tok/s paired default, while the other round improves. This is only a 0.9% pooled mean gain without consistent paired-process no-regression. The exact scheduler remains unpromoted; no default, README core value, or target changes. Raw reports are under `target/research-qwen4-scheduling/`.
+A second two-round campaign increased both arms to seven warmups. No severe tail recurred; default/candidate pooled TTFT means are 0.39/0.38 s and throughput means are 332.5/335.5 tok/s, with candidate median 340.8 versus 333.2 tok/s. However, one candidate process still regresses to 321.4 tok/s against its 330.7 tok/s paired default, while the other round improves. This is only a 0.9% pooled mean gain without consistent paired-process no-regression. The scheduler alone remains unpromoted. Its later exact combination with fused prepare and scatter passes repeated warm/cold qualification and is promoted only at 128 tokens; see `Combined exact-output candidate evaluation`. Raw reports are under `target/research-qwen4-scheduling/`.
 
 ## M32 live-inner-row rejection
 
@@ -83,7 +114,7 @@ A second two-round campaign increased both arms to seven warmups. No severe tail
 
 Synthetic mixed/repeated/empty-expert routes cover 1/2/7/8/9/15/16/17/31/32/33/65/130 slots, reversed gather indices, and both real projection shapes. The candidate matches the original custom BM32/BK64 kernel bitwise at every case. This is not stock-MLX bitwise parity. Russian seven-token IDs and deterministic 128 hash `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61` match, but fixed64 changes to `2ef4af747dee9b74c6b40fcc78b44cf8d3a7c4bbdcd4019eb6a21bce8fbd9b73`, so the path fails the real numerical gate.
 
-A warm 128 screen with two warmups and five samples retains TTFT mean/median/range of **0.48/0.48/0.47–0.50 s** and **265.9/268.5/255.0–272.6 tok/s**, versus the 331.7 tok/s core default. Peak memory is 37.52 GiB. Full ABBA is not justified after both numerical rejection and a clear screening regression. The candidate remains opt-in with no performance claim. Raw reports are under `target/research-qwen4-scheduling/`.
+A warm 128 screen with two warmups and five samples retains TTFT mean/median/range of **0.48/0.48/0.47–0.50 s** and **265.9/268.5/255.0–272.6 tok/s**, versus the then-current 331.7 tok/s core default. Peak memory is 37.52 GiB. Full ABBA is not justified after both numerical rejection and a clear screening regression. The candidate remains opt-in with no performance claim. Raw reports are under `target/research-qwen4-scheduling/`.
 
 ## Final-layer MoE row-pruning rejection
 
@@ -352,7 +383,7 @@ Warm decode regresses by 1.9% and round-trip output throughput by 1.8%. The two 
 
 ## Inverse-permutation scatter experiment
 
-A working tree based on clean, pushed `ea52d76` adds an exact one-thread-per-slot Metal scatter for sorted MoE prefill: `restore[order[j]] = j`. `GIGA_MOE_INVERSE=scatter` selects it; an unset or other value retains the second `argsort` as the default. The restore remains `u32`, and unsorted, legacy, decode, and speculative fallbacks are unchanged.
+A working tree based on clean, pushed `ea52d76` adds an exact one-thread-per-slot Metal scatter for sorted MoE prefill: `restore[order[j]] = j`. In that historical campaign, `GIGA_MOE_INVERSE=scatter` selected it and unset retained the second `argsort`. The current shape-gated default is documented in the combined-candidate section. The restore remains `u32`, and unsorted, legacy, decode, and speculative fallbacks are unchanged.
 
 Unit tests compare scatter exactly with the former second `argsort` for balanced, skewed, repeated-expert, and all-one-expert routes. Sorted expert outputs restored through scatter are bit-identical to the unsorted path for all four patterns. Forced scatter retained the real seven-token acceptance IDs `[9375,10383,2356,3712,783,21900,16]`, fixed64 SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`, and every established 512/1024/2048 one-token hash below.
 

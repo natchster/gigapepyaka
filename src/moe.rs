@@ -356,8 +356,9 @@ impl GroupedLinear {
         } else if sorted && tiled_q8_enabled() && live_q8_enabled() {
             self.gather_tiled_live(x, ids, lhs_indices)
         } else if sorted
+            && tiled_q8_enabled()
             && lhs_indices.is_none()
-            && offset_down_enabled()
+            && offset_down_enabled(ids.shape()[0])
             && ids.shape()[0] >= self.weight.shape()[0] * 4
             && ids.shape()[0] < self.weight.shape()[0] * 8
         {
@@ -1821,9 +1822,14 @@ fn live_q8_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_LIVE").as_deref() == Ok("on"))
 }
 
-fn offset_down_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("down"))
+fn offset_down_enabled(rows: i32) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *MODE.get_or_init(|| match std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() {
+        Ok("down") => Some(true),
+        Ok("stock") => Some(false),
+        _ => None,
+    });
+    forced.unwrap_or(rows == 1024)
 }
 
 fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
@@ -2121,10 +2127,13 @@ impl GroupedExperts {
 }
 
 fn inverse_permutation(order: &Array) -> Result<Array> {
-    static SCATTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let scatter =
-        *SCATTER.get_or_init(|| std::env::var("GIGA_MOE_INVERSE").as_deref() == Ok("scatter"));
-    if scatter {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_INVERSE").as_deref() {
+        Ok("scatter") => Some(true),
+        Ok("argsort") => Some(false),
+        _ => None,
+    });
+    if forced.unwrap_or(order.shape()[0] == 1024) {
         inverse_permutation_scatter(order)
     } else {
         ops::argsort_axis(order, 0)
@@ -3743,6 +3752,14 @@ mod tests {
             .collect::<Vec<_>>();
         let chunk = bf16_array(&values, &[3, 64]);
         assert_chunk_route_matches_single(&grouped.router, &chunk);
+    }
+
+    #[test]
+    fn promoted_128_chunk_dispatch_does_not_change_other_moe_sizes() {
+        assert!(offset_down_enabled(1024));
+        for rows in [8, 512, 1016, 1032, 4096, 8192] {
+            assert!(!offset_down_enabled(rows), "rows={rows}");
+        }
     }
 
     #[test]

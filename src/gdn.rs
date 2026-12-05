@@ -355,7 +355,7 @@ impl GatedDeltaNet {
         };
         let use_fused_prologue = mode != PrefillMode::Chunked
             && self.shape == GatedDeltaNetShape::GIGACHAT4
-            && fused_prefill_prologue_enabled();
+            && fused_prefill_prologue_enabled(tokens as usize);
         let (prepared, q, k, v, b, a) = if use_fused_prologue {
             let (b, a) = project_ba()?;
             let prepared =
@@ -680,9 +680,14 @@ fn decay_factor(a: &Array, a_log: &Array, dt_bias: &Array) -> Result<Array> {
     decay_log_factor(a, a_log, dt_bias)?.exp()
 }
 
-fn fused_prefill_prologue_enabled() -> bool {
-    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FUSED.get_or_init(|| std::env::var("GIGA_GDN_PREPARE").as_deref() == Ok("fused"))
+fn fused_prefill_prologue_enabled(tokens: usize) -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_GDN_PREPARE").as_deref() {
+        Ok("fused") => Some(true),
+        Ok("unfused") => Some(false),
+        _ => None,
+    });
+    forced.unwrap_or(tokens == 128)
 }
 
 struct FusedPrefillPrologue {
@@ -1670,6 +1675,14 @@ mod tests {
             next.to_vec_cast::<f32>().unwrap(),
             [5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
         );
+    }
+
+    #[test]
+    fn fused_prepare_default_is_limited_to_128_token_chunks() {
+        assert!(fused_prefill_prologue_enabled(128));
+        for tokens in [1, 19, 64, 127, 129, 512, 1024, 2048] {
+            assert!(!fused_prefill_prologue_enabled(tokens), "tokens={tokens}");
+        }
     }
 
     #[test]
