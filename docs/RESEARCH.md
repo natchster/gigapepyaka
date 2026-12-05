@@ -210,6 +210,53 @@ Only 3,694 expert-layer banks are selected, versus 5,952 in the full-bank upper 
 3. GDN normalization/decay preparation is implemented behind `GIGA_GDN_PREPARE=fused`. It passes exact output/state checks, but warm ABBA changes by −0.005% and cold effects are inconsistent. It remains unpromoted because its smaller phase contribution does not overcome dominant MoE cost. Factored GatedNorm and C=64 recurrence are independent higher-risk work, not combined with BM=8.
 4. Reject any claim based solely on dense small-M Q8, M5/NAX results, cold first-touch, or an isolated microkernel. Stock MLX already beats the existing direct dense custom tiles at the tested small shapes.
 
+## 11. Qwen4, Splash, and GigaChat refresh (2026-12-05)
+
+### New GigaChat evidence
+
+The official 37B FP8 repository advanced from `af4aac63c24348e7bcfce5c3b8fd57824364fb65` to [`1b4ca599016ae8171b67e288811146219c93eea7`](https://huggingface.co/ai-sage/GigaChat4-37B-A4B/commit/1b4ca599016ae8171b67e288811146219c93eea7) on 2026-12-02. Only license text changed; weights, configuration, chat template, and inference code did not. The new Noncommercial License 1.0 allows noncommercial use by individuals and organizations, while still prohibiting commercial use and commercially generated outputs. The local Q8 checkpoint remains pinned separately; read the license supplied with the actual checkpoint. BF16/GGUF official repositories have corresponding license-only revisions. The 708B model remains at `4606462222c96128c055763cebb5285a99c8f0e2`, and the technical-report repository remains at `81b0dd849dcbbd4c2f909214386c7e5e90680327`.
+
+SGLang GigaChat files did not change through `3571abd8b2465977759348b441e0fcc896209b06`. Its new [causal-convolution prefetch](https://github.com/sgl-project/sglang/pull/54463) uses an eight-token register ring and T=16 blocks, with bitwise BF16 output/state checks. It improved one large SM107 microkernel but regressed tiny 1–4-token cases and produced only 0.990–0.994 end-to-end TTFT ratios for another model. This justifies a later Metal prefetch experiment, not a claimed GigaChat/M4 gain. [DSA ShardQ](https://github.com/sgl-project/sglang/pull/53167) starts at 2048 rows and regresses at 512, so it is not a 128-token candidate.
+
+[MLX PR #4922](https://github.com/ml-explore/mlx/pull/4922) adds accepted-prefix GDN state outputs useful for transactional DFlash verification, but requires a newer backend and has no short-prefill benefit. The unmerged [oMLX GigaChat DFlash PR #5917](https://github.com/jundot/omlx/pull/5917) reports 1.32×/1.43× M5 Max decode gains without raw throughput or exact full-output comparisons; “128” is a decode fixture, not prompt prefill. M5-only INT8-activation Q8 gather in [oMLX PR #5945](https://github.com/jundot/omlx/pull/5945) explicitly excludes M1–M4 and short verification. No reproducible 37B/708B 128-token prefill result was found.
+
+### Qwen4 native architecture and measured scope
+
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) is a real 2026-12 release, not a Qwen3.5 alias. It has 40 layers in ten 3×GDN+1×QSA groups, 256 routed experts with top-8 plus shared, intermediate width 512, hidden width 2048, and the same GDN head geometry as GigaChat. It also has hyper-connections, a 20.48B-parameter n-gram table, and MTP; those have no direct GigaChat equivalent. QSA block attention is not drop-in MLA/DSA.
+
+Day-0 Apple support is in [mlx-vlm PR #2897](https://github.com/Blaizzy/mlx-vlm/pull/2897), with [oMLX 0.8.5](https://github.com/jundot/omlx/releases/tag/v0.8.5) providing the optimized runtime. Its fused GDN prework and grouped expert scheduling are relevant; QSA direct-index kernels, hyper-connection fusion, PLE offload, and MTP are not 128-token GigaChat remedies. Public M4 Pro Qwen4 results use oQ3e/oQ4e with MTP and sometimes 48 GB/offload, so they are not a new Q8 ordinary-decode parity target.
+
+### Splash mechanisms and local mapping
+
+Splash [`847c53d85470b526ad7cd7e7893ea25e27c69c4c`](https://github.com/incoai/splash/commit/847c53d85470b526ad7cd7e7893ea25e27c69c4c) supports Qwen4 through its Qwen4Exp path. Its [Qwen4 PR #951](https://github.com/incoai/splash/pull/951) reuses existing templated Metal kernels rather than adding a Qwen4-specific engine. Published M5 Pro throughput includes DFlash and newer hardware and is not M4 Pro evidence.
+
+The transferable short-prefill mechanisms are:
+
+1. M32 outer expert tiles with live M8/M16/M32 inner products and indirect dispatch over occupied tiles only. This differs from the rejected BM=8 outer-tile and rejected small-M BM32/64 variants. The actual 128 route log has 1,409 banks with 1–2 rows, 1,392 with 3–8, 450 with 9–16, 251 with 17–32, and 192 with at least 33. Stock BM16 needs 4,604 tiles at 43.1% aggregate useful rows. M32 outer tiles need 3,989 tiles (13.4% fewer weight-streaming tiles); live inner rows reach 62.7% useful occupancy. A separate <=2-row column path would reach 77.1%, but changes reduction order and must remain a separate numerical arm.
+2. Final-layer read-row pruning, reported at 1–2.3% prefill in Splash's history. GigaChat computes all final-layer MoE rows before selecting the last hidden row. Pruning 127 of 128 rows in one of 31 MoE layers represents about 10.4 ms of the 324.60 ms instrumented feedforward budget. The local opt-in implementation preserves tested state and real output hashes but has bounded final-hidden drift (0.0625 absolute at 128) and fails warm outlier-inclusive performance qualification; see `docs/BENCHMARKS.md`.
+3. Full packed QKVZ+BA GDN projection and broader prologue/output fusion. These extend, rather than repeat, the neutral mixed-Z and fused-prepare probes. They are secondary because GDN is 83.70 ms versus 324.60 ms feedforward in the instrumented 128 profile.
+4. Startup pipeline/shape warmup can move first-use work before readiness, but does not reduce warm execution or eliminate the physical first-touch cost.
+
+Do not revive stock gate/up packing, whole-expert fusion, INT8 activation on Apple9, SSD streaming, sparse long-context attention, or speculation from this evidence. Splash keeps gate/up and down separate on the initial live-tile path, which avoids confounding scheduling with fusion.
+
+### Exact isolated expert-offset result
+
+MLX [PR #4572](https://github.com/ml-explore/mlx/pull/4572), included in 0.32.3+, assigns sorted BM16 row tiles by expert offsets. The custom large-prefill path already has expert ranges, but the 128-token stock path does not. An isolated probe compared the pinned 0.32.2 control with the previously built 0.32.4 backend at E=192, 1,024 sorted slots, group 64 Q8, and the first real 128 route histogram. It used `(N=768,K=2560)` with reversed gather indices and `(N=2560,K=768)` without gather, five warmups and 20 samples in each of four ABBA processes per backend. Output FNV-1a hashes matched exactly at both shapes and all values were finite.
+
+| Projection | MLX 0.32.2, ms | MLX 0.32.4, ms | Change |
+|---|---:|---:|---:|
+| Gate/up `(768,2560)` | 3.67 mean; 3.65 median | 3.63 mean; 3.61 median | 1.0% less time |
+| Down `(2560,768)` | 3.02 mean; 3.00 median | 2.46 mean; 2.43 median | 18.5% less time |
+
+The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result, not an end-to-end claim or permission to upgrade the numerically rejected whole backend. It justifies a down-only exact stock-derived scheduler port; gate/up remains stock. Raw reports are under `target/research-qwen4-scheduling/`.
+
+### Updated experiment order
+
+1. Port expert-offset BM16 scheduling to the down-only stock-compatible kernel, behind an explicit opt-in. Require bitwise stock output at real shapes, exact real hashes, and repeated end-to-end ABBA; do not combine it with live-row or fusion changes.
+2. If that succeeds, evaluate M32 outer tiles with live M8/M16/M32 inner products and indirect live-tile dispatch as a separate gate/up/down candidate. Keep the <=2-row column path separate because of reduction order.
+3. Final-row pruning remains `GIGA_FINAL_MOE=last-row` for diagnosis only; severe warm tails and mean regressions block promotion despite exact tested output/state.
+4. Broader GDN projection/prologue fusion and causal-convolution prefetch are later, independent experiments. Preserve GigaChat's BF16 beta, FP32 Q/K/decay/state, and exact fallback.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.

@@ -49,6 +49,32 @@ The same source provides a dense Q8 microbenchmark at `(N=768,K=2560)`, with nin
 
 A stock-derived BM=8/BN=32/BK=32 prototype used two simdgroups, sorted expert-run tiles, BF16 inputs/scales/biases, and FP32 accumulation. Sorted RHS/down arithmetic passed bitwise probes for K fragments, quantization groups, zero-length experts, expert-straddling tiles, skewed routes, occupancy boundaries, and repeated launches. Gate/up could not be made stock-compatible: with `lhs_indices`, MLX selects generic gathered QMM rather than `gather_qmm_rhs`, with different tile geometry and M=1 per gathered slot. A 47-row reversed-gather case produced `-18.75` versus stock `-18.5` at element 1. The one-active-row variant also failed. Assertions were not relaxed, no real-model or performance run was attempted, and the implementation was removed. This is a numerical rejection, not a no-gain benchmark. The remaining BM=8 source is not present in the repository.
 
+## Expert-offset small-M isolated probe
+
+A 2026-12-05 probe evaluated the expert-offset scheduler from [MLX PR #4572](https://github.com/ml-explore/mlx/pull/4572) without changing the production backend. The control was the pinned MLX 0.32.2; the candidate was the existing MLX 0.32.4 build at native `36969c094354086e15d2a327a9c50feb20b9cf11`. Both used E=192, affine Q8/group 64, 1,024 sorted slots, and the first real MoE layer's 128-token seed-zero histogram, including empty experts and a 41-row maximum. Gate/up used `(N=768,K=2560)` with reversed `lhs_indices`; down used `(N=2560,K=768)` without gather. Each of four fresh ABBA processes per backend ran five warmups and 20 measured calls per shape. All 80 outputs per backend/shape were finite and their FNV-1a hashes matched across backends: `baefbb7c42e32325` gate/up and `1aa015b9a16f2325` down.
+
+| Projection | MLX 0.32.2 mean/median, ms | MLX 0.32.4 mean/median, ms | Range, control/candidate, ms |
+|---|---:|---:|---:|
+| Gate/up | 3.67 / 3.65 | 3.63 / 3.61 | 3.56–3.81 / 3.52–3.78 |
+| Down | 3.02 / 3.00 | 2.46 / 2.43 | 2.89–3.28 / 2.35–2.72 |
+
+The combined two-gate/up-plus-down time falls 6.1%, primarily from down. This is exact isolated evidence that justifies a down-only scheduler port, not a whole-backend upgrade or an end-to-end performance claim. The 0.32.4 full-model numerical rejection remains controlling. Raw JSONL is under `target/research-qwen4-scheduling/`.
+
+## Final-layer MoE row-pruning rejection
+
+The opt-in `GIGA_FINAL_MOE=last-row` path preserves every final-layer attention/state update and computes only the final row of the last layer's MoE and following residual/norm. It runs only for ordinary single-request prefill's final chunk; batch and NextN/DFlash paths remain unchanged. Unset or other values preserve the default. This follows Splash's read-row pruning mechanism, with no assumption that its other-model gain transfers.
+
+A real 128-token test bounds pruned final-hidden drift to **0.0625 absolute and 0.016 scaled by `1 + |expected|`**, with equal greedy logits selection and bitwise position/GDN/MLA state. The hidden row itself is **not bitwise-equal** because reducing M=128 to M=1 changes MLX kernel selection and reduction geometry. The Russian acceptance IDs remain `[9375,10383,2356,3712,783,21900,16]`; fixed64 retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`; deterministic 128 retains `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61`. These fixtures pass only the documented bounded-drift/output/state policy, not exact hidden equivalence.
+
+Warm timing used two fresh-process ABBA rounds at 128 seed-zero tokens, one output token, EOS disabled, two warmups, five samples, and 20 measured samples per arm. All outliers are retained. Throughput means are arithmetic means of per-sample rates. Peak MLX memory is 37.52 GiB in both arms at displayed precision.
+
+| Arm | TTFT mean/median/range, s | Prefill mean/median/range, tok/s |
+|---|---:|---:|
+| Default | 0.39 / 0.38 / 0.38–0.46 | 327.8 / 333.3 / 281.0–334.4 |
+| Final-row | 1.05 / 0.38 / 0.37–6.30 | 268.5 / 332.9 / 20.3–341.5 |
+
+Three of four candidate processes contain severe warm tails: maxima are 1.36, 6.30, and 4.99 s. Every candidate process's outlier-inclusive mean throughput is lower than its paired default mean, despite favorable medians in two processes. This fails both recurrence and no-mean-regression rules. No cold promotion campaign or other-shape claim is made after the warm rejection. The path remains an unpromoted diagnostic; default behavior, README core values, and targets are unchanged. Raw reports are under `target/research-qwen4-scheduling/`.
+
 ## Bounded asynchronous multi-chunk prefill experiment
 
 A working tree based on clean, pushed `2750304` implements bounded asynchronous ordinary prefill behind `GIGA_PREFILL_ASYNC=on`. Unset, `off`, and other values retain synchronous execution. For each nonfinal chunk, the engine clones the hidden/state boundary arrays and schedules them with `async_eval`. It constructs only the next chunk before synchronously draining that boundary, so at most one chunk is outstanding and retained lazy graphs do not grow with prompt length. The final boundary is synchronized before output-logit construction and candidate readback. If construction of a later chunk fails, the outstanding prefix is drained before the original error is returned. Single-chunk and NextN/DFlash prefill retain the synchronous path.

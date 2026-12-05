@@ -92,6 +92,16 @@ impl DecoderLayer {
         state: &mut LayerState,
         prompt_tokens: usize,
     ) -> Result<Array> {
+        self.forward_chunk_impl(x, state, prompt_tokens, false)
+    }
+
+    fn forward_chunk_impl(
+        &self,
+        x: &Array,
+        state: &mut LayerState,
+        prompt_tokens: usize,
+        final_moe_row_only: bool,
+    ) -> Result<Array> {
         let normalized = self.input_layernorm.forward(x)?;
         let attention = match (&self.attention, state) {
             (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
@@ -104,6 +114,15 @@ impl DecoderLayer {
         };
         let x = x.add(self.post_self_attn_layernorm.forward(&attention)?)?;
         let normalized = self.post_attention_layernorm.forward(&x)?;
+        if final_moe_row_only {
+            let FeedForward::MoE(moe) = &self.feedforward else {
+                bail!("final-row pruning requires a MoE feedforward layer");
+            };
+            let last = normalized.shape()[0] - 1;
+            let feedforward = moe.forward_chunk(&normalized.try_index(last..)?)?;
+            let x = x.try_index(last..)?;
+            return Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?);
+        }
         let feedforward = match &self.feedforward {
             FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
             FeedForward::MoE(moe) => moe.forward_chunk(&normalized)?,
@@ -472,6 +491,7 @@ impl GigaChat4 {
         state: &mut GenerationState,
         capture_features: bool,
         prompt_tokens: usize,
+        allow_final_moe_row_pruning: bool,
     ) -> Result<(Array, Vec<Array>)> {
         if tokens.is_empty() {
             bail!("token chunk must contain at least one token ID");
@@ -485,8 +505,15 @@ impl GigaChat4 {
         let index = Array::from_slice(tokens, &[token_count]);
         let mut x = self.embeddings.take_axis(&index, 0)?;
         let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
+        let final_chunk = state.position + tokens.len() == prompt_tokens;
         for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
-            x = layer.forward_chunk(&x, layer_state, prompt_tokens)?;
+            let prune =
+                allow_final_moe_row_pruning && final_chunk && index + 1 == self.layers.len();
+            x = if prune {
+                layer.forward_chunk_impl(&x, layer_state, prompt_tokens, true)?
+            } else {
+                layer.forward_chunk(&x, layer_state, prompt_tokens)?
+            };
             if capture_features && DFLASH_TARGET_LAYERS.contains(&index) {
                 features.push(x.clone());
             }
@@ -575,6 +602,7 @@ impl GigaChat4 {
                 state,
                 capture_features,
                 prompt_ids.len(),
+                draft_state.is_none() && final_moe_row_pruning_enabled(),
             )?;
             evaluate_prefill_boundary(&hidden, state)?;
             match draft_state.as_deref_mut() {
@@ -619,6 +647,7 @@ impl GigaChat4 {
                 state,
                 false,
                 prompt_ids.len(),
+                final_moe_row_pruning_enabled(),
             ) {
                 Ok((hidden, _)) => hidden,
                 Err(error) => {
@@ -1151,6 +1180,11 @@ fn async_prefill_enabled() -> bool {
     std::env::var("GIGA_PREFILL_ASYNC").is_ok_and(|value| value.trim().eq_ignore_ascii_case("on"))
 }
 
+fn final_moe_row_pruning_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_FINAL_MOE").as_deref() == Ok("last-row"))
+}
+
 fn attention_kind_from(attention: &Attention) -> AttentionKind {
     match attention {
         Attention::GatedDeltaNet(_) => AttentionKind::GatedDeltaNet,
@@ -1481,6 +1515,124 @@ mod tests {
         }
         state.position = 7;
         assert_eq!(state.position(), 7);
+    }
+
+    fn compare_array_bits(label: &str, actual: &Array, expected: &Array) {
+        assert_eq!(actual.shape(), expected.shape(), "{label} shape");
+        assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
+        match actual.dtype() {
+            Dtype::Bfloat16 => assert_eq!(
+                actual.to_vec_exact::<bf16>().unwrap(),
+                expected.to_vec_exact::<bf16>().unwrap(),
+                "{label}"
+            ),
+            Dtype::Float32 => assert_eq!(
+                actual.to_vec_exact::<f32>().unwrap(),
+                expected.to_vec_exact::<f32>().unwrap(),
+                "{label}"
+            ),
+            Dtype::Uint32 => assert_eq!(
+                actual.to_vec_exact::<u32>().unwrap(),
+                expected.to_vec_exact::<u32>().unwrap(),
+                "{label}"
+            ),
+            dtype => panic!("unsupported test dtype {dtype:?} for {label}"),
+        }
+    }
+
+    fn compare_generation_states(actual: &GenerationState, expected: &GenerationState) {
+        assert_eq!(actual.position, expected.position);
+        for (layer, (actual, expected)) in actual.layers.iter().zip(&expected.layers).enumerate() {
+            match (actual, expected) {
+                (LayerState::GatedDeltaNet(actual), LayerState::GatedDeltaNet(expected)) => {
+                    compare_array_bits(
+                        &format!("GDN convolution layer {layer}"),
+                        &actual.convolution_history,
+                        &expected.convolution_history,
+                    );
+                    compare_array_bits(
+                        &format!("GDN recurrence layer {layer}"),
+                        &actual.recurrent_state,
+                        &expected.recurrent_state,
+                    );
+                }
+                (LayerState::Mla(actual), LayerState::Mla(expected)) => {
+                    for (name, actual, expected) in [
+                        ("keys", &actual.keys, &expected.keys),
+                        ("values", &actual.values, &expected.values),
+                        ("index keys", &actual.index_keys, &expected.index_keys),
+                    ] {
+                        compare_array_bits(&format!("MLA {name} layer {layer}"), actual, expected);
+                    }
+                    assert_eq!(actual.last_attention_mode, expected.last_attention_mode);
+                    match (
+                        &actual.last_selected_indices,
+                        &expected.last_selected_indices,
+                    ) {
+                        (Some(actual), Some(expected)) => compare_array_bits(
+                            &format!("MLA selection layer {layer}"),
+                            actual,
+                            expected,
+                        ),
+                        (None, None) => {}
+                        _ => panic!("MLA selection presence differs at layer {layer}"),
+                    }
+                }
+                _ => panic!("state kind differs at layer {layer}"),
+            }
+        }
+    }
+
+    fn compare_bf16_within(label: &str, actual: &Array, expected: &Array, max_abs: f32) {
+        assert_eq!(actual.shape(), expected.shape(), "{label} shape");
+        let actual = actual.to_vec_exact::<bf16>().unwrap();
+        let expected = expected.to_vec_exact::<bf16>().unwrap();
+        let mut observed_abs = 0.0_f32;
+        let mut observed_scaled = 0.0_f32;
+        for (actual, expected) in actual.iter().zip(&expected) {
+            let difference = (actual.to_f32() - expected.to_f32()).abs();
+            observed_abs = observed_abs.max(difference);
+            observed_scaled = observed_scaled.max(difference / (1.0 + expected.to_f32().abs()));
+        }
+        assert!(observed_abs <= max_abs, "{label}: {observed_abs} absolute");
+        eprintln!("{label}: max {observed_abs} absolute, {observed_scaled} scaled");
+    }
+
+    #[test]
+    fn real_final_moe_row_pruning_bounds_hidden_and_preserves_output_and_state() {
+        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
+        let root = std::env::var_os("GIGACHAT_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
+            });
+        let model = GigaChat4::load(&root).unwrap();
+        let tokens = crate::bench::deterministic_prompt(128, 0);
+        let mut expected_state = model.initial_state().unwrap();
+        let mut actual_state = model.initial_state().unwrap();
+        let (expected, expected_features) = model
+            .forward_hidden_chunk(&tokens, &mut expected_state, false, tokens.len(), false)
+            .unwrap();
+        let (actual, actual_features) = model
+            .forward_hidden_chunk(&tokens, &mut actual_state, false, tokens.len(), true)
+            .unwrap();
+        assert!(expected_features.is_empty() && actual_features.is_empty());
+        assert_eq!(actual.shape(), [1, HIDDEN_SIZE]);
+        compare_bf16_within(
+            "final hidden",
+            &actual,
+            &expected.try_index((127.., ..)).unwrap(),
+            0.0625,
+        );
+        let actual_logits = model.output_logits(&actual.try_index(0).unwrap()).unwrap();
+        let expected_logits = model
+            .output_logits(&expected.try_index(127).unwrap())
+            .unwrap();
+        assert_eq!(
+            greedy(&actual_logits).unwrap(),
+            greedy(&expected_logits).unwrap()
+        );
+        compare_generation_states(&actual_state, &expected_state);
     }
 
     #[test]
