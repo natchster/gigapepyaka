@@ -20,7 +20,7 @@ Current implementation uses vectorized BK=64, per-expert static 32/48/64-row gro
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
-| 512 | 0.83 | 620.1 | 0.82 | 4.29 | 119.6 | 4.29 |
+| 512 | 0.81 | 633.8 | 0.81 | 3.81 | 134.5 | 3.81 |
 | 1024 | 1.56 | 656.9 | 1.55 | 4.56 | 224.5 | 4.56 |
 | 2048 | 3.28 | 624.2 | 3.29 | 8.72 | 235.8 | 8.72 |
 
@@ -773,6 +773,14 @@ The single-chunk 1024 stock-RHS combination then passes its own two-round campai
 
 Raw reports are under `target/applerum-parity/gdn-*.json`.
 
+### Fused C=8 prologue experiment
+
+`GIGA_GDN_PREPARE=fused` can now feed C=8 directly: the existing fused prologue computes the same FP32 Q/K, FP32 log-decay without a final exponentiation, and BF16 beta. A focused 129-token test matches separate inputs and C=8 output/state bitwise; the existing wide-BF16 decay test still passes.
+
+Five-warmup/five-sample screens give 634.1/666.3/597.9 tok/s at 512/1024/2048, versus 620.1/656.9/624.2 for separate preparation. All deterministic hashes match. The 2K regression excludes global promotion. Two seven-warmup/five-sample ABBA rounds at 512 give **633.8/634.5 mean/median tok/s**, versus 591.1/623.0 for separate preparation; both rounds favor fusion, with the serial round-0 outlier retained. Warm TTFT mean/median is 0.81/0.81 s. Four cold processes per arm give 134.5/133.9 tok/s with equal 134.8 medians and 3.81/3.83 s TTFT means, so cold is neutral.
+
+At 1024 the pooled gain is only 0.3% (649.6 versus 647.4 tok/s), and round two regresses, so it is not promoted. The default therefore fuses C=8 preparation only for a single 512-token prompt; 2048 and single-chunk 1024 retain separate preparation. `GIGA_GDN_PREPARE=unfused` provides the exact fallback. Raw reports are `target/applerum-parity/fused-chunked-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
@@ -1092,7 +1100,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 620.1 | 656.9 | 624.2 |
+| This version warm prefill tok/s | 450.7 | 633.8 | 656.9 | 624.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 local prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 
@@ -1108,7 +1116,7 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.83 / 1.56 / 3.28 | 4.61 / 4.29 / 4.56 / 8.72 | 27.8 / 119.6 / 224.5 / 235.8 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.81 / 1.56 / 3.28 | 4.61 / 3.81 / 4.56 / 8.72 | 27.8 / 134.5 / 224.5 / 235.8 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 
 Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; Qwen4 ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Qwen4's first-token hash is `c9ef9bd66be720a334bfda5cb425f28b35f20c5c82cf95c86a41995bdaab34c9` at each size. Raw reports are under `target/comparison-cold/`.

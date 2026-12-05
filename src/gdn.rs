@@ -379,13 +379,18 @@ impl GatedDeltaNet {
                 .reshape(&[tokens, self.shape.num_value_heads])?;
             Ok((b, a))
         };
-        let use_fused_prologue = !chunked
-            && self.shape == GatedDeltaNetShape::GIGACHAT4
-            && fused_prefill_prologue_enabled(tokens as usize);
+        let use_fused_prologue = self.shape == GatedDeltaNetShape::GIGACHAT4
+            && fused_prefill_prologue_enabled(tokens as usize, prompt_tokens);
         let (prepared, q, k, v, b, a) = if use_fused_prologue {
             let (b, a) = project_ba()?;
-            let prepared =
-                fused_prefill_prologue(&conv, &a, &b, &self.weights.a_log, &self.weights.dt_bias)?;
+            let prepared = fused_prefill_prologue_impl(
+                &conv,
+                &a,
+                &b,
+                &self.weights.a_log,
+                &self.weights.dt_bias,
+                chunked,
+            )?;
             let (_, _, v) = split_conv()?;
             let q = prepared.q.clone();
             let k = prepared.k.clone();
@@ -399,16 +404,30 @@ impl GatedDeltaNet {
         };
 
         let (recurrent_state, out) = if chunked {
-            let log_decay = decay_log_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
-            chunked_recurrent_prefill(
-                &state.recurrent_state,
-                &q,
-                &k,
-                &v,
-                &b,
-                &log_decay,
-                &self.shape,
-            )?
+            match &prepared {
+                Some(prepared) => chunked_recurrent_prefill_with_beta(
+                    &state.recurrent_state,
+                    &q,
+                    &k,
+                    &v,
+                    &prepared.beta,
+                    &prepared.decay,
+                    &self.shape,
+                )?,
+                None => {
+                    let log_decay =
+                        decay_log_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?;
+                    chunked_recurrent_prefill(
+                        &state.recurrent_state,
+                        &q,
+                        &k,
+                        &v,
+                        &b,
+                        &log_decay,
+                        &self.shape,
+                    )?
+                }
+            }
         } else {
             let decay = match &prepared {
                 Some(prepared) => prepared.decay.clone(),
@@ -746,14 +765,18 @@ fn chunked_prefill_default(tokens: usize) -> bool {
     tokens >= 512
 }
 
-fn fused_prefill_prologue_enabled(tokens: usize) -> bool {
+fn fused_prefill_prologue_enabled(tokens: usize, prompt_tokens: usize) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_GDN_PREPARE").as_deref() {
         Ok("fused") => Some(true),
         Ok("unfused") => Some(false),
         _ => None,
     });
-    forced.unwrap_or((96..=176).contains(&tokens) || (256..=384).contains(&tokens))
+    forced.unwrap_or(
+        (96..=176).contains(&tokens)
+            || (256..=384).contains(&tokens)
+            || (tokens == 512 && prompt_tokens == 512),
+    )
 }
 
 struct FusedPrefillPrologue {
@@ -763,12 +786,24 @@ struct FusedPrefillPrologue {
     beta: Array,
 }
 
+#[cfg(test)]
 fn fused_prefill_prologue(
     conv: &Array,
     a: &Array,
     b: &Array,
     a_log: &Array,
     dt_bias: &Array,
+) -> Result<FusedPrefillPrologue> {
+    fused_prefill_prologue_impl(conv, a, b, a_log, dt_bias, false)
+}
+
+fn fused_prefill_prologue_impl(
+    conv: &Array,
+    a: &Array,
+    b: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    log_decay: bool,
 ) -> Result<FusedPrefillPrologue> {
     let tokens = conv.shape()[0];
     assert!(tokens > 0);
@@ -835,7 +870,8 @@ if (lane < Hv / Hk) {
         ? exp_value
         : exp_value * (metal::precise::log(exp_plus_one) / (exp_plus_one - 1.0f));
     float softplus = max_value + log1p_value;
-    decay[index] = metal::precise::exp(-(rate * softplus));
+    float log_decay = -(rate * softplus);
+    decay[index] = LOG_DECAY ? log_decay : metal::precise::exp(log_decay);
     bfloat x = b[index];
     bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
     beta[index] = x < 0 ? y : bfloat(1.0f) - y;
@@ -870,7 +906,10 @@ if (lane < Hv / Hk) {
             ],
             (32, 16, tokens),
             (32, 1, 1),
-            Default::default(),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![("LOG_DECAY".into(), TemplateArg::Bool(log_decay))],
+                ..Default::default()
+            },
         )?
     };
     let beta = outputs.remove(3);
@@ -1201,6 +1240,20 @@ fn chunked_recurrent_prefill(
     log_decay: &Array,
     shape: &GatedDeltaNetShape,
 ) -> Result<(Array, Array)> {
+    let beta = nn::sigmoid(b)?;
+    chunked_recurrent_prefill_with_beta(state, q, k, v, &beta, log_decay, shape)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunked_recurrent_prefill_with_beta(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    beta: &Array,
+    log_decay: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
     assert_eq!(*shape, GatedDeltaNetShape::GIGACHAT4);
     let tokens = q.shape()[0];
     assert!(tokens > 0);
@@ -1212,12 +1265,10 @@ fn chunked_recurrent_prefill(
     assert_eq!(k.dtype(), Dtype::Float32);
     assert_eq!(v.shape(), [tokens, 32 * 128]);
     assert_eq!(v.dtype(), Dtype::Bfloat16);
-    assert_eq!(b.shape(), [tokens, 32]);
-    assert_eq!(b.dtype(), Dtype::Bfloat16);
+    assert_eq!(beta.shape(), [tokens, 32]);
+    assert_eq!(beta.dtype(), Dtype::Bfloat16);
     assert_eq!(log_decay.shape(), [tokens, 32]);
     assert_eq!(log_decay.dtype(), Dtype::Float32);
-    let beta = nn::sigmoid(b)?;
-    assert_eq!(beta.dtype(), Dtype::Bfloat16);
     let kernel = MetalKernel::new(
         "giga_gdn_chunked_recurrent_prefill_c8",
         &["state_in", "q", "k", "v", "beta", "log_decay"],
@@ -1865,14 +1916,19 @@ mod tests {
     fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
         for tokens in 1..=512 {
             assert_eq!(
-                fused_prefill_prologue_enabled(tokens),
-                (96..=176).contains(&tokens) || (256..=384).contains(&tokens),
+                fused_prefill_prologue_enabled(tokens, tokens),
+                (96..=176).contains(&tokens) || (256..=384).contains(&tokens) || tokens == 512,
                 "tokens={tokens}"
             );
         }
         for tokens in [1024, 2048] {
-            assert!(!fused_prefill_prologue_enabled(tokens), "tokens={tokens}");
+            assert!(
+                !fused_prefill_prologue_enabled(tokens, tokens),
+                "tokens={tokens}"
+            );
         }
+        assert!(!fused_prefill_prologue_enabled(512, 2048));
+        assert!(!fused_prefill_prologue_enabled(1024, 2048));
     }
 
     #[test]
@@ -2852,6 +2908,51 @@ mod tests {
                 input.dt_bias.to_vec_cast::<f32>().unwrap()[index % 32],
             );
         }
+    }
+
+    #[test]
+    fn fused_chunked_prologue_matches_separate_inputs_and_recurrence_bitwise() {
+        let input = prologue_gigachat_prefill(129, "normal");
+        let expected = existing_prefill_prologue(&input);
+        let expected_log = decay_log_factor(&input.a, &input.a_log, &input.dt_bias).unwrap();
+        let actual = fused_prefill_prologue_impl(
+            &input.conv,
+            &input.a,
+            &input.b,
+            &input.a_log,
+            &input.dt_bias,
+            true,
+        )
+        .unwrap();
+        assert_exact_f32(&actual.q, &expected.q, "chunked Q");
+        assert_exact_f32(&actual.k, &expected.k, "chunked K");
+        assert_exact_f32(&actual.decay, &expected_log, "chunked log-decay");
+        assert_eq!(
+            actual.beta.to_vec_exact::<bf16>().unwrap(),
+            expected.beta.to_vec_exact::<bf16>().unwrap()
+        );
+        let v = input.conv.try_index((.., 4_096..)).unwrap();
+        let expected_recurrent = chunked_recurrent_prefill(
+            &input.initial,
+            &expected.q,
+            &expected.k,
+            &v,
+            &input.b,
+            &expected_log,
+            &GatedDeltaNetShape::GIGACHAT4,
+        )
+        .unwrap();
+        let actual_recurrent = chunked_recurrent_prefill_with_beta(
+            &input.initial,
+            &actual.q,
+            &actual.k,
+            &v,
+            &actual.beta,
+            &actual.decay,
+            &GatedDeltaNetShape::GIGACHAT4,
+        )
+        .unwrap();
+        assert_recurrent_exact(&actual_recurrent, &expected_recurrent, "chunked prologue");
     }
 
     #[test]
