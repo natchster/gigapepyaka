@@ -5,7 +5,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 ## Current implementation facts
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
-- At 128-token prefill, MoE gathers sorted activations once and routes all three expert projections through the exact expert-offset BM16 sorted-RHS implementation. `GIGA_MOE_Q8_GATHER=rhs` forces this layout elsewhere and `stock` restores the previous generic-LHS gate/up layout. `GIGA_MOE_Q8=mlx` only disables the custom tiled path and is not a general layout selector; the pre-`c23ba38` comparison retained generic-LHS gate/up, while the current 128 default selects sorted RHS independently.
+- At 128-token prefill, MoE gathers sorted activations once and routes all three expert projections through the exact expert-offset BM16 sorted-RHS implementation. At 512 tokens it instead uses stock MLX sorted-RHS projections after the same gather. `GIGA_MOE_Q8_GATHER=rhs` forces this layout elsewhere and `stock` restores the previous path. `GIGA_MOE_Q8=mlx` only disables the custom tiled path and is not a general layout selector; the pre-`c23ba38` comparison retained generic-LHS gate/up, while the current 128/512 defaults select sorted RHS independently.
 - MoE prefill uses exact one-thread-per-slot inverse-route scatter for 768–1,408 slots (96–176 tokens) and 2048–3072 slots (256–384 tokens) after combined warm/cold qualification. `GIGA_MOE_INVERSE=scatter` forces it elsewhere; `argsort` restores the fallback. Promotion above 176 is blocked by the 191 cold regression and the earlier 1K warm regression.
 - Ordinary MoE decode fuses post-selection router normalization by default, while gathered projections, weighted reduction, and shared-expert addition remain separate. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing and custom M=1 down/combine occupancy are available through `GIGA_MOE_DECODE=packed` and `occupancy`, but remain unpromoted after warm and cold fixed64 regressions.
 - GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
@@ -293,7 +293,7 @@ The exact 128 combination of offset-down + fused prepare + scatter passes two wa
 Optimal small-prefill dispatch cannot be inferred from the 128 point alone. The relevant native regimes are:
 
 - Below 96 tokens, fewer than four sorted slots per expert disable the stock RHS matrix path for a call without `lhs_indices`; tiny shapes also have different recurrent/prologue overhead. This predicate did not describe the old gate/up calls: supplying `lhs_indices` made them ineligible for that RHS branch at every token count.
-- From 96 through 191 tokens, the exact expert-offset down kernel is technically eligible. Outside the 128-only sorted-RHS promotion, gate/up retain the generic-LHS stock layout; at 128 they are pre-gathered and use the offset BM16 implementation too. The combined small-M default uses offset down only through 176 because 191 has a repeatable cold regression.
+- From 96 through 191 tokens, the exact expert-offset down kernel is technically eligible. Outside the 128 sorted-RHS promotion, gate/up retain the generic-LHS stock layout; at 128 they are pre-gathered and use the offset BM16 implementation too. The combined small-M default uses offset down only through 176 because 191 has a repeatable cold regression. The later independent 512 promotion uses stock sorted-RHS projections rather than this custom small-M path.
 - At 192 tokens, the existing large custom Q8 path starts; offset-down no longer runs. Gate/up co-scheduling applies in this medium-occupancy regime.
 - Fused GDN preparation and inverse scatter have independent shape costs, so their 128-token promotion does not justify a range-wide default.
 
@@ -338,7 +338,7 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 | Tokens | Previous Python | Applerum MLX-LM | Gigapepyaka |
 |---:|---:|---:|---:|
 | 128 | 27.0 | 422.6 | 340.1 |
-| 512 | 23.3 | 675.1 | 544.6 |
+| 512 | 23.3 | 675.1 | 559.2 |
 | 1024 | 7.4 | 676.9 | 556.8 |
 | 2048 | — | 704.0 | 522.2 |
 
@@ -356,7 +356,11 @@ A forced-evaluation applerum profile at 128 assigned 263.74 ms to MoE, 81.87 ms 
 
 The sorted-RHS port gathers activations once and applies the exact-tested expert-offset scheduler to gate/up as well as down. Direct stock-RHS output is bitwise at both real projection shapes; real hashes and Russian acceptance pass. After separating first-use tails with seven warmups, two fresh ABBA rounds improve 128 warm prefill from 341.3 to **450.7 tok/s**, **32.1%** over the prior path and **6.6%** above applerum's 422.6 baseline. Cold round directions are mixed, with means of 28.1/27.8 tok/s. Only 128 is promoted by this step; other ranges require their own campaigns.
 
-Use `GIGA_MOE_Q8_GATHER=rhs` to force the path at other sizes and `stock` for the prior implementation. The default fixed64 hash is unchanged. Full failed-initial and successful-repeat evidence is in `docs/BENCHMARKS.md`. Further parity work should measure 512/1K/2K independently and evaluate compiled chunk routing, GDN packing, and the BF16 `kv_b_proj` layout one at a time.
+Use `GIGA_MOE_Q8_GATHER=rhs` to force the path at other sizes and `stock` for the prior implementation. The default fixed64 hash is unchanged. Full failed-initial and successful-repeat evidence is in `docs/BENCHMARKS.md`.
+
+The follow-up 512 experiment tests the actual applerum-equivalent **stock** sorted-RHS graph instead of feeding the custom large-tile path. Four clean ABBA rounds improve the pooled mean from 520.1 to **559.2 tok/s**, every round favors the candidate, seed 1 improves from 549.8 to 592.3, and cold is neutral at 165.1 versus 164.8 tok/s. It is now the exact-512 default with the previous custom path available through `GIGA_MOE_Q8_GATHER=stock`. A contested pair under four unrelated CPU jobs is retained separately. The 1K screen was positive, but its ABBA campaign has severe tails in both arms and is not promoted; 2K is neutral. This demonstrates that custom tiling is not inherently superior to the correctly dispatched stock layout.
+
+Further parity work should repeat 1K under quiet conditions and evaluate compiled chunk routing, GDN packing, and the BF16 `kv_b_proj` layout one at a time.
 
 ## 17. Dispatch-equivalence postmortem: why sorted RHS was missed
 

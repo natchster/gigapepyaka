@@ -15,12 +15,12 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. Other warm rows retain 40 measurements from two identical-default ABBA rounds after two lead-ins per process; other cold rows retain their earlier controls. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512 row pools four fresh-process layout ABBA rounds with the same warmup/sample count and four cold processes per arm. The 1024/2048 warm rows retain 40 measurements from two identical-default ABBA rounds after two lead-ins per process; their cold rows retain the earlier controls. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
-| 512 | 0.94 | 544.6 | 0.94 | 4.46 | 114.8 | 4.46 |
+| 512 | 0.92 | 559.2 | 0.89 | 3.11 | 165.1 | 3.11 |
 | 1024 | 1.84 | 556.8 | 1.84 | 4.87 | 210.5 | 4.87 |
 | 2048 | 3.92 | 522.2 | 3.92 | 9.97 | 205.5 | 9.97 |
 
@@ -194,7 +194,7 @@ The final second switch is **256–384 tokens inclusive**, using the existing la
 
 Two independent opt-in candidates were screened after the sorted-RHS step. `GIGA_MOE_ROUTER=compiled` compiles chunk-level router selection/normalization and matches eager scores, IDs, and weights bit-for-bit in the synthetic fixture. `GIGA_GDN_PROJECTION=packed` concatenates QKVZ and BA Q8 weights/scales/biases at load, without requantization, and matches separate row projections bitwise. Both use five warmups and five samples per fresh process; real hashes match at every size.
 
-| Tokens | Current warm tok/s | Compiled router | Packed GDN |
+| Tokens | Pre-screen warm tok/s | Compiled router | Packed GDN |
 |---:|---:|---:|---:|
 | 128 | 450.7 | 453.1 | 452.3 |
 | 512 | 544.6 | 545.9 | 547.7 |
@@ -205,7 +205,7 @@ Compiled-router means at 1K/2K retain 4.50/5.72 s TTFT maxima. Packed GDN has no
 
 ## Sorted-RHS applerum parity step
 
-Applerum's `SwitchGLU` gathers sorted activations before quantized expert projections. Gigapepyaka previously supplied `lhs_indices` to gate/up, selecting a different generic gathered-QMM kernel. The new sorted-RHS path gathers activations once and then uses the exact-tested expert-offset BM16 scheduler for gate/up and down. It is enabled by default only at 128 tokens; `GIGA_MOE_Q8_GATHER=rhs` forces it elsewhere and `stock` restores the prior path.
+Applerum's `SwitchGLU` gathers sorted activations before quantized expert projections. Gigapepyaka previously supplied `lhs_indices` to gate/up, selecting a different generic gathered-QMM kernel. The new sorted-RHS path gathers activations once and then uses the exact-tested expert-offset BM16 scheduler for gate/up and down. It was initially enabled by default only at 128 tokens; `GIGA_MOE_Q8_GATHER=rhs` forces the layout elsewhere and `stock` restores the prior path. The next section records the independent 512-token stock-RHS promotion.
 
 Synthetic routed output passes the established `1 + 5%|expected|` tolerance. Direct stock-RHS comparisons are bitwise at both real shapes: down `(E=192,N=2560,K=768)` and gate/up `(192,768,2560)`, using the measured 1,024-slot route histogram. The deterministic 128 hash and Russian acceptance IDs match; default fixed64 retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
 
@@ -222,6 +222,33 @@ The first candidate screen reached 445.7 tok/s, but the initial two-warmup ABBA 
 | Cold prefill mean/median, tok/s | 28.1 / 28.2 | 27.8 / 27.8 |
 
 Warm throughput improves **32.1%** and exceeds the 422.6 tok/s applerum baseline by **6.6%**. Cold round means move in opposite directions, so there is no repeatable cold regression or claimed cold win. A fresh promoted-default confirmation reaches 451.1 tok/s with the expected hash. The initial failed campaign and all later raw reports are retained under `target/applerum-parity/`.
+
+## Stock sorted-RHS 512 promotion
+
+A new controlled cell combines `GIGA_MOE_Q8=mlx` with `GIGA_MOE_Q8_GATHER=rhs`: sorted activations are gathered once and all three expert projections use stock MLX without `lhs_indices`, matching applerum's `SwitchGLU` layout on the unchanged MLX 0.32.2 backend. Five-warmup/five-sample screens produce:
+
+| Tokens | Prior default tok/s | Stock sorted RHS tok/s | Output IDs |
+|---:|---:|---:|---|
+| 512 | 544.6 | 586.8 | Match |
+| 1024 | 556.8 | 582.6 | Match |
+| 2048 | 522.2 | 519.1 | Match |
+
+The 512 candidate then passed two independent seven-warmup/five-sample ABBA campaigns, before and after making it the exact-shape default. Every campaign round favors the candidate:
+
+| 512-token campaign | Prior custom path | Stock sorted RHS |
+|---|---:|---:|
+| First two-round pool, warm tok/s | 536.7 | 577.6 |
+| Second two-round pool, warm tok/s | 503.5 | 540.7 |
+| Four-round pool, warm mean/median tok/s | 520.1 / 536.8 | **559.2 / 577.0** |
+| Four-round warm TTFT mean/median, s | 0.99 / 0.95 | **0.92 / 0.89** |
+| Seed-1 warm tok/s | 549.8 | **592.3** |
+| Two-round cold tok/s | 164.8 | **165.1** |
+
+Four-round warm ranges are 412.3–549.5 prior and 469.1–593.0 candidate tok/s; TTFT ranges are 0.93–1.24 and 0.86–1.09 s. Cold TTFT means are both 3.11 s. All seed-0/seed-1, warm/cold, and warmup output hashes match, including seed-0 `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe`. Cold is neutral, not a claimed statistically separated win.
+
+A contested post-change pair measured 514.1 candidate versus 518.6 prior tok/s while four unrelated `backrooms` CPU jobs were active. Those jobs were not stopped. This pair and all samples remain in raw reports but are not included in the clean pool. The final seed-1 and cold confirmations ran after those jobs finished.
+
+At 1024, the two-round ABBA means favor stock RHS 552.3 versus 480.9 tok/s, but both arms have severe tails: candidate TTFT ranges from 1.68 to 4.09 s and control from 1.89 to 5.59 s. It is not promoted from this run. The 2048 screen is also not a win. Default stock sorted RHS is therefore exact to 512 tokens; `GIGA_MOE_Q8_GATHER=stock` restores the prior custom path there. Raw reports are under `target/applerum-parity/stock-rhs-*.json`.
 
 ## Expert-offset small-M isolated probe
 
@@ -998,7 +1025,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 544.6 | 556.8 | 522.2 |
+| This version warm prefill tok/s | 450.7 | 559.2 | 556.8 | 522.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 local prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 

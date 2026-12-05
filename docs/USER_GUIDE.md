@@ -90,7 +90,7 @@ Use exactly one of `--prompt` or `--prompt-ids`. Output JSON contains token IDs,
 - `--prefill-chunk-size N`: prompt chunk size; current default 1024. It must be positive.
 - `GIGA_PREFILL_ASYNC=on`: enable bounded asynchronous ordinary multi-chunk prefill. At most one chunk is outstanding while the next host graph is constructed; the final chunk is synchronized before logits/readback. Single-chunk and NextN/DFlash prefill remain synchronous. Unset, `off`, or any other value retains the default synchronous path. Real 2K output/state checks pass, but warm throughput is neutral and cold throughput regresses, so this remains an unpromoted opt-in; see `docs/BENCHMARKS.md`.
 - `GIGA_MOE_Q8_LIVE=on`: use M32 outer expert tiles with live 8/16/32-row inner fragments for small-M gate/up and down. It matches the original custom kernel in synthetic tests, but changes the real fixed64 hash and slows the warm 128 screen to 265.9 tok/s. It does not implement indirect dispatch and remains an unpromoted diagnostic.
-- `GIGA_MOE_Q8_GATHER=rhs`: force sorted-RHS gate/up/down execution after gathering activations once. It is the default at 128 tokens after repeated warm/cold qualification; `GIGA_MOE_Q8_GATHER=stock` restores the prior path. Other prompt sizes remain unchanged unless explicitly forced. Real hashes and default fixed64 are preserved.
+- `GIGA_MOE_Q8_GATHER=rhs`: force sorted-RHS gate/up/down execution after gathering activations once. It is the default at 128 tokens with custom offset projections and at 512 tokens with stock MLX projections after repeated warm/cold qualification; `GIGA_MOE_Q8_GATHER=stock` restores each prior path. Other prompt sizes remain unchanged unless explicitly forced. Real hashes and default fixed64 are preserved.
 - `GIGA_MOE_Q8_OFFSETS=down`: force the exact-tested expert-offset BM16 kernel for sorted small-M down projections with four to eight slots per expert. It is the default at 768–1,408 slots (96–176-token chunks) as part of the validated combination; other sizes retain stock. Use `GIGA_MOE_Q8_OFFSETS=stock` to disable the default. Gate/up and decode are unchanged.
 - `GIGA_FINAL_MOE=last-row`: compute only the consumed final row of the last layer's MoE during ordinary single-request prefill. Attention and all recurrent/MLA state updates still cover every prompt row; batch and NextN/DFlash paths are unchanged. Tested state and output IDs/hashes match, but final hidden values have bounded drift (at most 0.125 absolute after the sorted-RHS default; 0.0625 before it), and severe warm tails regress outlier-inclusive means. This is an unpromoted diagnostic; leave it unset for normal use.
 - `--moe-backend gather-qmm|legacy`: grouped device-side expert execution or the original host-dispatch fallback.
@@ -273,11 +273,12 @@ The default path is calibrated by token count rather than by runtime autotuning:
 | 177–191 | Stock down | Separate operations | `argsort` |
 | 192–255 | Existing large custom Q8 tiles | Separate operations | `argsort` |
 | 256–384 | Existing large custom Q8 tiles | Fused Metal prologue | Metal scatter |
-| 385–512 | Existing large custom Q8 tiles | Separate operations | `argsort` |
+| 385–511 | Existing large custom Q8 tiles | Separate operations | `argsort` |
+| 512 | Stock MLX sorted-RHS projections | Separate operations | `argsort` |
 
 Both combined ranges passed repeated warm ABBA, seed-1, and cold controls. The first range stops at 176 because 191 has a repeatable cold regression. At 256/384, seed-1 throughput improves 3.0%/2.3% and cold is neutral/positive. The second range stops at 384 because 512 has a seed-1 warm regression; intermediate unqualified sizes are not promoted by extrapolation. The one-token screening gain did not reproduce on seed 1. Unit tests assert the policy at every token count from 1 through 512 and the large-tile boundary. Other Macs still require local calibration. Full measurements and the switch graph are in `docs/BENCHMARKS.md` and `docs/RESEARCH.md`.
 
-At 128 tokens, gate/up and down additionally use the sorted-RHS path after one activation gather; this raised warm prefill to 450.7 tok/s in the validated campaign. The dispatch table's other rows are unchanged.
+At 128 tokens, gate/up and down additionally use the custom sorted-RHS path after one activation gather; this raised warm prefill to 450.7 tok/s in the validated campaign. At 512 tokens, the same gather feeds stock MLX sorted-RHS projections instead of custom tiles; four clean ABBA rounds give 559.2 tok/s versus 520.1 for the previous path. Other rows are unchanged.
 
 The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
 

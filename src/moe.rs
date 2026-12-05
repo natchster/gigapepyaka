@@ -1883,7 +1883,11 @@ fn gather_rhs_enabled(tokens: i32) -> bool {
         Ok("stock") => Some(false),
         _ => None,
     });
-    forced.unwrap_or(tokens == 128)
+    forced.unwrap_or(tokens == 128 || tokens == 512)
+}
+
+fn prefer_stock_rhs(tokens: i32) -> bool {
+    tokens == 512
 }
 
 fn live_q8_enabled() -> bool {
@@ -2103,6 +2107,7 @@ impl GroupedExperts {
     ) -> Result<(Array, Option<Array>)> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
+        let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens);
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
         let token_indices = Array::arange::<_, u32>(None, tokens, None)?;
@@ -2117,7 +2122,7 @@ impl GroupedExperts {
         } else {
             (ids, token_indices, None)
         };
-        if sorted {
+        if sorted && !stock_rhs {
             if let Some(output) = self.gate_proj.gather_tiled_whole(
                 &self.up_proj,
                 &self.down_proj,
@@ -2134,7 +2139,7 @@ impl GroupedExperts {
                 };
             }
         }
-        let fused_hidden = if sorted {
+        let fused_hidden = if sorted && !stock_rhs {
             self.gate_proj
                 .gather_tiled_swiglu(&self.up_proj, &input, &ids, Some(&lhs_indices))?
         } else {
@@ -2143,7 +2148,7 @@ impl GroupedExperts {
         let hidden = match fused_hidden {
             Some(hidden) => hidden,
             None => {
-                let paired = if sorted {
+                let paired = if sorted && !stock_rhs {
                     self.gate_proj.gather_tiled_pair(
                         &self.up_proj,
                         &input,
@@ -2157,14 +2162,18 @@ impl GroupedExperts {
                     Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
                     None if gather_rhs && sorted => {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
-                        (
-                            self.gate_proj
-                                .gather(&gathered, &ids, None, true)?
-                                .reshape(&[slots, -1])?,
-                            self.up_proj
-                                .gather(&gathered, &ids, None, true)?
-                                .reshape(&[slots, -1])?,
-                        )
+                        let (gate, up) = if stock_rhs {
+                            (
+                                self.gate_proj.gather_mlx(&gathered, &ids, None, true)?,
+                                self.up_proj.gather_mlx(&gathered, &ids, None, true)?,
+                            )
+                        } else {
+                            (
+                                self.gate_proj.gather(&gathered, &ids, None, true)?,
+                                self.up_proj.gather(&gathered, &ids, None, true)?,
+                            )
+                        };
+                        (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?)
                     }
                     None => (
                         self.gate_proj
@@ -2179,7 +2188,11 @@ impl GroupedExperts {
             }
         };
         let hidden = hidden.reshape(&[slots, 1, -1])?;
-        let output = self.down_proj.gather(&hidden, &ids, None, sorted)?;
+        let output = if stock_rhs {
+            self.down_proj.gather_mlx(&hidden, &ids, None, true)?
+        } else {
+            self.down_proj.gather(&hidden, &ids, None, sorted)?
+        };
         match restore {
             Some(restore) => Ok((output.reshape(&[slots, -1])?, Some(restore))),
             None => Ok((
@@ -3862,7 +3875,12 @@ mod tests {
                 (96..=176).contains(&tokens),
                 "tokens={tokens}"
             );
-            assert_eq!(gather_rhs_enabled(tokens), tokens == 128, "tokens={tokens}");
+            assert_eq!(
+                gather_rhs_enabled(tokens),
+                tokens == 128 || tokens == 512,
+                "tokens={tokens}"
+            );
+            assert_eq!(prefer_stock_rhs(tokens), tokens == 512, "tokens={tokens}");
             assert_eq!(
                 large_tiled_eligible(rows, 192),
                 tokens >= 192,
