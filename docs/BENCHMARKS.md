@@ -15,14 +15,14 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512 row pools four fresh-process layout ABBA rounds with the same warmup/sample count and four cold processes per arm. The 1024/2048 warm rows retain 40 measurements from two identical-default ABBA rounds after two lead-ins per process; their cold rows retain the earlier controls. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512 tokens and in 1024-token chunks of longer prompts it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512 row pools four fresh-process layout ABBA rounds with the same warmup/sample count and four cold processes per arm. The 1024 row retains 40 measurements from two identical-default ABBA rounds after two lead-ins per process because stock RHS failed cold no-regression. The 2048 row uses 20 measurements per arm from two seven-warmup stock-layout rounds and four cold processes per arm. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
 | 512 | 0.92 | 559.2 | 0.89 | 3.11 | 165.1 | 3.11 |
 | 1024 | 1.84 | 556.8 | 1.84 | 4.87 | 210.5 | 4.87 |
-| 2048 | 3.92 | 522.2 | 3.92 | 9.97 | 205.5 | 9.97 |
+| 2048 | 3.66 | 560.0 | 3.65 | 8.80 | 233.0 | 8.80 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -223,7 +223,7 @@ The first candidate screen reached 445.7 tok/s, but the initial two-warmup ABBA 
 
 Warm throughput improves **32.1%** and exceeds the 422.6 tok/s applerum baseline by **6.6%**. Cold round means move in opposite directions, so there is no repeatable cold regression or claimed cold win. A fresh promoted-default confirmation reaches 451.1 tok/s with the expected hash. The initial failed campaign and all later raw reports are retained under `target/applerum-parity/`.
 
-## Stock sorted-RHS 512 promotion
+## Stock sorted-RHS 512 and multi-chunk promotion
 
 A new controlled cell combines `GIGA_MOE_Q8=mlx` with `GIGA_MOE_Q8_GATHER=rhs`: sorted activations are gathered once and all three expert projections use stock MLX without `lhs_indices`, matching applerum's `SwitchGLU` layout on the unchanged MLX 0.32.2 backend. Five-warmup/five-sample screens produce:
 
@@ -248,7 +248,18 @@ Four-round warm ranges are 412.3–549.5 prior and 469.1–593.0 candidate tok/s
 
 A contested post-change pair measured 514.1 candidate versus 518.6 prior tok/s while four unrelated `backrooms` CPU jobs were active. Those jobs were not stopped. This pair and all samples remain in raw reports but are not included in the clean pool. The final seed-1 and cold confirmations ran after those jobs finished.
 
-At 1024, the two-round ABBA means favor stock RHS 552.3 versus 480.9 tok/s, but both arms have severe tails: candidate TTFT ranges from 1.68 to 4.09 s and control from 1.89 to 5.59 s. It is not promoted from this run. The 2048 screen is also not a win. Default stock sorted RHS is therefore exact to 512 tokens; `GIGA_MOE_Q8_GATHER=stock` restores the prior custom path there. Raw reports are under `target/applerum-parity/stock-rhs-*.json`.
+At 1024, the initial two-round ABBA means favor stock RHS 552.3 versus 480.9 tok/s, but both arms have severe tails: candidate TTFT ranges from 1.68 to 4.09 s and control from 1.89 to 5.59 s. It was not promoted from that run. A later quiet two-round rerun has no severe tails and favors stock RHS in both rounds: 607.7/585.4 versus 551.7/531.2 tok/s. Its pooled mean/median is **596.5/603.6** versus 541.5/546.0 tok/s, with TTFT means of 1.72/1.90 s and ranges of 1.64–1.85/1.79–2.06 s. All output hashes match `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b`.
+
+Cold and multi-chunk qualification changes the final dispatch:
+
+| Prompt | Prior warm/cold tok/s | Stock-RHS warm/cold tok/s | Decision |
+|---|---:|---:|---|
+| 1024, single chunk | 541.5 / 228.2 | 596.5 / 219.7 | Reject default: cold regresses in both rounds |
+| 2048, two 1024 chunks | 524.2 / 226.6 | **560.0 / 233.0** | Promote stock RHS for multi-chunk prompts |
+
+Cold 1024 TTFT means are 4.49/4.67 s for prior/candidate. The 2048 warm round means are 522.7/525.8 prior and 559.3/560.6 candidate tok/s, with pooled medians of 533.0/560.8 and ranges of 505.4–536.5/526.3–584.5. Warm TTFT means are 3.91/3.66 s; cold TTFT means are 9.04/8.80 s. Every output hash matches `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
+
+Default stock sorted RHS therefore covers exact 512 and 1024-token chunks only when the total prompt is longer than 1024. Single-chunk 1024 retains custom execution despite its warm candidate win. `GIGA_MOE_Q8_GATHER=stock` restores the prior custom path. Raw reports are under `target/applerum-parity/stock-rhs-*.json`.
 
 ## Expert-offset small-M isolated probe
 
@@ -1025,7 +1036,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 559.2 | 556.8 | 522.2 |
+| This version warm prefill tok/s | 450.7 | 559.2 | 556.8 | 560.0 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 local prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 

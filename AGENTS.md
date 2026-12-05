@@ -17,7 +17,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/ops.rs`: dense/Q8 linear, GatedNorm, clipped SwiGLU, soft cap, YaRN.
 - `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, serial fused kernel, opt-in fused prefill prologue, and opt-in non-NAX C=8 chunked prefill experiment.
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories.
-- `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including promoted 128-token custom sorted-RHS and 512-token stock sorted-RHS execution and opt-in small-M/live-inner diagnostics.
+- `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including promoted 128-token custom sorted-RHS, 512-token stock sorted-RHS, and multi-chunk 1024-token stock sorted-RHS execution and opt-in small-M/live-inner diagnostics.
 - `src/engine.rs`: full 32-layer model, independent state, single/packed prefill, and single/compacted greedy generation.
 - `src/batch.rs`: bounded ordinary-greedy cohort sessions, stable request IDs, cancellation/EOS/limit removal, exact-output tests, and per-request timing.
 - `src/bench.rs`: repeated local round trips, isolated-serial/batched local cohorts, isolated/serial/concurrent real-HTTP cohorts, per-prompt output hashes, JSON reports, and summaries.
@@ -121,6 +121,6 @@ Keep health/readiness, model listing, and OpenAI chat response/SSE semantics com
 
 Update `README.md` only for concise user-facing setup, main commands, current limitations, or core benchmark summaries. Update `docs/USER_GUIDE.md` for detailed operating behavior and `docs/BENCHMARKS.md` for detailed performance evidence. Update `docs/PLAN.md` when implementation decisions, performance targets, numerical policy, or milestone scope change. Update this file when repository structure or agent workflows change.
 
-Keep the README uncluttered: do not add long benchmark history, rejected experiments, detailed numerical tolerances, or exhaustive option/API documentation to it. Put those in the appropriate `docs/` file. After every relevant update, check that README and `docs/` contain no inconsistent commands, feature claims, targets, or numbers. Run the full release tests before every commit and before every push.
+Keep the README uncluttered: performance tables must use separate `Model` and `Implementation` columns and stay focused on core prefill/TTFT/decode/round-trip results. Do not add dispatch explanations, long benchmark history, rejected experiments, detailed numerical tolerances, or exhaustive option/API documentation to it. Put those in the appropriate `docs/` file. After every relevant update, check that README and `docs/` contain no inconsistent commands, feature claims, targets, or numbers. Run the full release tests before every commit and before every push.
 
 Work milestone by milestone with small local commits. Each commit must leave tests green and the real acceptance path working where it touches inference. Do not commit unrelated changes or unfinished server/inference code. Check the final working tree before considering a milestone complete.
