@@ -322,6 +322,27 @@ The 256–384 addition uses slots 2048–3072 for scatter. Offset-down remains l
 
 Policy tests cover every token count from 1 through 512, including both combined ranges, both fallback gaps, and the 192 large-tile transition. Benchmark tables at every measured step, warm process ranges, second-seed controls, and cold results are in `docs/BENCHMARKS.md`. Other hardware still requires local calibration rather than copying these thresholds.
 
+## 15. Mainstream MLX support and Qwen4 comparison
+
+Current upstream [MLX-LM](https://github.com/ml-explore/mlx-lm) and MLX-VLM contain no `gigachat4` model module. oMLX's open [PR #5917](https://github.com/jundot/omlx/pull/5917) adds DFlash target hooks, but its dependency is an MLX-LM revision without the base architecture, so that PR alone is not a runnable alternative.
+
+A merged implementation does exist in [applerum](https://github.com/motsognirr/applerum): revision `1df9ea5fca6b180fb105f1680c5765d7579ec6e4` vendors `applerum/engine/backports/gigachat4.py`, assembled from MLX-LM GDN/MLA components. The source explicitly notes that no MLX-LM release carries this architecture. It runs the existing local Q8 checkpoint through MLX 0.32.5 and MLX-LM 0.31.3 without downloading weights.
+
+The comparison harness bypasses tokenizer/server code and calls `generate_step` with the same raw SplitMix64 seed-zero IDs, greedy argmax, 1024-token prefill chunks, one output token for prefill, and two warmups plus five samples. At 128/512/1K/2K, output IDs match Gigapepyaka's deterministic outputs.
+
+| Tokens | Previous Python | Applerum MLX-LM | Gigapepyaka |
+|---:|---:|---:|---:|
+| 128 | 27.0 | 422.6 | 340.1 |
+| 512 | 23.3 | 675.1 | 544.6 |
+| 1024 | 7.4 | 676.9 | 556.8 |
+| 2048 | — | 704.0 | 522.2 |
+
+Two fresh campaigns pool to warm TTFT means of 0.30/0.76/1.51/2.91 s. Its ranges are tight in this campaign: 0.30–0.30/0.76–0.76/1.48–1.52/2.85–2.95 s. This establishes a significant remaining prefill gap and a better current mainstream baseline than the original Python implementation.
+
+For raw Russian acceptance IDs with 64 greedy outputs, two fresh applerum processes measure **45.2 decode tok/s**, **1.53 s round trip**, and **41.8 round-trip output tok/s**, versus current Gigapepyaka 43.6/1.55/41.4. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
+
+The selected local Qwen4 checkpoint was `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` at `1818a053e7a73515b84be7661dd628c4db7e375f`, but its large download was incomplete and stopped; no local Qwen4 result is claimed. The README instead uses public [oMLX M4 Pro/48 GB results](https://omlx.ai/benchmarks/performance/8buc8ean): 661.4 prefill and 37.0 decode tok/s at 1K with MTP enabled. This is explicitly a public cross-session comparison; quantization, workload, and MTP differ from Gigapepyaka Q8 ordinary mode.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.

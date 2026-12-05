@@ -84,31 +84,29 @@ Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vecto
 
 ### Prefill at different prompt sizes
 
-| Prompt tokens | Original Python warm tok/s | Rust baseline `f7b2a41` warm tok/s | Current warm TTFT, s | Current warm tok/s | Current cold TTFT, s | Current cold tok/s |
-|---:|---:|---:|---:|---:|---:|---:|
-| 128 | 27.0 | 111.3 | 0.38 | 340.1 | 4.02 | 31.9 |
-| 512 | 23.3 | 101.3 | 0.94 | 544.6 | 4.46 | 114.8 |
-| 1024 | 7.4 | 87.7 | 1.84 | 556.8 | 4.87 | 210.5 |
-| 2048 | — | — | 3.92 | 522.2 | 9.97 | 205.5 |
+Warm prefill tok/s. The first three rows use the existing local GigaChat Q8 checkpoint and deterministic raw IDs. Qwen4 is a public comparison, not a controlled same-prompt result.
 
-The 2048 one-token output SHA-256 is `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`; all warmups and samples matched. Final warm 2048 runs peaked at 39.01 GiB of MLX memory. The 2049 sparse-DSA boundary also retained one hash across 512/1024/2049 chunk partitions, as detailed in the benchmark evidence.
+| Implementation | 128 | 512 | 1024 | 2048 |
+|---|---:|---:|---:|---:|
+| Previous lesa80 Python implementation | 27.0 | 23.3 | 7.4 | — |
+| Current mainstream: applerum MLX-LM backport | **422.6** | **675.1** | **676.9** | **704.0** |
+| This version | 340.1 | 544.6 | 556.8 | 522.2 |
+| Qwen4-35B-A3B, [public oQ4e + MTP on M4 Pro/48 GB](https://omlx.ai/benchmarks/performance/8buc8ean) | — | — | 661.4 | — |
 
-The public Qwen3-Coder Q8 comparison is **779.2 prefill tok/s at 1K**. Current warm throughput is 71.5% of that reference.
+This version's warm TTFT at 128/512/1024/2048 is 0.38/0.94/1.84/3.92 s; cold TTFT/throughput is 4.02 s/31.9, 4.46 s/114.8, 4.87 s/210.5, and 9.97 s/205.5 tok/s. The applerum values pool two fresh campaigns. Qwen4 uses different quantization and enables MTP. Full conditions, output hashes, memory, historical baselines, and rejected experiments are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Decode and text round trip
 
-Real instant Russian prompt, 19 input tokens, 64 output tokens, EOS disabled. Current off/DFlash values combine two processes per mode in sequential ABBA order, with two warmups and five samples per process; the NextN row retains its preceding controlled comparison. All modes use 1024-token prefill chunks and identical output IDs.
+The local rows use the real instant Russian prompt with 19 input tokens and 64 greedy output tokens. Qwen4 is the same public oQ4e+MTP session, with a different workload.
 
-| Implementation | Conditions | Decode tok/s | Round-trip output tok/s |
-|---|---|---:|---:|
-| Original Python | Cold/first run | 11.9 | — |
-| Original Python | Warm/second run | 25.4 | — |
-| Rust baseline `6ca3b41` | Warm, one warmup/three samples | 35.5 | 32.6 |
-| Current Rust, speculation off | Warm ABBA, twenty samples | **43.6** | **41.4** |
-| Current Rust, `--speculation nextn` | Prior warm ABBA, ten samples | 36.4 | 34.8 |
-| Current Rust, `--speculation dflash` | Warm ABBA, ten samples | 33.0 | 31.8 |
+| Implementation | Decode tok/s | Round-trip output tok/s |
+|---|---:|---:|
+| Previous lesa80 Python implementation, warm | 25.4 | — |
+| Current mainstream: applerum MLX-LM backport | **45.2** | **41.8** |
+| This version, speculation off | 43.6 | 41.4 |
+| Qwen4-35B-A3B, public oQ4e + MTP on M4 Pro/48 GB | 37.0 | — |
 
-The Qwen comparison is **53.7 decode tok/s**. Current ordinary decode is 81.2% of that reference. NextN accepted 56.1% of proposals but was 15.8% slower than its 43.2 tok/s ordinary control. DFlash accepted 14.4% and was 24.1% slower than its 43.5 tok/s off control. Both speculative modes remain opt-in and are not demonstrated wins. Every current off/DFlash warmup/sample and the prior NextN series retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
+Applerum matches this version's seven-token Russian answer, but its fixed64 output later differs; full-sequence equivalence is not claimed. NextN and DFlash remain slower opt-in modes and are documented in the benchmark evidence.
 
 Opt-in B=2/4 cohorts preserve each prompt's exact isolated output. In two fresh recheck campaigns, 128 fixed64 aggregate throughput improves **2.5%/6.2%**, while 1K and 2K prefill improve **1.3%/8.2%** and **6.1%/10.0%**. The 512 fixed64 cohorts remain slower, so batching stays opt-in. The current exact fallback does not pool model operations or experts. Detailed ranges, memory, and outlier research are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#cohort-recheck-at-0d4544e).
 

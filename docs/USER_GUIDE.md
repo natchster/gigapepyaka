@@ -238,7 +238,7 @@ This performs real plain-HTTP, non-streaming requests and separates client laten
 
 Add `--parallel 2` or `--parallel 4` to benchmark independent request cohorts. Each request receives a recorded fixed-width `[giga-request-NN] ` prefix. Every iteration runs the exact prompts both independently in serial and concurrently, alternating that order to reduce thermal/order bias. The primary cohort must have equal `WorkerTimings.prompt_tokens`; textual prefixes do not guarantee this, so unequal tokenization fails rather than producing an invalid comparison. Every concurrent hash must match its exact-prompt isolated result, with repeatability checked per prompt. JSON includes serial/concurrent wall latency, per-request client and worker TTFT/decode/TPOT, per-request and aggregate output tok/s, and latency/throughput ratios. Aggregate throughput is not a single-request latency claim, and the mode name deliberately does not assume that the server fuses batches. HTTP memory remains unavailable rather than estimated.
 
-See `docs/BENCHMARKS.md` for current results, historical controls, output hashes, Qwen targets, and numerical limitations.
+See `docs/BENCHMARKS.md` for current results, historical controls, output hashes, Qwen4 targets, and numerical limitations. The four-way comparison uses previous lesa80 Python, the merged applerum MLX-LM backport, this engine, and Qwen4-35B-A3B. Applerum and Qwen4 revisions, backend versions, raw-ID methodology, public-session differences, and output-equivalence limits are documented there rather than inferred from throughput alone.
 
 ## Tests
 

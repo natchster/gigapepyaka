@@ -950,6 +950,29 @@ B=2/1K retains a 5.96 s second-round batched tail; its wall mean is 0.6% slower 
 
 The first long wrapper reached its 30-minute limit after 15 complete reports. Only the missing second 2K/B=4 report was rerun after another idle wait; no partial output was used. Raw JSON/logs are under `target/cohort-recheck-0d4544e/`. The README carries only the corrected mean claims; the detailed outlier analysis remains here and in `docs/RESEARCH.md`.
 
+## Four-way implementation comparison
+
+The README's current prefill table uses the following sources:
+
+1. Previous lesa80 Python implementation: 27.0/23.3/7.4 warm tok/s at 128/512/1K; no 2K row.
+2. Current mainstream implementation: applerum revision `1df9ea5fca6b180fb105f1680c5765d7579ec6e4`, with its merged GigaChat4 backport, MLX 0.32.5, and MLX-LM 0.31.3.
+3. This version: the current Rust/MLX/Metal engine.
+4. Qwen4-35B-A3B: public oMLX oQ4e+MTP on M4 Pro/48 GB at 1K, linked from the README.
+
+Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, greedy generation, 1024-token prefill chunks, and no tokenizer/server overhead. Two fresh processes per workload, each with two warmups and five samples, produce:
+
+| Metric | 128 | 512 | 1024 | 2048 |
+|---|---:|---:|---:|---:|
+| Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
+| Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
+| This version warm prefill tok/s | 340.1 | 544.6 | 556.8 | 522.2 |
+| Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
+| Qwen4 public prefill tok/s | — | — | 661.4 | — |
+
+Applerum deterministic output IDs match this version at every measured size. The public Qwen4 session uses oQ4e quantization, MTP, a distinct prompt/workload, and 48 GB hardware; it is not a controlled same-prompt benchmark.
+
+For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 43.6/41.4 for this version and 25.4/— for warm previous Python. The public Qwen4 comparison is 37.0 decode tok/s, with no round-trip value. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json` and `target/applerum-fixed64*.json`; the ignored harness is `target/applerum_raw_bench.py`.
+
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen reference | Status |
