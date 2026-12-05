@@ -353,6 +353,8 @@ impl GroupedLinear {
     ) -> Result<Array> {
         if sorted && tiled_q8_enabled() && ids.shape()[0] >= self.weight.shape()[0] * 8 {
             self.gather_tiled(x, ids, lhs_indices)
+        } else if sorted && tiled_q8_enabled() && live_q8_enabled() {
+            self.gather_tiled_live(x, ids, lhs_indices)
         } else if sorted
             && lhs_indices.is_none()
             && offset_down_enabled()
@@ -574,6 +576,17 @@ for (int i = 0; i < 2; ++i) {
         self.gather_tiled_with_rows(x, ids, lhs_indices, tile_rows)
     }
 
+    fn gather_tiled_live(
+        &self,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+    ) -> Result<Array> {
+        let mut outputs =
+            self.gather_tiled_impl_mode(x, ids, lhs_indices, 32, None, 64, false, true)?;
+        Ok(outputs.remove(0))
+    }
+
     fn gather_tiled_pair(
         &self,
         other: &GroupedLinear,
@@ -656,6 +669,29 @@ for (int i = 0; i < 2; ++i) {
         block_k: i32,
         adaptive: bool,
     ) -> Result<Vec<Array>> {
+        self.gather_tiled_impl_mode(
+            x,
+            ids,
+            lhs_indices,
+            tile_rows,
+            other,
+            block_k,
+            adaptive,
+            false,
+        )
+    }
+
+    fn gather_tiled_impl_mode(
+        &self,
+        x: &Array,
+        ids: &Array,
+        lhs_indices: Option<&Array>,
+        tile_rows: i32,
+        other: Option<&GroupedLinear>,
+        block_k: i32,
+        adaptive: bool,
+        live: bool,
+    ) -> Result<Vec<Array>> {
         let adaptive = adaptive && tile_rows == 64 && block_k == 64;
         const BN: i32 = 64;
         const THREADS: i32 = 256;
@@ -668,7 +704,11 @@ for (int i = 0; i < 2; ++i) {
         let pair = other.is_some();
         let other = other.unwrap_or(self);
         let kernel = MetalKernel::new(
-            "giga_moe_sorted_q8_bn64",
+            if live {
+                "giga_moe_sorted_q8_bn64_live"
+            } else {
+                "giga_moe_sorted_q8_bn64"
+            },
             &[
                 "x",
                 "w0",
@@ -758,6 +798,7 @@ auto compute_rows = [&](auto tile) {
         a_c[s] = (i % (BK / LDV)) * LDV;
     }
     for (int begin_row = begin; begin_row < end; begin_row += ROWS) {
+        const int live_rows = min(ROWS, end - begin_row);
         device const bfloat* a_src[SA];
         bool a_valid[SA];
 #pragma clang loop unroll(full)
@@ -838,6 +879,7 @@ auto compute_rows = [&](auto tile) {
                 simdgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(full)
                 for (int i = 0; i < TM; ++i) {
+                    if (LIVE && tm + i * 8 * WM >= live_rows) continue;
                     const threadgroup bfloat* ap = a_base + (i * 8 * WM) * LDS + kk;
                     reinterpret_cast<thread float2&>(a[i].thread_elements()) =
                         float2(float(ap[0]), float(ap[1]));
@@ -852,6 +894,7 @@ auto compute_rows = [&](auto tile) {
                 simdgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(full)
                 for (int i = 0; i < TM; ++i) {
+                    if (LIVE && tm + i * 8 * WM >= live_rows) continue;
 #pragma clang loop unroll(full)
                     for (int jj = 0; jj < TN; ++jj) {
                         const int j = (i % 2) ? (TN - 1 - jj) : jj;
@@ -926,6 +969,7 @@ else compute_rows(metal::integral_constant<int, BM>{});
                         ("GATHER".into(), TemplateArg::Bool(gather_rows)),
                         ("PAIR".into(), TemplateArg::Bool(pair)),
                         ("ADAPTIVE".into(), TemplateArg::Bool(adaptive)),
+                        ("LIVE".into(), TemplateArg::Bool(live)),
                     ],
                     ..Default::default()
                 },
@@ -1770,6 +1814,11 @@ if (thread_index_in_threadgroup == 0) {
             },
         )?)
     }
+}
+
+fn live_q8_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_LIVE").as_deref() == Ok("on"))
 }
 
 fn offset_down_enabled() -> bool {
@@ -2972,6 +3021,57 @@ mod tests {
         let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
         let actual = linear.gather_offset_down(&x, &ids).unwrap();
         assert_same_bf16(&actual, &expected);
+    }
+
+    fn assert_live_matches_custom(linear: &GroupedLinear, ids: &[u32], gather: bool) {
+        let rows = ids.len() as i32;
+        let inputs = linear.weight.shape()[2] * 4;
+        let values = (0..rows as usize * inputs as usize)
+            .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[rows, 1, inputs]);
+        let ids = Array::from_slice(ids, &[rows]);
+        let lhs_values = (0..rows as u32).rev().collect::<Vec<_>>();
+        let lhs = Array::from_slice(&lhs_values, &[rows]);
+        let lhs = gather.then_some(&lhs);
+        let expected = linear
+            .gather_tiled_impl(&x, &ids, lhs, 32, None, 64, false)
+            .unwrap()
+            .remove(0);
+        let actual = linear.gather_tiled_live(&x, &ids, lhs).unwrap();
+        assert_same_bf16(&actual, &expected);
+    }
+
+    #[test]
+    fn live_inner_rows_match_custom_bitwise_at_8_16_32_boundaries() {
+        let linear = grouped_q8_linear(7, 64, 128);
+        for rows in [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 130] {
+            let mut ids = (0..rows)
+                .map(|row| ((row * 37 + row / 3) % 7) as u32)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            for gather in [false, true] {
+                assert_live_matches_custom(&linear, &ids, gather);
+            }
+        }
+        for rows in [1, 8, 16, 17, 32, 33] {
+            for gather in [false, true] {
+                assert_live_matches_custom(&linear, &vec![3; rows], gather);
+            }
+        }
+    }
+
+    #[test]
+    fn live_inner_rows_match_custom_bitwise_at_gigachat_shapes() {
+        let mut ids = (0..1024)
+            .map(|row| ((row * 37 + row / 3) % 192) as u32)
+            .collect::<Vec<_>>();
+        ids[..127].fill(0);
+        ids.sort_unstable();
+        for (outputs, inputs, gather) in [(768, 2560, true), (2560, 768, false)] {
+            let linear = grouped_q8_linear(192, outputs, inputs);
+            assert_live_matches_custom(&linear, &ids, gather);
+        }
     }
 
     #[test]

@@ -77,6 +77,14 @@ Three good candidate process means are 340.7/338.6/339.7 tok/s, but the fourth i
 
 A second two-round campaign increased both arms to seven warmups. No severe tail recurred; default/candidate pooled TTFT means are 0.39/0.38 s and throughput means are 332.5/335.5 tok/s, with candidate median 340.8 versus 333.2 tok/s. However, one candidate process still regresses to 321.4 tok/s against its 330.7 tok/s paired default, while the other round improves. This is only a 0.9% pooled mean gain without consistent paired-process no-regression. The exact scheduler remains unpromoted; no default, README core value, or target changes. Raw reports are under `target/research-qwen4-scheduling/`.
 
+## M32 live-inner-row rejection
+
+`GIGA_MOE_Q8_LIVE=on` selects a separate small-M experiment with M32 outer expert tiles and live 8/16/32-row inner fragments. It keeps the existing fixed expert grid; **it is not Splash's indirect live-tile dispatch**. Gate/up and down remain separate, and the default is unchanged.
+
+Synthetic mixed/repeated/empty-expert routes cover 1/2/7/8/9/15/16/17/31/32/33/65/130 slots, reversed gather indices, and both real projection shapes. The candidate matches the original custom BM32/BK64 kernel bitwise at every case. This is not stock-MLX bitwise parity. Russian seven-token IDs and deterministic 128 hash `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61` match, but fixed64 changes to `2ef4af747dee9b74c6b40fcc78b44cf8d3a7c4bbdcd4019eb6a21bce8fbd9b73`, so the path fails the real numerical gate.
+
+A warm 128 screen with two warmups and five samples retains TTFT mean/median/range of **0.48/0.48/0.47–0.50 s** and **265.9/268.5/255.0–272.6 tok/s**, versus the 331.7 tok/s core default. Peak memory is 37.52 GiB. Full ABBA is not justified after both numerical rejection and a clear screening regression. The candidate remains opt-in with no performance claim. Raw reports are under `target/research-qwen4-scheduling/`.
+
 ## Final-layer MoE row-pruning rejection
 
 The opt-in `GIGA_FINAL_MOE=last-row` path preserves every final-layer attention/state update and computes only the final row of the last layer's MoE and following residual/norm. It runs only for ordinary single-request prefill's final chunk; batch and NextN/DFlash paths remain unchanged. Unset or other values preserve the default. This follows Splash's read-row pruning mechanism, with no assumption that its other-model gain transfers.
