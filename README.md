@@ -80,7 +80,7 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-token workloads. Values are warm mean throughput; Qwen4 uses oQ4e with MTP off, while GigaChat uses Q8. Full conditions, ranges, cold runs, output checks, and historical results are in [benchmark evidence](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-token workloads. Reported rates and times are arithmetic means; Qwen4 uses oQ4e with MTP off, while GigaChat uses Q8. Full conditions, ranges, cold runs, output checks, and historical results are in [benchmark evidence](docs/BENCHMARKS.md).
 
 ### Warm prefill tok/s
 
@@ -91,27 +91,54 @@ Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-
 | GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | 620.1 | 656.9 | 624.2 |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
 
-### TTFT and cold prefill
+### Warm TTFT, s
 
-TTFT is in seconds; cold prefill is in tok/s. Cold applerum/Qwen4 values are means of two fresh processes.
+| Model | Implementation | 128 | 512 | 1024 | 2048 |
+|---|---|---:|---:|---:|---:|
+| GigaChat4-37B Q8 | lesa80 Python | 4.73 | 22.06 | 139.28 | — |
+| GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | **0.76** | **1.51** | **2.91** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | 0.83 | 1.56 | 3.28 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 | 0.81 | 1.77 | 3.63 |
 
-| Model | Implementation | Warm TTFT<br>128 | Warm TTFT<br>512 | Warm TTFT<br>1024 | Warm TTFT<br>2048 | Cold TTFT<br>128 | Cold TTFT<br>512 | Cold TTFT<br>1024 | Cold TTFT<br>2048 | Cold prefill<br>128 | Cold prefill<br>512 | Cold prefill<br>1024 | Cold prefill<br>2048 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| GigaChat4-37B Q8 | lesa80 Python | 4.73 | 22.06 | 139.28 | — | 8.96 | 23.74 | 88.52 | — | 14.3 | 21.6 | 11.6 | — |
-| GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | **0.76** | **1.51** | **2.91** | 2.37 | 3.97 | 5.25 | 5.73 | 54.0 | 138.3 | 195.1 | 357.2 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | 0.83 | 1.56 | 3.28 | 4.61 | 4.29 | 4.56 | 8.72 | 27.8 | 119.6 | 224.5 | 235.8 |
-| Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 | 0.81 | 1.77 | 3.63 | **1.70** | **2.53** | **3.33** | **5.00** | **79.5** | **202.6** | **307.5** | **409.3** |
+### Warm decode and round trip
 
-### Decode and round trip
-
-Fixed64 uses 19 input IDs and 64 greedy output tokens. Round-trip throughput includes prefill and detokenization.
+Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-trip throughput includes prefill and detokenization.
 
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 25.4 | — |
-| GigaChat4-37B Q8 | applerum MLX-LM | **45.2** | **41.8** |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | 43.6 | 41.4 |
-| Qwen4-35B-A3B oQ4e | MLX-VLM | 41.5 | 36.8 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 45.2 | 41.8 |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **45.5** | **43.1** |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | 42.4 | 39.7 |
+
+### Cold prefill tok/s
+
+| Model | Implementation | 128 | 512 | 1024 | 2048 |
+|---|---|---:|---:|---:|---:|
+| GigaChat4-37B Q8 | lesa80 Python | 14.3 | 21.6 | 11.6 | — |
+| GigaChat4-37B Q8 | applerum MLX-LM | 54.0 | 138.3 | 195.1 | 357.2 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 27.8 | 119.6 | 224.5 | 235.8 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | **79.5** | **202.6** | **307.5** | **409.3** |
+
+### Cold TTFT, s
+
+| Model | Implementation | 128 | 512 | 1024 | 2048 |
+|---|---|---:|---:|---:|---:|
+| GigaChat4-37B Q8 | lesa80 Python | 8.96 | 23.74 | 88.52 | — |
+| GigaChat4-37B Q8 | applerum MLX-LM | 2.37 | 3.97 | 5.25 | 5.73 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 4.61 | 4.29 | 4.56 | 8.72 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | **1.70** | **2.53** | **3.33** | **5.00** |
+
+### Cold decode and round trip
+
+Cold values are means of two fresh fixed64 processes.
+
+| Model | Implementation | Decode tok/s | Round-trip output tok/s |
+|---|---|---:|---:|
+| GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
+| GigaChat4-37B Q8 | applerum MLX-LM | **44.5** | 16.9 |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | 30.6 | 12.9 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | **20.7** |
 
 Gigapepyaka combines Rust-owned execution, MLX, and custom Metal kernels with shape-specific expert and GDN paths. It uses explicit local weights and provides repeatable benchmarks alongside a small OpenAI-compatible API. Implementation and numerical details are in the [user guide](docs/USER_GUIDE.md) and [optimization research](docs/RESEARCH.md).
 

@@ -74,7 +74,7 @@ A clean-`9d00082` fresh-process investigation adds deterministic 2048 coverage w
 
 ### Current external implementation baseline
 
-The merged applerum GigaChat4 backport at `1df9ea5fca6b180fb105f1680c5765d7579ec6e4` now provides a real MLX-LM comparison. Two fresh local campaigns at 128/512/1K/2K measure 422.6/675.1/676.9/704.0 prefill tok/s and 45.2 decode tok/s on the Russian fixed64 fixture. Gigapepyaka now leads at 128 tokens, while applerum retains the 512/1K/2K prefill and decode advantages. Upstream MLX-LM still has no `gigachat4` module; oMLX PR #5917 supplies only DFlash hooks, not the base architecture. Qwen4 now has real local MLX-VLM oQ4e results with MTP off: 352.6/628.8/577.9/564.1 prefill tok/s and 41.5/36.8 decode/round-trip tok/s; the public oMLX MTP session remains a separate cross-check. Full sources, output differences, and raw conditions are in `docs/RESEARCH.md` section 15 and `docs/BENCHMARKS.md`.
+The merged applerum GigaChat4 backport at `1df9ea5fca6b180fb105f1680c5765d7579ec6e4` now provides a real MLX-LM comparison. Two fresh local campaigns at 128/512/1K/2K measure 422.6/675.1/676.9/704.0 prefill tok/s and 45.2 decode tok/s on the Russian fixed64 fixture. Gigapepyaka now leads at 128 tokens and in warm fixed64 decode/round trip, while applerum retains the 512/1K/2K warm-prefill advantages. Upstream MLX-LM still has no `gigachat4` module; oMLX PR #5917 supplies only DFlash hooks, not the base architecture. Qwen4 now has real local MLX-VLM oQ4e results with MTP off: 352.6/628.8/577.9/564.1 prefill tok/s and 42.4/39.7 decode/round-trip tok/s on the corrected explicit-ID fixture; the public oMLX MTP session remains a separate cross-check. Full sources, output differences, and raw conditions are in `docs/RESEARCH.md` section 15 and `docs/BENCHMARKS.md`.
 
 ### Official inference optimizations to adapt
 
@@ -110,7 +110,7 @@ Qualify ordinary, non-speculative decode before speculative modes.
 
 | Metric | Current | Public Qwen reference | Target |
 |---|---:|---:|---:|
-| Ordinary decode, speculation off | 43.6 tok/s, 64-token instant prompt | 53.7 tok/s at 1K | >=54.0 tok/s |
+| Ordinary decode, speculation off | 45.5 tok/s, 64-token instant prompt | 53.7 tok/s at 1K | >=54.0 tok/s |
 | One-proposal NextN | 36.4 tok/s, same prompt; 15.8% slower than its off control | 53.7 tok/s at 1K | Opt-in until no net regression |
 | Seven-proposal DFlash2 | 33.0 tok/s, same prompt; 24.1% slower than current off | 53.7 tok/s at 1K | Opt-in correctness mode; no speedup |
 | Ordinary TPOT | 22.94 ms, same prompt | 18.62 ms | <=18.60 ms |

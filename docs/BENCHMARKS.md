@@ -456,6 +456,24 @@ The fixed64 text fixture used the same ABBA process counts, 19 input tokens, 64 
 
 Warm decode differs by less than 0.1% between arms and round-trip means are identical at displayed precision; the earlier direct-decode regression is gone. Two cold processes per arm retain lower candidate decode/round-trip means, but both arms use the same legacy decode and this small distribution does not establish a code-path regression. The established 43.5 decode and 41.3 round-trip tok/s core values remain unchanged. Direct prefill is promoted only through 1024 total/chunk tokens; decode and 2K stay legacy, and `GIGA_GDN_CONV=legacy` preserves the original prefill fallback.
 
+## T=1 prefill-kernel GDN decode promotion
+
+The previous `GIGA_GDN_RECURRENT=fused` diagnostic uses 32 lanes per value row and does not reproduce MLX's reduction order. The new `prefill` mode instead calls the already tested four-lane prefill recurrence with T=1, preserving the exact partial reductions, BF16 beta, FP32 decay/state, and readout scaling. Four GigaChat-sized decode steps from a nonzero state match the original tensor implementation bitwise for both output and state.
+
+Two fresh-process warm ABBA rounds used two warmups and five fixed64 samples per process:
+
+| Metric | Original recurrence | T=1 prefill kernel |
+|---|---:|---:|
+| Decode mean/median/range, tok/s | 43.3 / 43.5 / 41.6–43.6 | **45.5 / 45.5 / 45.4–45.6** |
+| Round-trip output mean/median/range, tok/s | 41.1 / 41.3 / 39.5–41.4 | **43.1 / 43.1 / 42.9–43.1** |
+| TPOT mean, ms | 23.10 | **22.00** |
+| Round trip mean, s | 1.56 | **1.49** |
+| Peak MLX memory, GiB | 37.39 | 37.39 |
+
+Both rounds favor the candidate. The result exceeds applerum's 45.2 decode and 41.8 round-trip tok/s while retaining fixed64 SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` in every warmup/sample.
+
+Four cold processes per arm give 30.6/30.6 decode tok/s and 12.8/12.9 round-trip output tok/s for original/candidate; TTFT means are 2.93/2.90 s. Opposite round directions and overlapping ranges establish cold neutrality rather than a separated cold win. The mode is now the default at GigaChat's shape. `GIGA_GDN_RECURRENT=legacy` restores the original recurrence; `fused` retains the older diagnostic. Raw reports are `target/applerum-parity/prefill-recurrent-*.json`.
+
 ## Compiled M=1 MoE decode experiment
 
 A working tree based on clean, pushed `9302575` adds a fixed-shape compiled graph for grouped-Q8 `Moe::forward` on one-dimensional decode inputs. The graph contains FP32 router projection/sigmoid, correction-biased `argpartition`, raw-score normalization, three gathered stock-MLX Q8 projections, clipped SwiGLU, FP32 weighted reduction with BF16 rounding, the shared Q8 expert, and shared-expert addition. Router and expert arrays are inputs rather than captured per-layer constants, so all 31 MoE layers reuse one specialization per epsilon policy. Compilation is fixed-shape (`shapeless=false`), not shapeless. Dynamic recurrent/attention state and cache mutation remain outside the graph. `GIGA_MOE_DECODE=compiled` selects the candidate; unset, `eager`, or any other value retains the existing eager default. Legacy host-selected experts, non-M=1 inputs, dense shared experts, and all prefill paths bypass the candidate.
@@ -1080,7 +1098,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 
 Applerum deterministic output IDs match this version at every measured size. Local Qwen4 runs use the same raw IDs, MLX 0.32.5, MLX-VLM 0.8.3, 1024-token prefill chunks, and ordinary greedy decoding without MTP. Its warm TTFT means are 0.36/0.81/1.77/3.63 s. The public oMLX session remains a separate oQ4e+MTP cross-check, not the source of the local table.
 
-For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 43.6/41.4 for this version and 25.4/— for warm previous Python. Local Qwen4 measures **41.5 decode tok/s** and **36.8 round-trip output tok/s** on the same raw 19-ID/64-output fixture; its fixed64 SHA-256 is `d86e5304a0342e7a2558e65040bce9db2954ab03b01593033e35628991ecbfb4`. The public oQ4e+MTP session's 37.0 decode tok/s remains a separate cross-check. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-{prefill,fixed64}.json`; the ignored harnesses are `target/applerum_raw_bench.py` and `target/qwen_raw_bench.py`.
+For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 45.5/43.1 for this version and 25.4/— for warm previous Python. Local Qwen4 measures **42.4 decode tok/s** and **39.7 round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its fixed64 SHA-256 is `19a4586aa23cacd48fafc48274399fb5fb29ad3d234c2ab376c19466deb888a8`. An earlier 41.5/36.8 result used generated 19-token input and is superseded by the explicit-ID harness. The public oQ4e+MTP session's 37.0 decode tok/s remains a separate cross-check. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py` and `target/qwen_raw_bench.py`.
 
 ### Cross-runtime TTFT and cold prefill
 
@@ -1095,13 +1113,26 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 
 Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; Qwen4 ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Qwen4's first-token hash is `c9ef9bd66be720a334bfda5cb425f28b35f20c5c82cf95c86a41995bdaab34c9` at each size. Raw reports are under `target/comparison-cold/`.
 
+### Cold fixed64 decode and round trip
+
+All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with no warmup and two fresh processes per implementation. Python runs the original `old/benchmark.py` ordinary decoder; its first-touch JIT varies sharply between the two processes, so the pooled mean is retained rather than selecting the faster second run.
+
+| Model | Implementation | Cold decode tok/s | Cold round-trip output tok/s |
+|---|---|---:|---:|
+| GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
+| GigaChat4-37B Q8 | applerum MLX-LM | **44.5** | 16.9 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 30.6 | 12.9 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | **20.7** |
+
+Cold decode ranges are 12.4–24.9 Python, 44.3–44.8 applerum, 28.4–31.9 Gigapepyaka, and 38.2–39.2 Qwen4 tok/s. Cold round-trip ranges are 7.2–16.9/16.8–17.1/12.0–13.4/20.3–21.1 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Qwen4's is `19a4586aa23cacd48fafc48274399fb5fb29ad3d234c2ab376c19466deb888a8`; Gigapepyaka retains its golden. Raw reports are `target/comparison-cold/{python,applerum,qwen4}-fixed64-*.json`.
+
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen reference | Status |
 |---|---:|---:|---|
 | 1K prefill | 556.8 tok/s | 779.2 tok/s | 71.5%; parity not reached |
 | 1K TTFT | 1.84 s | 1.35 s target | Target not reached |
-| Ordinary decode, speculation off | 43.6 tok/s | 53.7 tok/s | 81.2%; parity not reached |
+| Ordinary decode, speculation off | 45.5 tok/s | 53.7 tok/s | 84.7%; raw Qwen parity not reached; above applerum's 45.2 |
 | One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than its 43.5 tok/s off control; opt-in |
 | 4K decode | Not cleanly measured | 45.3 tok/s | Open |

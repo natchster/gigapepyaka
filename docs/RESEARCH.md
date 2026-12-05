@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **556.8 warm prefill tok/s at 1K** and **43.6 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **656.9 warm prefill tok/s at 1K** and **45.5 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
 
 ## Current implementation facts
 
@@ -344,9 +344,9 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 
 Two fresh campaigns pool to warm TTFT means of 0.30/0.76/1.51/2.91 s. Its ranges are tight in this campaign: 0.30–0.30/0.76–0.76/1.48–1.52/2.85–2.95 s. This establishes a significant remaining prefill gap and a better current mainstream baseline than the original Python implementation.
 
-For raw Russian acceptance IDs with 64 greedy outputs, two fresh applerum processes measure **45.2 decode tok/s**, **1.53 s round trip**, and **41.8 round-trip output tok/s**, versus current Gigapepyaka 43.6/1.55/41.4. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
+For raw Russian acceptance IDs with 64 greedy outputs, two fresh applerum processes measure **45.2 decode tok/s**, **1.53 s round trip**, and **41.8 round-trip output tok/s**, versus current Gigapepyaka 45.5/1.49/43.1. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
 
-The pinned `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` checkpoint at `1818a053e7a73515b84be7661dd628c4db7e375f` downloaded successfully after resuming. Real local MLX-VLM 0.8.3/MLX 0.32.5 runs with MTP off measure **352.6/628.8/577.9/564.1 prefill tok/s** at 128/512/1K/2K and **41.5 decode / 36.8 round-trip tok/s** on the raw 19-ID fixed64 fixture. The public [oMLX M4 Pro/48 GB session](https://omlx.ai/benchmarks/performance/8buc8ean) remains a separate oQ4e+MTP cross-check at 661.4/37.0 tok/s at 1K, not the source of the local table.
+The pinned `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` checkpoint at `1818a053e7a73515b84be7661dd628c4db7e375f` downloaded successfully after resuming. Real local MLX-VLM 0.8.3/MLX 0.32.5 runs with MTP off measure **352.6/628.8/577.9/564.1 prefill tok/s** at 128/512/1K/2K. After correcting the harness to accept the Russian fixture's explicit 19 IDs, fixed64 measures **42.4 decode / 39.7 round-trip tok/s** with SHA-256 `19a4586aa23cacd48fafc48274399fb5fb29ad3d234c2ab376c19466deb888a8`; the earlier 41.5/36.8 result used generated IDs and is superseded. The public [oMLX M4 Pro/48 GB session](https://omlx.ai/benchmarks/performance/8buc8ean) remains a separate oQ4e+MTP cross-check at 661.4/37.0 tok/s at 1K, not the source of the local table.
 
 ## 16. Applerum performance analysis and sorted-RHS promotion
 
@@ -481,10 +481,10 @@ This corresponds to approximately 20.97 ms TPOT. A sensitivity scenario that inc
 Active-weight equivalents are not measured DRAM counters:
 
 - Public Qwen: 53.7 × 3.2322 = 173.6 GB/s, 63.6% of theoretical bandwidth.
-- Current GigaChat: 43.6 × 3.64 = 158.7 GB/s, 58.2%.
+- Current GigaChat: 45.5 × 3.64 = 165.6 GB/s, 60.7%.
 - GigaChat at raw 54 tok/s: 196.6 GB/s, 72.0%.
 
-Thus raw 54 tok/s requires about 12% more active-weight bandwidth than the public Qwen result before cache/state traffic. Current short-context GigaChat is about 91% of the weight-only normalized reference, or 91–95% across the 1K traffic scenarios, rather than 81% of raw Qwen throughput.
+Thus raw 54 tok/s requires about 12% more active-weight bandwidth than the public Qwen result before cache/state traffic. Current short-context GigaChat is about 95% of the weight-only normalized reference, or 95–99% across the 1K traffic scenarios, rather than 85% of raw Qwen throughput.
 
 This does not convert GigaChat's existing short-prompt measurement into a measured 1K result. The public Qwen figure is at 1K, while the current GigaChat decode measurement uses a short instant prompt. Do not extrapolate the scenario directly to 4K/8K; DSA selection, indexer work, and Qwen KV growth differ above 2048 tokens.
 

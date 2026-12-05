@@ -892,15 +892,46 @@ fn recurrent_step_decode(
     dt_bias: &Array,
     shape: &GatedDeltaNetShape,
 ) -> Result<(Array, Array)> {
-    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FUSED.get_or_init(|| std::env::var("GIGA_GDN_RECURRENT").as_deref() == Ok("fused")) {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("GIGA_GDN_RECURRENT").as_deref() {
+        Ok("fused") => 1,
+        Ok("legacy") => 0,
+        _ => 2,
+    });
+    if mode == 1 {
         fused_recurrent_step(state, q, k, v, b, a, a_log, dt_bias, shape)
+    } else if mode == 2 && *shape == GatedDeltaNetShape::GIGACHAT4 {
+        prefill_recurrent_step(state, q, k, v, b, a, a_log, dt_bias, shape)
     } else {
         let q = normalize_and_repeat(q, shape)?;
         let k = normalize_and_repeat(k, shape)?;
         let decay = decay_factor(a, a_log, dt_bias)?;
         recurrent_step(state, &q, &k, v, b, &decay, shape)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_recurrent_step(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    b: &Array,
+    a: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    let q = normalize_and_repeat(q, shape)?.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
+    let k = normalize_and_repeat(k, shape)?.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
+    let v = v.reshape(&[1, shape.num_value_heads * shape.head_dim])?;
+    let beta = nn::sigmoid(b)?.reshape(&[1, shape.num_value_heads])?;
+    let decay = decay_factor(a, a_log, dt_bias)?.reshape(&[1, shape.num_value_heads])?;
+    let (state, out) = fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape)?;
+    Ok((
+        state,
+        out.reshape(&[shape.num_value_heads, shape.head_dim])?,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2201,7 +2232,7 @@ mod tests {
         }
     }
 
-    fn assert_fused_recurrent_matches_legacy(shape: GatedDeltaNetShape, steps: usize) {
+    fn assert_recurrent_matches_legacy(shape: GatedDeltaNetShape, steps: usize, use_prefill: bool) {
         let heads = shape.num_value_heads as usize;
         let key_heads = shape.num_key_heads as usize;
         let dim = shape.head_dim as usize;
@@ -2268,24 +2299,29 @@ mod tests {
                 &shape,
             )
             .unwrap();
-            let (next_actual, actual_out) =
+            let (next_actual, actual_out) = if use_prefill {
+                prefill_recurrent_step(&actual_state, &q, &k, &v, &b, &a, &a_log, &dt_bias, &shape)
+                    .unwrap()
+            } else {
                 fused_recurrent_step(&actual_state, &q, &k, &v, &b, &a, &a_log, &dt_bias, &shape)
-                    .unwrap();
+                    .unwrap()
+            };
 
             assert_eq!(next_actual.shape(), [heads as i32, dim as i32, dim as i32]);
             assert_eq!(next_actual.dtype(), Dtype::Float32);
             assert_eq!(actual_out.shape(), [heads as i32, dim as i32]);
             assert_eq!(actual_out.dtype(), Dtype::Float32);
-            assert_close(
-                &next_actual.to_vec_exact::<f32>().unwrap(),
-                &next_expected.to_vec_exact::<f32>().unwrap(),
-                2e-5,
-            );
-            assert_close(
-                &actual_out.to_vec_exact::<f32>().unwrap(),
-                &expected_out.to_vec_exact::<f32>().unwrap(),
-                2e-5,
-            );
+            let actual_state_values = next_actual.to_vec_exact::<f32>().unwrap();
+            let expected_state_values = next_expected.to_vec_exact::<f32>().unwrap();
+            let actual_out_values = actual_out.to_vec_exact::<f32>().unwrap();
+            let expected_out_values = expected_out.to_vec_exact::<f32>().unwrap();
+            if use_prefill {
+                assert_eq!(actual_state_values, expected_state_values);
+                assert_eq!(actual_out_values, expected_out_values);
+            } else {
+                assert_close(&actual_state_values, &expected_state_values, 2e-5);
+                assert_close(&actual_out_values, &expected_out_values, 2e-5);
+            }
             expected_state = next_expected;
             actual_state = next_actual;
         }
@@ -2293,12 +2329,17 @@ mod tests {
 
     #[test]
     fn fused_recurrent_matches_legacy_from_nonzero_state_with_zero_norms_over_multiple_steps() {
-        assert_fused_recurrent_matches_legacy(GatedDeltaNetShape::new(3, 2, 4, 4), 4);
+        assert_recurrent_matches_legacy(GatedDeltaNetShape::new(3, 2, 4, 4), 4, false);
     }
 
     #[test]
     fn fused_recurrent_matches_legacy_with_gigachat4_dimensions() {
-        assert_fused_recurrent_matches_legacy(GatedDeltaNetShape::GIGACHAT4, 2);
+        assert_recurrent_matches_legacy(GatedDeltaNetShape::GIGACHAT4, 2, false);
+    }
+
+    #[test]
+    fn prefill_recurrent_decode_matches_legacy_bitwise() {
+        assert_recurrent_matches_legacy(GatedDeltaNetShape::GIGACHAT4, 4, true);
     }
 
     #[test]
