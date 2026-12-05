@@ -353,9 +353,196 @@ impl GroupedLinear {
     ) -> Result<Array> {
         if sorted && tiled_q8_enabled() && ids.shape()[0] >= self.weight.shape()[0] * 8 {
             self.gather_tiled(x, ids, lhs_indices)
+        } else if sorted
+            && lhs_indices.is_none()
+            && offset_down_enabled()
+            && ids.shape()[0] >= self.weight.shape()[0] * 4
+            && ids.shape()[0] < self.weight.shape()[0] * 8
+        {
+            self.gather_offset_down(x, ids)
         } else {
             self.gather_mlx(x, ids, lhs_indices, sorted)
         }
+    }
+
+    fn gather_offset_down(&self, x: &Array, ids: &Array) -> Result<Array> {
+        let rows = ids.shape()[0];
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        if x.ndim() != 3
+            || x.shape()[0] != rows
+            || x.shape()[1] != 1
+            || x.dtype() != Dtype::Bfloat16
+            || ids.ndim() != 1
+            || ids.dtype() != Dtype::Uint32
+            || self.weight.shape() != [experts, outputs, inputs / 4]
+            || self.scales.shape() != [experts, outputs, inputs / 64]
+            || self.biases.shape() != self.scales.shape()
+            || self.scales.dtype() != Dtype::Bfloat16
+            || self.biases.dtype() != Dtype::Bfloat16
+            || rows == 0
+            || inputs % 32 != 0
+            || outputs % 32 != 0
+        {
+            return Err(Exception::custom(
+                "expert-offset down requires sorted BF16 rows and aligned affine Q8 shapes",
+            ));
+        }
+        let offsets = expert_offsets(ids, experts)?;
+        let kernel = MetalKernel::new(
+            "giga_moe_offset_down_bm16",
+            &["x", "w", "scales", "biases", "offsets"],
+            &["out"],
+            r#"
+// Scheduling and affine tile structure adapted from MLX PR #4572 (MIT).
+// Copyright © 2026 Apple Inc.
+constexpr int BM = 16;
+constexpr int BN = 32;
+constexpr int BK = 32;
+constexpr int LDS = 40;
+threadgroup bfloat Xs[BM * LDS];
+threadgroup bfloat Ws[BN * LDS];
+const uint lane = thread_index_in_simdgroup;
+const uint tile = threadgroup_position_in_grid.y;
+int y_row = 0;
+int group = 0;
+short rows = 0;
+int tiles_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + lane;
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int n = (end - start + BM - 1) / BM;
+    int tiles_through = tiles_before + simd_prefix_inclusive_sum(n);
+    ushort owner = ushort(simd_sum(int(tiles_through <= int(tile))));
+    if (owner < 32) {
+        group = e + owner;
+        y_row = simd_shuffle(start, owner) +
+            (int(tile) - simd_shuffle(tiles_through - n, owner)) * BM;
+        rows = short(min(BM, simd_shuffle(end, owner) - y_row));
+        break;
+    }
+    tiles_before = simd_shuffle(tiles_through, 31);
+}
+if (rows == 0) return;
+const uint tid = thread_index_in_threadgroup;
+const int n0 = threadgroup_position_in_grid.x * BN;
+const int x_row = tid / 4;
+const int x_col = (tid % 4) * 8;
+const int w_row = tid / 2;
+const int w_pack = (tid % 2) * 4;
+device const bfloat* x_tile = x + size_t(y_row + x_row) * K + x_col;
+device const uint8_t* w_tile = (device const uint8_t*)w +
+    (size_t(group) * N + n0 + w_row) * K + w_pack * 4;
+device const bfloat* scale_tile = scales + (size_t(group) * N + n0 + w_row) * (K / 64);
+device const bfloat* bias_tile = biases + (size_t(group) * N + n0 + w_row) * (K / 64);
+threadgroup bfloat* x_dst = Xs + x_row * LDS + x_col;
+threadgroup bfloat* w_dst = Ws + w_row * LDS + w_pack * 4;
+const uint sg = simdgroup_index_in_threadgroup;
+const short qid = short(lane) / 4;
+const short fm = (qid & 4) + ((short(lane) / 2) % 4);
+const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
+const short tn = 8 * short(sg);
+simdgroup_float8x8 acc[2][2];
+#pragma clang loop unroll(full)
+for (int i = 0; i < 2; ++i)
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 2; ++j)
+        acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+for (int k0 = 0; k0 < K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (x_row < rows) {
+        *(threadgroup metal::vec<bfloat, 8>*)x_dst =
+            *(device const metal::vec<bfloat, 8>*)(x_tile + k0);
+    } else {
+        *(threadgroup metal::vec<bfloat, 8>*)x_dst = metal::vec<bfloat, 8>(0);
+    }
+    float scale = float(scale_tile[(k0 / 64)]);
+    float bias = float(bias_tile[(k0 / 64)]);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; ++i) {
+        w_dst[i] = bfloat(scale * w_tile[k0 + i] + bias);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const threadgroup bfloat* a_base = Xs + fm * LDS + fn;
+    const threadgroup bfloat* b_base = Ws + fm + (tn + fn) * LDS;
+#pragma clang loop unroll(full)
+    for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_float8x8 a[2], b[2];
+        simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 2; ++i) {
+            const threadgroup bfloat* ap = a_base + i * 8 * LDS + kk;
+            reinterpret_cast<thread float2&>(a[i].thread_elements()) =
+                float2(float(ap[0]), float(ap[1]));
+        }
+        simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 2; ++j) {
+            const threadgroup bfloat* bp = b_base + j * 16 * LDS + kk;
+            reinterpret_cast<thread float2&>(b[j].thread_elements()) =
+                float2(float(bp[0]), float(bp[LDS]));
+        }
+        simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 2; ++i) {
+#pragma clang loop unroll(full)
+            for (int jj = 0; jj < 2; ++jj) {
+                const int j = (i % 2) ? 1 - jj : jj;
+                simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+    }
+}
+#pragma clang loop unroll(full)
+for (int i = 0; i < 2; ++i) {
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 2; ++j) {
+        auto elements = acc[i][j].thread_elements();
+        int row = i * 8 + fm;
+        int column = n0 + tn + j * 16 + fn;
+        if (row >= rows) continue;
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 2; ++c) {
+            out[size_t(y_row + row) * N + column + c] = bfloat(elements[c]);
+        }
+    }
+}
+"#,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let tiles = std::cmp::min(rows, (rows + 15) / 16 + experts - 1);
+        let mut outputs = unsafe {
+            // SAFETY: scheduled tiles cover every sorted row exactly once; each tile reads only
+            // in-bounds expert weights and zero-fills invalid activation rows before MMA.
+            kernel.apply(
+                &[x, &self.weight, &self.scales, &self.biases, &offsets],
+                &[MetalKernelOutput {
+                    shape: vec![rows, 1, outputs],
+                    dtype: Dtype::Bfloat16,
+                }],
+                ((outputs / 32) * 64, tiles, 1),
+                (64, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("N".into(), TemplateArg::Int(outputs)),
+                        ("M".into(), TemplateArg::Int(rows)),
+                        ("E".into(), TemplateArg::Int(experts)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
     }
 
     fn gather_mlx(
@@ -1585,6 +1772,56 @@ if (thread_index_in_threadgroup == 0) {
     }
 }
 
+fn offset_down_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("down"))
+}
+
+fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
+    let rows = ids.shape()[0];
+    let kernel = MetalKernel::new(
+        "giga_moe_expert_offsets",
+        &["ids"],
+        &["offsets"],
+        r#"
+uint group = thread_position_in_grid.x;
+if (group >= E) return;
+int low = 0;
+int high = M;
+while (low < high) {
+    int middle = (low + high) / 2;
+    if (ids[middle] < group) low = middle + 1;
+    else high = middle;
+}
+offsets[group] = low;
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: ids is sorted and each group writes one lower-bound offset in [0, M].
+        kernel.apply(
+            &[ids],
+            &[MetalKernelOutput {
+                shape: vec![experts],
+                dtype: Dtype::Int32,
+            }],
+            (experts, 1, 1),
+            (64, 1, 1),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![
+                    ("M".into(), TemplateArg::Int(rows)),
+                    ("E".into(), TemplateArg::Int(experts)),
+                ],
+                ..Default::default()
+            },
+        )?
+    };
+    Ok(outputs.remove(0))
+}
+
 fn tiled_q8_enabled() -> bool {
     static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TILED.get_or_init(|| std::env::var("GIGA_MOE_Q8").as_deref() != Ok("mlx"))
@@ -2722,6 +2959,60 @@ mod tests {
         let unselected = reference_mlp(0.25 + 2.0 * 0.125);
         assert!(!ids.contains(&2));
         assert!(unselected[0] > 0.0);
+    }
+
+    fn assert_offset_down_matches_mlx(linear: &GroupedLinear, ids: &[u32]) {
+        let rows = ids.len() as i32;
+        let inputs = linear.weight.shape()[2] * 4;
+        let values = (0..rows as usize * inputs as usize)
+            .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[rows, 1, inputs]);
+        let ids = Array::from_slice(ids, &[rows]);
+        let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
+        let actual = linear.gather_offset_down(&x, &ids).unwrap();
+        assert_same_bf16(&actual, &expected);
+    }
+
+    #[test]
+    fn expert_offset_down_matches_stock_bitwise_at_row_and_expert_boundaries() {
+        let linear = grouped_q8_linear(7, 64, 128);
+        for rows in [28, 29, 31, 32, 33, 47, 48, 63, 64, 65, 127, 128, 130] {
+            let mut ids = (0..rows)
+                .map(|row| ((row * 37 + row / 3) % 7) as u32)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_offset_down_matches_mlx(&linear, &ids);
+        }
+        for rows in [32, 33, 128] {
+            assert_offset_down_matches_mlx(&linear, &vec![3; rows]);
+        }
+        let mut sparse = vec![0, 0, 6];
+        sparse.resize(28, 3);
+        sparse.sort_unstable();
+        assert_offset_down_matches_mlx(&linear, &sparse);
+    }
+
+    #[test]
+    fn expert_offset_down_matches_stock_bitwise_at_gigachat_shape() {
+        let counts = [
+            2_u32, 6, 6, 2, 5, 2, 2, 6, 7, 1, 5, 4, 9, 5, 2, 7, 2, 2, 2, 6, 16, 15, 10, 11, 7, 3,
+            1, 7, 26, 4, 5, 7, 1, 3, 5, 4, 10, 6, 0, 13, 10, 1, 2, 3, 0, 4, 13, 4, 10, 1, 8, 0, 4,
+            7, 3, 2, 2, 13, 7, 7, 6, 2, 5, 2, 22, 9, 8, 3, 10, 5, 0, 0, 5, 5, 4, 2, 3, 0, 16, 2, 9,
+            7, 3, 1, 14, 7, 4, 12, 4, 8, 1, 3, 11, 3, 2, 5, 2, 7, 3, 10, 4, 7, 4, 3, 4, 10, 6, 5,
+            1, 4, 3, 0, 2, 8, 22, 7, 1, 3, 5, 5, 0, 2, 2, 1, 0, 1, 3, 2, 2, 1, 3, 2, 2, 2, 4, 10,
+            11, 4, 4, 18, 5, 5, 3, 4, 2, 41, 12, 6, 2, 3, 3, 9, 0, 2, 3, 0, 1, 9, 2, 4, 10, 2, 3,
+            2, 11, 1, 7, 3, 7, 3, 2, 4, 6, 1, 5, 4, 4, 5, 7, 4, 1, 5, 7, 6, 5, 3, 4, 5, 7, 18, 8,
+            7,
+        ];
+        let ids = counts
+            .iter()
+            .enumerate()
+            .flat_map(|(expert, &count)| std::iter::repeat_n(expert as u32, count as usize))
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 1024);
+        let linear = grouped_q8_linear(192, 2560, 768);
+        assert_offset_down_matches_mlx(&linear, &ids);
     }
 
     #[test]

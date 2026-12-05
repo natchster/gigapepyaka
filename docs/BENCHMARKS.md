@@ -60,6 +60,23 @@ A 2026-12-05 probe evaluated the expert-offset scheduler from [MLX PR #4572](htt
 
 The combined two-gate/up-plus-down time falls 6.1%, primarily from down. This is exact isolated evidence that justifies a down-only scheduler port, not a whole-backend upgrade or an end-to-end performance claim. The 0.32.4 full-model numerical rejection remains controlling. Raw JSONL is under `target/research-qwen4-scheduling/`.
 
+## Down-only expert-offset scheduler experiment
+
+`GIGA_MOE_Q8_OFFSETS=down` enables a stock-derived BM=16/BN=32/BK=32 down-projection kernel only for sorted RHS shapes with four to eight slots per expert. One launch computes expert lower bounds; the main launch assigns each row tile to one expert and retains the original two-simdgroup FP32 matrix arithmetic, BF16 activation/weight staging, dequantization expression, and output rounding. Gate/up, other occupancies, decode, and large custom prefill are unchanged. Unset or other values preserve stock MLX.
+
+The candidate matches stock `gather_qmm` **bitwise** across mixed/empty/single-expert routes and 28–130-slot boundary cases, and at the real `(E=192,N=2560,K=768)` shape with the measured 1,024-slot 128-token histogram. Russian seven-token IDs, fixed64 SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`, and deterministic 128 SHA-256 `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61` all match.
+
+Two fresh-process warm ABBA rounds used two warmups and five samples per process:
+
+| Arm | TTFT mean/median/range, s | Prefill mean/median/range, tok/s |
+|---|---:|---:|
+| Default | 0.39 / 0.39 / 0.38–0.45 | 327.1 / 332.5 / 282.1–333.6 |
+| Offset down | 1.09 / 0.38 / 0.37–6.26 | 287.5 / 341.0 / 20.4–341.5 |
+
+Three good candidate process means are 340.7/338.6/339.7 tok/s, but the fourth is 131.0 tok/s and decays from a 6.26 s maximum to 0.38 s over five samples. All are retained. The favorable median cannot hide the mean regression.
+
+A second two-round campaign increased both arms to seven warmups. No severe tail recurred; default/candidate pooled TTFT means are 0.39/0.38 s and throughput means are 332.5/335.5 tok/s, with candidate median 340.8 versus 333.2 tok/s. However, one candidate process still regresses to 321.4 tok/s against its 330.7 tok/s paired default, while the other round improves. This is only a 0.9% pooled mean gain without consistent paired-process no-regression. The exact scheduler remains unpromoted; no default, README core value, or target changes. Raw reports are under `target/research-qwen4-scheduling/`.
+
 ## Final-layer MoE row-pruning rejection
 
 The opt-in `GIGA_FINAL_MOE=last-row` path preserves every final-layer attention/state update and computes only the final row of the last layer's MoE and following residual/norm. It runs only for ordinary single-request prefill's final chunk; batch and NextN/DFlash paths remain unchanged. Unset or other values preserve the default. This follows Splash's read-row pruning mechanism, with no assumption that its other-model gain transfers.

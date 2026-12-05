@@ -248,12 +248,12 @@ MLX [PR #4572](https://github.com/ml-explore/mlx/pull/4572), included in 0.32.3+
 | Gate/up `(768,2560)` | 3.67 mean; 3.65 median | 3.63 mean; 3.61 median | 1.0% less time |
 | Down `(2560,768)` | 3.02 mean; 3.00 median | 2.46 mean; 2.43 median | 18.5% less time |
 
-The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result, not an end-to-end claim or permission to upgrade the numerically rejected whole backend. It justifies a down-only exact stock-derived scheduler port; gate/up remains stock. Raw reports are under `target/research-qwen4-scheduling/`.
+The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result, not an end-to-end claim or permission to upgrade the numerically rejected whole backend. The resulting down-only `GIGA_MOE_Q8_OFFSETS=down` port matches stock bitwise at boundary and real shapes, but full-model warm ABBA is not promotable: one two-warmup process has repeated multi-second tails, and seven-warmup rounds produce only 0.9% pooled mean gain with one paired-process regression. Gate/up remains stock. Full tables are in `docs/BENCHMARKS.md`; raw reports are under `target/research-qwen4-scheduling/`.
 
 ### Updated experiment order
 
-1. Port expert-offset BM16 scheduling to the down-only stock-compatible kernel, behind an explicit opt-in. Require bitwise stock output at real shapes, exact real hashes, and repeated end-to-end ABBA; do not combine it with live-row or fusion changes.
-2. If that succeeds, evaluate M32 outer tiles with live M8/M16/M32 inner products and indirect live-tile dispatch as a separate gate/up/down candidate. Keep the <=2-row column path separate because of reduction order.
+1. The down-only expert-offset BM16 port is implemented behind `GIGA_MOE_Q8_OFFSETS=down` with bitwise stock and real-hash checks, but fails consistent end-to-end no-regression and remains unpromoted. Do not combine it with live-row or fusion changes.
+2. Evaluate M32 outer tiles with live M8/M16/M32 inner products and indirect live-tile dispatch as a separate gate/up/down candidate. Keep the <=2-row column path separate because of reduction order.
 3. Final-row pruning remains `GIGA_FINAL_MOE=last-row` for diagnosis only; severe warm tails and mean regressions block promotion despite exact tested output/state.
 4. Broader GDN projection/prologue fusion and causal-convolution prefetch are later, independent experiments. Preserve GigaChat's BF16 beta, FP32 Q/K/decay/state, and exact fallback.
 
