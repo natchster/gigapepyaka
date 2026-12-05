@@ -1,12 +1,12 @@
 # Why? Because why not?
 
-![Gigapepyaka project cover](docs/giga.png)
-
 The name **Gigapepyaka** comes from a simple truth: I really have no idea why anybody would need it. But it is still fun, and I’ll keep supporting and updating it in the future.
 
 Gigapepyaka is an experimental, local-only **GigaChat4-37B-A4B-MLX-Q8** inference engine for Apple Silicon. Rust owns the model, state, CLI, and serving orchestration; MLX and custom Metal kernels perform computation. It provides a Splash-like, fixed-model engine with explicit local weights, no automatic model downloads, direct generation, benchmarks, and a small OpenAI-compatible API.
 
 Read the [user guide](docs/USER_GUIDE.md) for detailed operation, [benchmark evidence](docs/BENCHMARKS.md) for complete measurements and limitations, and [optimization research](docs/RESEARCH.md) for further MLX/Metal experiments. The technical roadmap is in [PLAN.md](docs/PLAN.md).
+
+![Gigapepyaka project cover](docs/giga.png)
 
 ## License and model sources
 
