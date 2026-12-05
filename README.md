@@ -84,27 +84,27 @@ Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vecto
 
 ### Prefill at different prompt sizes
 
-Warm prefill tok/s. The first three rows use the existing local GigaChat Q8 checkpoint and deterministic raw IDs. Qwen4 is a public comparison, not a controlled same-prompt result.
+Warm prefill tok/s. All rows use deterministic raw IDs and local checkpoints. Qwen4 uses oQ4e rather than GigaChat Q8.
 
 | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---:|---:|---:|---:|
 | Previous lesa80 Python implementation | 27.0 | 23.3 | 7.4 | — |
 | Current mainstream: applerum MLX-LM backport | **422.6** | **675.1** | **676.9** | **704.0** |
 | This version | **450.7** | 544.6 | 556.8 | 522.2 |
-| Qwen4-35B-A3B, [public oQ4e + MTP on M4 Pro/48 GB](https://omlx.ai/benchmarks/performance/8buc8ean) | — | — | 661.4 | — |
+| Qwen4-35B-A3B, [local MLX-VLM oQ4e, MTP off](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | 352.6 | 628.8 | 577.9 | 564.1 |
 
-This version's warm TTFT at 128/512/1024/2048 is 0.28/0.94/1.84/3.92 s; cold TTFT/throughput is 4.61 s/27.8, 4.46 s/114.8, 4.87 s/210.5, and 9.97 s/205.5 tok/s. The applerum values pool two fresh campaigns. Qwen4 uses different quantization and enables MTP. Full conditions, output hashes, memory, historical baselines, and rejected experiments are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+This version's warm TTFT at 128/512/1024/2048 is 0.28/0.94/1.84/3.92 s; cold TTFT/throughput is 4.61 s/27.8, 4.46 s/114.8, 4.87 s/210.5, and 9.97 s/205.5 tok/s. The applerum values pool two fresh campaigns. Qwen4 uses ordinary greedy decoding with MTP off; the public oMLX MTP-enabled session remains a cross-check in the docs. Full conditions, output hashes, memory, historical baselines, and rejected experiments are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Decode and text round trip
 
-The local rows use the real instant Russian prompt with 19 input tokens and 64 greedy output tokens. Qwen4 is the same public oQ4e+MTP session, with a different workload.
+The local rows use the real instant Russian fixture's 19 raw input IDs and 64 greedy output tokens. Qwen4 uses the same IDs with oQ4e and MTP off.
 
 | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---:|---:|
 | Previous lesa80 Python implementation, warm | 25.4 | — |
 | Current mainstream: applerum MLX-LM backport | **45.2** | **41.8** |
 | This version, speculation off | 43.6 | 41.4 |
-| Qwen4-35B-A3B, public oQ4e + MTP on M4 Pro/48 GB | 37.0 | — |
+| Qwen4-35B-A3B, local MLX-VLM oQ4e, MTP off | 41.5 | 36.8 |
 
 Applerum matches this version's seven-token Russian answer, but its fixed64 output later differs; full-sequence equivalence is not claimed. NextN and DFlash remain slower opt-in modes and are documented in the benchmark evidence.
 

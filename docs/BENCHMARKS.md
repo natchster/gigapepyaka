@@ -190,6 +190,19 @@ Second-seed warm ABBA and two-round cold controls give:
 
 The final second switch is **256–384 tokens inclusive**, using the existing large custom Q8 plus fused prepare and scatter. The 512 seed-1 regression prevents extension through 512 despite its cold gain. The 240 neutral control and 192/208/224 screening points remain on separate preparation/argsort. All paired output IDs match. Raw reports are under `target/mid-range-56c6d37/`.
 
+## Compiled-router and packed-GDN screens
+
+Two independent opt-in candidates were screened after the sorted-RHS step. `GIGA_MOE_ROUTER=compiled` compiles chunk-level router selection/normalization and matches eager scores, IDs, and weights bit-for-bit in the synthetic fixture. `GIGA_GDN_PROJECTION=packed` concatenates QKVZ and BA Q8 weights/scales/biases at load, without requantization, and matches separate row projections bitwise. Both use five warmups and five samples per fresh process; real hashes match at every size.
+
+| Tokens | Current warm tok/s | Compiled router | Packed GDN |
+|---:|---:|---:|---:|
+| 128 | 450.7 | 453.1 | 452.3 |
+| 512 | 544.6 | 545.9 | 547.7 |
+| 1024 | 556.8 | 433.8 | 533.4 |
+| 2048 | 522.2 | 469.0 | 503.2 |
+
+Compiled-router means at 1K/2K retain 4.50/5.72 s TTFT maxima. Packed GDN has no severe tail in this screen, but regresses at 1K/2K. Neither candidate is promoted globally or combined with another experiment. Small positive 128/512 screens need a separate repeated no-regression campaign before any shape-specific promotion. Raw reports are under `target/applerum-parity/`.
+
 ## Sorted-RHS applerum parity step
 
 Applerum's `SwitchGLU` gathers sorted activations before quantized expert projections. Gigapepyaka previously supplied `lhs_indices` to gate/up, selecting a different generic gathered-QMM kernel. The new sorted-RHS path gathers activations once and then uses the exact-tested expert-offset BM16 scheduler for gate/up and down. It is enabled by default only at 128 tokens; `GIGA_MOE_Q8_GATHER=rhs` forces it elsewhere and `stock` restores the prior path.
@@ -977,7 +990,7 @@ The README's current prefill table uses the following sources:
 1. Previous lesa80 Python implementation: 27.0/23.3/7.4 warm tok/s at 128/512/1K; no 2K row.
 2. Current mainstream implementation: applerum revision `1df9ea5fca6b180fb105f1680c5765d7579ec6e4`, with its merged GigaChat4 backport, MLX 0.32.5, and MLX-LM 0.31.3.
 3. This version: the current Rust/MLX/Metal engine.
-4. Qwen4-35B-A3B: public oMLX oQ4e+MTP on M4 Pro/48 GB at 1K, linked from the README.
+4. Qwen4-35B-A3B: local MLX-VLM oQ4e at `1818a053e7a73515b84be7661dd628c4db7e375f`, with ordinary greedy decoding and MTP off.
 
 Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, greedy generation, 1024-token prefill chunks, and no tokenizer/server overhead. Two fresh processes per workload, each with two warmups and five samples, produce:
 
@@ -987,11 +1000,11 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
 | This version warm prefill tok/s | 450.7 | 544.6 | 556.8 | 522.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
-| Qwen4 public prefill tok/s | — | — | 661.4 | — |
+| Qwen4 local prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 
-Applerum deterministic output IDs match this version at every measured size. The public Qwen4 session uses oQ4e quantization, MTP, a distinct prompt/workload, and 48 GB hardware; it is not a controlled same-prompt benchmark.
+Applerum deterministic output IDs match this version at every measured size. Local Qwen4 runs use the same raw IDs, MLX 0.32.5, MLX-VLM 0.8.3, 1024-token prefill chunks, and ordinary greedy decoding without MTP. Its warm TTFT means are 0.36/0.81/1.77/3.63 s. The public oMLX session remains a separate oQ4e+MTP cross-check, not the source of the local table.
 
-For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 43.6/41.4 for this version and 25.4/— for warm previous Python. The public Qwen4 comparison is 37.0 decode tok/s, with no round-trip value. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json` and `target/applerum-fixed64*.json`; the ignored harness is `target/applerum_raw_bench.py`.
+For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 43.6/41.4 for this version and 25.4/— for warm previous Python. Local Qwen4 measures **41.5 decode tok/s** and **36.8 round-trip output tok/s** on the same raw 19-ID/64-output fixture; its fixed64 SHA-256 is `d86e5304a0342e7a2558e65040bce9db2954ab03b01593033e35628991ecbfb4`. The public oQ4e+MTP session's 37.0 decode tok/s remains a separate cross-check. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-{prefill,fixed64}.json`; the ignored harnesses are `target/applerum_raw_bench.py` and `target/qwen_raw_bench.py`.
 
 ## Qwen target comparison
 

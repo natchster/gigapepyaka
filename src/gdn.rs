@@ -4,6 +4,7 @@ use mlx_rs::{
     fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
     nn,
     ops::{self, indexing::TryIndexOp},
+    transforms,
 };
 
 use crate::ops::{Linear, RMS_EPSILON, silu};
@@ -108,6 +109,7 @@ impl GatedDeltaNetState {
 pub struct GatedDeltaNet {
     pub weights: GatedDeltaNetWeights,
     pub shape: GatedDeltaNetShape,
+    packed_in_proj: Option<Linear>,
 }
 
 impl GatedDeltaNet {
@@ -138,7 +140,12 @@ impl GatedDeltaNet {
             shape.hidden_size,
             shape.value_size(),
         );
-        Self { weights, shape }
+        let packed_in_proj = packed_input_projection(&weights);
+        Self {
+            weights,
+            shape,
+            packed_in_proj,
+        }
     }
 
     pub fn new_gigachat4(weights: GatedDeltaNetWeights) -> Self {
@@ -147,6 +154,22 @@ impl GatedDeltaNet {
 
     pub fn initial_state(&self) -> Result<GatedDeltaNetState> {
         GatedDeltaNetState::zeros(&self.shape)
+    }
+
+    fn project_input_parts(&self, x: &Array) -> Result<(Array, Array)> {
+        if let Some(packed) = &self.packed_in_proj {
+            let combined = packed
+                .forward(x)?
+                .reshape(&[-1, self.shape.qkvz_size() + self.shape.ba_size()])?;
+            let mut parts = combined.split_at_indices(&[self.shape.qkvz_size()], -1)?;
+            let ba = parts.remove(1);
+            let qkvz = parts.remove(0);
+            return Ok((qkvz, ba));
+        }
+        Ok((
+            self.weights.in_proj_qkvz.forward(x)?,
+            self.weights.in_proj_ba.forward(x)?,
+        ))
     }
 
     pub fn decode(&self, x: &Array, state: &mut GatedDeltaNetState) -> Result<Array> {
@@ -167,7 +190,8 @@ impl GatedDeltaNet {
         );
         assert_eq!(state.recurrent_state.dtype(), Dtype::Float32);
 
-        let qkvz = self.weights.in_proj_qkvz.forward(x)?.reshape(&[
+        let (qkvz, ba) = self.project_input_parts(x)?;
+        let qkvz = qkvz.reshape(&[
             self.shape.num_key_heads,
             2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
         ])?;
@@ -210,11 +234,7 @@ impl GatedDeltaNet {
         let k = conv.remove(0);
         let v = conv.remove(0);
 
-        let ba = self
-            .weights
-            .in_proj_ba
-            .forward(x)?
-            .reshape(&[self.shape.num_key_heads, 2 * self.shape.head_repeat()])?;
+        let ba = ba.reshape(&[self.shape.num_key_heads, 2 * self.shape.head_repeat()])?;
         let mut ba = ba.split_equal(2, -1)?;
         let b = ba.remove(0).reshape(&[self.shape.num_value_heads])?;
         let a = ba.remove(0).reshape(&[self.shape.num_value_heads])?;
@@ -274,7 +294,8 @@ impl GatedDeltaNet {
         let tokens = x.shape()[0];
         assert!(tokens > 0, "prefill_chunk requires at least one token");
         assert!(prompt_tokens >= tokens as usize);
-        let qkvz = self.weights.in_proj_qkvz.forward(x)?.reshape(&[
+        let (qkvz, ba) = self.project_input_parts(x)?;
+        let qkvz = qkvz.reshape(&[
             tokens,
             self.shape.num_key_heads,
             2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
@@ -339,7 +360,7 @@ impl GatedDeltaNet {
             Ok((conv.remove(0), conv.remove(0), conv.remove(0)))
         };
         let project_ba = || -> Result<(Array, Array)> {
-            let ba = self.weights.in_proj_ba.forward(x)?.reshape(&[
+            let ba = ba.clone().reshape(&[
                 tokens,
                 self.shape.num_key_heads,
                 2 * self.shape.head_repeat(),
@@ -654,6 +675,43 @@ if (token == tokens - 1) {
     let history = outputs.remove(1);
     let conv = outputs.remove(0);
     Ok((conv, history))
+}
+
+fn packed_input_projection(weights: &GatedDeltaNetWeights) -> Option<Linear> {
+    if std::env::var("GIGA_GDN_PROJECTION").as_deref() != Ok("packed") {
+        return None;
+    }
+    pack_input_projection_q8(weights)
+}
+
+fn pack_input_projection_q8(weights: &GatedDeltaNetWeights) -> Option<Linear> {
+    let (
+        Linear::AffineQ8 {
+            weight: qkvz_weight,
+            scales: qkvz_scales,
+            biases: qkvz_biases,
+        },
+        Linear::AffineQ8 {
+            weight: ba_weight,
+            scales: ba_scales,
+            biases: ba_biases,
+        },
+    ) = (&weights.in_proj_qkvz, &weights.in_proj_ba)
+    else {
+        return None;
+    };
+    let weight = ops::concatenate(&[qkvz_weight, ba_weight], 0)
+        .expect("packed GDN Q8 weights have incompatible shapes");
+    let scales = ops::concatenate(&[qkvz_scales, ba_scales], 0)
+        .expect("packed GDN Q8 scales have incompatible shapes");
+    let biases = ops::concatenate(&[qkvz_biases, ba_biases], 0)
+        .expect("packed GDN Q8 biases have incompatible shapes");
+    transforms::eval([&weight, &scales, &biases]).expect("could not evaluate packed GDN inputs");
+    Some(Linear::AffineQ8 {
+        weight,
+        scales,
+        biases,
+    })
 }
 
 fn normalize_and_repeat(x: &Array, shape: &GatedDeltaNetShape) -> Result<Array> {
@@ -1674,6 +1732,83 @@ mod tests {
         assert_eq!(
             next.to_vec_cast::<f32>().unwrap(),
             [5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        );
+    }
+
+    #[test]
+    fn packed_q8_input_projection_matches_separate_rows_exactly() {
+        fn q8_projection(outputs: i32, inputs: i32, seed: usize) -> Linear {
+            let mut packed = Vec::new();
+            for index in 0..outputs as usize * inputs as usize {
+                packed.push(((index * 37 + seed * 61) % 256) as u8);
+            }
+            let words = packed
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| {
+                    u32::from(bytes[0])
+                        | (u32::from(bytes[1]) << 8)
+                        | (u32::from(bytes[2]) << 16)
+                        | (u32::from(bytes[3]) << 24)
+                })
+                .collect::<Vec<_>>();
+            let groups = inputs / 64;
+            Linear::AffineQ8 {
+                weight: Array::from_slice(&words, &[outputs, inputs / 4]),
+                scales: bf16_array(
+                    &vec![0.03125; (outputs * groups) as usize],
+                    &[outputs, groups],
+                ),
+                biases: bf16_array(&vec![0.0; (outputs * groups) as usize], &[outputs, groups]),
+            }
+        }
+
+        let shape = GatedDeltaNetShape::new(64, 2, 4, 8);
+        let weights = GatedDeltaNetWeights {
+            in_proj_qkvz: q8_projection(shape.qkvz_size(), shape.hidden_size, 0),
+            in_proj_ba: q8_projection(shape.ba_size(), shape.hidden_size, 1),
+            conv1d_weight: bf16_array(
+                &vec![0.0; (shape.mixed_size() * 4) as usize],
+                &[shape.mixed_size(), 1, 4],
+            ),
+            a_log: bf16_array(
+                &vec![0.0; shape.num_value_heads as usize],
+                &[shape.num_value_heads],
+            ),
+            dt_bias: bf16_array(
+                &vec![0.0; shape.num_value_heads as usize],
+                &[shape.num_value_heads],
+            ),
+            norm_weight: bf16_array(&vec![1.0; shape.head_dim as usize], &[shape.head_dim]),
+            out_proj: Linear::Dense {
+                weight: bf16_array(
+                    &vec![0.0; (shape.hidden_size * shape.value_size()) as usize],
+                    &[shape.hidden_size, shape.value_size()],
+                ),
+            },
+        };
+        let mut layer = GatedDeltaNet::new(weights, shape);
+        layer.packed_in_proj = pack_input_projection_q8(&layer.weights);
+        let input = bf16_array(&values(3 * 64, 5, 2, 0.0625), &[3, 64]);
+        let (actual_qkvz, actual_ba) = layer.project_input_parts(&input).unwrap();
+        let expected_qkvz = layer.weights.in_proj_qkvz.forward(&input).unwrap();
+        let expected_ba = layer.weights.in_proj_ba.forward(&input).unwrap();
+        assert_eq!(
+            actual_qkvz
+                .contiguous()
+                .unwrap()
+                .to_vec_exact::<bf16>()
+                .unwrap(),
+            expected_qkvz.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            actual_ba
+                .contiguous()
+                .unwrap()
+                .to_vec_exact::<bf16>()
+                .unwrap(),
+            expected_ba.to_vec_exact::<bf16>().unwrap()
         );
     }
 

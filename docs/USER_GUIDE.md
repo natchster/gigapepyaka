@@ -254,7 +254,7 @@ Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` w
 
 ### Native MLX compatibility
 
-The supported default is the published `mlx-rs 0.34.0` dependency with its MLX 0.32.2 native build. Do not replace it with an arbitrary `MLX_SYS_PREBUILT` installation: `mlx-sys` requires the native version pinned by its mlx-c API. A source override to MLX 0.32.5 does not compile with the current mlx-c attention API. The upstream-main `mlx-sys 0.8.0` / MLX 0.32.4 tuple builds with unchanged Giga code, but is not an approved upgrade: it changes direct-convolution rounding and the ordinary fixed64 output hash. Its seven-token Russian answer remains correct, but that is not sufficient compatibility evidence. No backend cold/warm speedup is advertised, and the default remains 0.32.2. See `docs/RESEARCH.md` section 7 for exact revisions and Q8 probe results.
+The supported default is the published `mlx-rs 0.34.0` dependency with its MLX 0.32.2 native build. Do not replace it with an arbitrary `MLX_SYS_PREBUILT` installation: `mlx-sys` requires the native version pinned by its mlx-c API. An isolated MLX 0.32.5 experiment needed local mlx-c signature/link compatibility patches; it built but failed direct-convolution parity and changed the ordinary fixed64 hash. The upstream-main `mlx-sys 0.8.0` / MLX 0.32.4 tuple has the same numerical rejection without Giga source changes. The seven-token Russian answer alone is not sufficient compatibility evidence. No backend cold/warm speedup is advertised, and the default remains 0.32.2. See `docs/RESEARCH.md` section 7 for exact revisions and Q8 probe results.
 
 Newer `MLX_METAL_RUNTIME_COMPILE=0` is not available in the default or the tested 0.32.4 tuple. Giga's custom Metal kernels intentionally require runtime source compilation when their compiled libraries are not already loaded, so a future runtime-JIT rejection check must distinguish those kernels from unexpected stock-kernel compilation. Residency-refresh and wired-limit controls are not enabled by Giga; do not change global `sysctl` wired-memory settings for an experiment.
 
@@ -281,6 +281,8 @@ At 128 tokens, gate/up and down additionally use the sorted-RHS path after one a
 
 The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
 
+- `GIGA_MOE_ROUTER=compiled`: compile chunk-level sigmoid/top-k/score normalization. Synthetic scores, IDs, and weights match eager bitwise, but long-prompt throughput regresses; this remains an unpromoted diagnostic.
+- `GIGA_GDN_PROJECTION=packed`: concatenate QKVZ and BA Q8 weights/scales/biases at load and use one projection. Row outputs match separate projections bitwise, but 1K/2K regress; this remains an unpromoted diagnostic.
 - `GIGA_GDN_PREPARE=fused`: force the GigaChat-shaped Metal prefill prologue for repeated FP32 Q/K, FP32 decay, and BF16 beta at other sizes. It is the default for 96–176 and 256–384-token chunks as part of the validated combinations; use `GIGA_GDN_PREPARE=unfused` to restore separate preparation. It preserves the exact serial recurrence, tested arrays/state, and real hashes, does not change decode, and remains disabled with the C=8 chunked path.
 - `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence and use the original per-token tensor operations.
 - `GIGA_GDN_PREFILL=fused`: explicitly select the default GPU-resident serial DeltaNet prefill recurrence.

@@ -131,6 +131,63 @@ impl Router {
     }
 }
 
+impl Router {
+    fn route_chunk_compiled(&self, x: &Array) -> Result<Routing> {
+        compiled_router_forward(
+            &[
+                x.clone(),
+                self.weight.clone(),
+                self.e_score_correction_bias.clone(),
+            ],
+            self.epsilon,
+        )
+    }
+}
+
+type CompiledRouter = dyn FnMut(&[Array]) -> Result<Vec<Array>>;
+
+fn compiled_router_forward(args: &[Array], epsilon: RouterEpsilon) -> Result<Routing> {
+    thread_local! {
+        static LEGACY: RefCell<Option<Box<CompiledRouter>>> = const { RefCell::new(None) };
+        static OFFICIAL: RefCell<Option<Box<CompiledRouter>>> = const { RefCell::new(None) };
+    }
+    fn call(
+        cache: &'static std::thread::LocalKey<RefCell<Option<Box<CompiledRouter>>>>,
+        args: &[Array],
+        epsilon: RouterEpsilon,
+    ) -> Result<Routing> {
+        cache.with(|compiled| {
+            let mut compiled = compiled.borrow_mut();
+            let compiled = compiled.get_or_insert_with(|| {
+                Box::new(transforms::compile::compile(
+                    move |args: &[Array]| {
+                        let router =
+                            Router::new(args[1].clone(), args[2].clone()).with_epsilon(epsilon);
+                        let routing = router.route_chunk(&args[0])?;
+                        Ok(vec![routing.scores, routing.ids, routing.weights])
+                    },
+                    false,
+                ))
+            });
+            let mut outputs = compiled(args)?.into_iter();
+            Ok(Routing {
+                scores: outputs.next().expect("compiled router scores"),
+                ids: outputs.next().expect("compiled router IDs"),
+                weights: outputs.next().expect("compiled router weights"),
+            })
+        })
+    }
+    match epsilon {
+        RouterEpsilon::Legacy => call(&LEGACY, args, epsilon),
+        RouterEpsilon::Official => call(&OFFICIAL, args, epsilon),
+    }
+}
+
+fn compiled_prefill_router_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_ROUTER").as_deref() == Ok("compiled"))
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct RouteStats {
     distinct_experts: usize,
@@ -2569,7 +2626,11 @@ impl Moe {
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
     pub fn forward_chunk(&self, x: &Array) -> Result<Array> {
-        let routing = self.router.route_chunk(x)?;
+        let routing = if compiled_prefill_router_enabled() {
+            self.router.route_chunk_compiled(x)?
+        } else {
+            self.router.route_chunk(x)?
+        };
         let tokens = x.shape()[0];
         let (experts, restore) = match self.backend {
             MoeBackend::Legacy => {
@@ -3830,6 +3891,49 @@ mod tests {
         }
         assert!(inverse_uses_scatter(128, Some(true)));
         assert!(!inverse_uses_scatter(1024, Some(false)));
+    }
+
+    #[test]
+    fn compiled_chunk_router_matches_eager_bits_for_both_epsilon_policies() {
+        let weight = bf16_array(
+            &(0..192 * 64)
+                .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
+                .collect::<Vec<_>>(),
+            &[192, 64],
+        );
+        let bias = Array::from_slice(
+            &(0..192)
+                .map(|index| (index % 11) as f32 * 0.03125 - 0.15625)
+                .collect::<Vec<_>>(),
+            &[192],
+        );
+        let input = bf16_array(
+            &(0..4 * 64)
+                .map(|index| ((index * 11 + index / 64 * 23) % 29) as f32 * 0.0625 - 0.875)
+                .collect::<Vec<_>>(),
+            &[4, 64],
+        );
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            let router = Router::new(weight.clone(), bias.clone()).with_epsilon(epsilon);
+            let expected = router.route_chunk(&input).unwrap();
+            let actual = router.route_chunk_compiled(&input).unwrap();
+            assert_eq!(
+                actual
+                    .ids
+                    .contiguous()
+                    .unwrap()
+                    .to_vec_exact::<u32>()
+                    .unwrap(),
+                expected
+                    .ids
+                    .contiguous()
+                    .unwrap()
+                    .to_vec_exact::<u32>()
+                    .unwrap()
+            );
+            assert_same_f32_bits(&actual.scores, &expected.scores);
+            assert_same_f32_bits(&actual.weights, &expected.weights);
+        }
     }
 
     #[test]
