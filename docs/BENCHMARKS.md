@@ -78,7 +78,61 @@ The 128 full campaign used two fresh-process ABBA rounds, two warmups, five samp
 
 This is a **2.9% mean throughput improvement**, with every paired process improving and matching output hashes. Four fresh cold processes per arm in two ABBA rounds also both favor the candidate: cold prefill means are **31.3 control and 31.9 combined tok/s**, with TTFT means **4.09/4.02 s**, ranges **4.02–4.26/3.86–4.17 s**, and unchanged hashes.
 
-The combination is therefore promoted only for 128-token chunks: 1,024-slot expert-offset down, 128-token fused GDN prepare, and 1,024-route scatter. `GIGA_MOE_Q8_OFFSETS=stock`, `GIGA_GDN_PREPARE=unfused`, and `GIGA_MOE_INVERSE=argsort` provide independent fallbacks. Other prompt sizes retain their previous defaults. Raw reports are under `target/candidate-combinations-88ef3fb/`.
+The combination was initially promoted only for 128-token chunks: 1,024-slot expert-offset down, 128-token fused GDN prepare, and 1,024-route scatter. `GIGA_MOE_Q8_OFFSETS=stock`, `GIGA_GDN_PREPARE=unfused`, and `GIGA_MOE_INVERSE=argsort` provide independent fallbacks. The later small-step campaign in the next section extends the same validated combination to 96–176 tokens and excludes 177–191 after the repeated 191 cold regression. Raw initial reports are under `target/candidate-combinations-88ef3fb/`.
+
+## 1–256 small-step dispatch sweep
+
+A shape sweep based on `d96e8f8` compares stock down/unfused GDN/argsort (`stock`) with forced offset-down/fused GDN/scatter (`combined`) at 1, 8, and every 16 tokens from 16 through 256. Each arm uses a fresh process, two warmups, three samples, seed-zero IDs, one output token, EOS disabled, and speculation off. Every paired output-ID sequence matches. These are screening results with retained first-warm outliers, not independent promotion evidence.
+
+| Tokens | Stock mean/median tok/s | Combined mean/median tok/s |
+|---:|---:|---:|
+| 1 | 14.1 / 3.8 | 27.9 / 39.0 |
+| 8 | 96.7 / 125.9 | 97.6 / 128.5 |
+| 16 | 90.6 / 94.5 | 93.5 / 101.7 |
+| 32 | 192.5 / 225.1 | 189.8 / 226.3 |
+| 48 | 209.8 / 236.0 | 213.3 / 239.0 |
+| 64 | 174.6 / 232.6 | 246.1 / 263.2 |
+| 80 | 183.9 / 249.8 | 242.3 / 264.8 |
+| 96 | 308.8 / 314.6 | 318.8 / 323.3 |
+| 112 | 303.8 / 317.8 | 323.8 / 327.6 |
+| 128 | 280.2 / 330.8 | 340.9 / 343.5 |
+| 144 | 331.7 / 333.2 | 336.6 / 340.6 |
+| 160 | 337.8 / 342.9 | 352.0 / 353.8 |
+| 176 | 341.7 / 343.1 | 264.9 / 345.9 |
+| 192 | 331.3 / 394.6 | 397.6 / 399.7 |
+| 208 | 404.6 / 406.0 | 399.0 / 403.6 |
+| 224 | 421.8 / 425.5 | 421.7 / 425.3 |
+| 240 | 429.5 / 431.6 | 323.1 / 420.6 |
+| 256 | 444.6 / 447.7 | 446.3 / 449.4 |
+
+Follow-up ABBA used two independent rounds, four fresh processes per arm, five warmups, and five measured samples per process. All values below are pooled per-sample throughput, retaining every outlier.
+
+| Tokens | Stock mean/median tok/s | Combined mean/median tok/s | Interpretation |
+|---:|---:|---:|---|
+| 1 | 38.8 / 39.4 | 40.1 / 40.2 | Repeatable small gain |
+| 64 | 263.4 / 263.8 | 265.2 / 265.1 | 0.7%; too small to widen alone |
+| 80 | 261.5 / 262.7 | 265.7 / 266.6 | Positive but process-variable |
+| 96 | 313.0 / 312.6 | 321.3 / 323.3 | Offset-range gain |
+| 160 | 343.5 / 343.5 | 353.4 / 353.6 | Offset-range gain |
+| 176 | 342.7 / 342.8 | 348.4 / 351.8 | One candidate process regressed; needs recurrence check |
+| 191 | 349.1 / 348.6 | 355.7 / 356.6 | Offset-range gain |
+| 192 | 394.0 / 394.2 | 396.7 / 396.9 | Below 1%; inconsistent with process variability |
+| 256 | 447.3 / 447.7 | 444.8 / 448.9 | Mean regresses; no promotion |
+
+The sweep distinguishes the stock/QMV regime below 96 tokens, sorted RHS expert-offset eligibility at 96–191, and the existing large custom-tile regime from 192. Raw JSON and logs are under `target/small-range-d96e8f8/`.
+
+A second-seed ABBA round at 1/96/160/176/191 preserves every paired output-ID sequence. Combined/stock mean throughput is 38.8/39.0 tok/s at 1, so the one-token gain does not reproduce and is not promoted. At 96/160/176 it improves to 323.2/311.2, 349.8/338.0, and 346.5/337.5 tok/s. At 191 the combined mean is 347.9 versus 338.0 tok/s, with stock-process variance retained. Two extra seed-zero 176 rounds also favor the combination. Across all three 176 campaigns (12 processes per arm), combined/stock means are **348.2/341.5 tok/s** and medians are **350.9/342.5 tok/s**; the initial modest process regression does not recur as a systematic effect.
+
+Cold ABBA used four fresh processes per arm at 96/160/176/191, with no warmup and one sample:
+
+| Tokens | Stock mean/median tok/s | Combined mean/median tok/s | Decision |
+|---|---:|---:|---|
+| 96 | 21.2 / 21.1 | 21.1 / 21.3 | Direction flips between rounds; no repeatable regression |
+| 160 | 33.0 / 33.1 | 34.0 / 34.1 | Improves |
+| 176 | 36.9 / 37.0 | 37.3 / 37.1 | Direction flips between rounds; pooled mean improves |
+| 191 | 41.7 / 41.2 | 39.8 / 39.7 | Regresses in both rounds; exclude |
+
+The final default combination therefore covers **96–176 tokens inclusive**. One-token, 177–191, and 192+ behavior is unchanged. The exact policy tests cover every token count from 1 through 256 and the 1536-slot large-tile boundary. Fresh default-path confirmations at 96/176/191 retain hashes `5d9f9b8a2c62777171d2a56fa13f755499e19a08bbee4906dc2f09404f53c1d9`, `72e0a757c48a169ac2d2928b5e2d92b5048c5e40805ce9066184847cd458ce5a`, and `ba4b031a3b2272af3165ed441776a523de818f1211477a8990d2e4d95d3e74f9`. These short confirmations establish dispatch/output behavior, not replacement performance distributions.
 
 ## Expert-offset small-M isolated probe
 

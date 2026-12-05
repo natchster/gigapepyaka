@@ -351,7 +351,10 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         sorted: bool,
     ) -> Result<Array> {
-        if sorted && tiled_q8_enabled() && ids.shape()[0] >= self.weight.shape()[0] * 8 {
+        if sorted
+            && tiled_q8_enabled()
+            && large_tiled_eligible(ids.shape()[0], self.weight.shape()[0])
+        {
             self.gather_tiled(x, ids, lhs_indices)
         } else if sorted && tiled_q8_enabled() && live_q8_enabled() {
             self.gather_tiled_live(x, ids, lhs_indices)
@@ -359,8 +362,7 @@ impl GroupedLinear {
             && tiled_q8_enabled()
             && lhs_indices.is_none()
             && offset_down_enabled(ids.shape()[0])
-            && ids.shape()[0] >= self.weight.shape()[0] * 4
-            && ids.shape()[0] < self.weight.shape()[0] * 8
+            && offset_down_eligible(ids.shape()[0], self.weight.shape()[0])
         {
             self.gather_offset_down(x, ids)
         } else {
@@ -1822,6 +1824,14 @@ fn live_q8_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_LIVE").as_deref() == Ok("on"))
 }
 
+fn large_tiled_eligible(rows: i32, experts: i32) -> bool {
+    rows >= experts * 8
+}
+
+fn offset_down_eligible(rows: i32, experts: i32) -> bool {
+    rows >= experts * 4 && rows < experts * 8
+}
+
 fn offset_down_enabled(rows: i32) -> bool {
     static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *MODE.get_or_init(|| match std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() {
@@ -1829,7 +1839,7 @@ fn offset_down_enabled(rows: i32) -> bool {
         Ok("stock") => Some(false),
         _ => None,
     });
-    forced.unwrap_or(rows == 1024)
+    forced.unwrap_or(rows >= 768 && rows <= 1408)
 }
 
 fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
@@ -2126,6 +2136,10 @@ impl GroupedExperts {
     }
 }
 
+fn inverse_uses_scatter(slots: i32, forced: Option<bool>) -> bool {
+    forced.unwrap_or(slots >= 768 && slots <= 1408)
+}
+
 fn inverse_permutation(order: &Array) -> Result<Array> {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_INVERSE").as_deref() {
@@ -2133,7 +2147,7 @@ fn inverse_permutation(order: &Array) -> Result<Array> {
         Ok("argsort") => Some(false),
         _ => None,
     });
-    if forced.unwrap_or(order.shape()[0] == 1024) {
+    if inverse_uses_scatter(order.shape()[0], forced) {
         inverse_permutation_scatter(order)
     } else {
         ops::argsort_axis(order, 0)
@@ -3755,11 +3769,42 @@ mod tests {
     }
 
     #[test]
-    fn promoted_128_chunk_dispatch_does_not_change_other_moe_sizes() {
-        assert!(offset_down_enabled(1024));
-        for rows in [8, 512, 1016, 1032, 4096, 8192] {
-            assert!(!offset_down_enabled(rows), "rows={rows}");
+    fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
+        for tokens in 1..=256 {
+            let rows = tokens * 8;
+            assert_eq!(
+                offset_down_enabled(rows),
+                (96..=176).contains(&tokens),
+                "tokens={tokens}"
+            );
+            assert_eq!(
+                large_tiled_eligible(rows, 192),
+                tokens >= 192,
+                "tokens={tokens}"
+            );
+            assert_eq!(
+                inverse_uses_scatter(rows, None),
+                (96..=176).contains(&tokens),
+                "tokens={tokens}"
+            );
         }
+        for rows in [768, 1024, 1535] {
+            assert!(offset_down_eligible(rows, 192), "rows={rows}");
+        }
+        for rows in [8, 767, 1536, 4096] {
+            assert!(!offset_down_eligible(rows, 192), "rows={rows}");
+        }
+        assert!(!large_tiled_eligible(1535, 192));
+        assert!(large_tiled_eligible(1536, 192));
+        assert!(large_tiled_eligible(4096, 192));
+        for slots in [768, 1024, 1023, 1025, 1408] {
+            assert!(inverse_uses_scatter(slots, None), "slots={slots}");
+        }
+        for slots in [8, 512, 760, 1416, 1536, 4096] {
+            assert!(!inverse_uses_scatter(slots, None), "slots={slots}");
+        }
+        assert!(inverse_uses_scatter(128, Some(true)));
+        assert!(!inverse_uses_scatter(1024, Some(false)));
     }
 
     #[test]
