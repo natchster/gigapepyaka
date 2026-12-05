@@ -261,22 +261,24 @@ Newer `MLX_METAL_RUNTIME_COMPILE=0` is not available in the default or the teste
 
 DFlash2 requires the matching local `dflash_draft/config.json` and `dflash_draft/model.safetensors` from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`. The loader never downloads them; it validates the complete configuration, all 165 BF16 tensor names/shapes, strict SafeTensors offsets, and weight SHA-256 `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`. Missing or mismatched files fail before generation. Rust DFlash returns the documented seven IDs and fixed-64 golden hash, but its measured 33.0 decode tok/s is 24.1% slower than ordinary decoding on that fixture. Ordinary generation remains the default.
 
-### Small-prompt dispatch (1–256 tokens)
+### Small/medium-prompt dispatch (1–512 tokens)
 
 The default path is calibrated by token count rather than by runtime autotuning:
 
-| Tokens per chunk | Routed down projection | GDN preparation | Inverse route permutation |
+| Tokens per chunk | MoE execution | GDN preparation | Inverse route permutation |
 |---:|---|---|---|
-| 1–95 | Stock MLX | Separate operations | `argsort` |
-| 96–176 | Expert-offset BM16 | Fused Metal prologue | Metal scatter |
-| 177–191 | Stock MLX | Separate operations | `argsort` |
-| 192–256 | Existing large custom Q8 tiles | Separate operations | `argsort` |
+| 1–95 | Stock small-M | Separate operations | `argsort` |
+| 96–176 | Expert-offset BM16 down; stock gate/up | Fused Metal prologue | Metal scatter |
+| 177–191 | Stock down | Separate operations | `argsort` |
+| 192–255 | Existing large custom Q8 tiles | Separate operations | `argsort` |
+| 256–384 | Existing large custom Q8 tiles | Fused Metal prologue | Metal scatter |
+| 385–512 | Existing large custom Q8 tiles | Separate operations | `argsort` |
 
-The 96–176 combination passed repeated warm ABBA, seed-1, and cold controls. The range stops at 176 because 191 has a repeatable cold regression; the one-token screening gain did not reproduce on seed 1. Unit tests assert the policy at every token count from 1 through 256 and the large-tile boundary. Other Macs still require local calibration. Full measurements are in `docs/BENCHMARKS.md`.
+Both combined ranges passed repeated warm ABBA, seed-1, and cold controls. The first range stops at 176 because 191 has a repeatable cold regression. At 256/384, seed-1 throughput improves 3.0%/2.3% and cold is neutral/positive. The second range stops at 384 because 512 has a seed-1 warm regression; intermediate unqualified sizes are not promoted by extrapolation. The one-token screening gain did not reproduce on seed 1. Unit tests assert the policy at every token count from 1 through 512 and the large-tile boundary. Other Macs still require local calibration. Full measurements and the switch graph are in `docs/BENCHMARKS.md` and `docs/RESEARCH.md`.
 
 The following environment variables select diagnostic fallbacks or experiments; they are not needed for normal use:
 
-- `GIGA_GDN_PREPARE=fused`: force the GigaChat-shaped Metal prefill prologue for repeated FP32 Q/K, FP32 decay, and BF16 beta at other sizes. It is the default for 96–176-token chunks as part of the validated combination; use `GIGA_GDN_PREPARE=unfused` to restore separate preparation. It preserves the exact serial recurrence, tested arrays/state, and real hashes, does not change decode, and remains disabled with the C=8 chunked path.
+- `GIGA_GDN_PREPARE=fused`: force the GigaChat-shaped Metal prefill prologue for repeated FP32 Q/K, FP32 decay, and BF16 beta at other sizes. It is the default for 96–176 and 256–384-token chunks as part of the validated combinations; use `GIGA_GDN_PREPARE=unfused` to restore separate preparation. It preserves the exact serial recurrence, tested arrays/state, and real hashes, does not change decode, and remains disabled with the C=8 chunked path.
 - `GIGA_GDN_PREFILL=legacy`: disable fused DeltaNet prefill recurrence and use the original per-token tensor operations.
 - `GIGA_GDN_PREFILL=fused`: explicitly select the default GPU-resident serial DeltaNet prefill recurrence.
 - `GIGA_GDN_PREFILL=chunked`: enable the experimental non-NAX C=8 simdgroup DeltaNet prefill. It preserves the state layout and cast boundaries but changes reduction order; it is not bitwise-identical and does not preserve the fixed-64 text golden when forced on that short prompt. The default remains serial, and decode/speculative target verification do not use the chunked path. See `docs/BENCHMARKS.md` for tolerances, hashes, and cold/warm results.
@@ -287,7 +289,7 @@ The following environment variables select diagnostic fallbacks or experiments; 
 - `GIGA_MOE_DECODE=compiled`: compile the fixed-shape grouped-Q8 single-token MoE graph, including routing, gathered experts, clipped SwiGLU, weighted combine, and the shared expert. Exact/near-tie and real-output tests pass, but repeated warm fixed64 measurement regressed from 43.4 to 43.0 decode tok/s, so this remains opt-in. `eager` selects the unfused fallback; legacy dispatch and prefill are unaffected.
 - `GIGA_MOE_DECODE=packed`: pack grouped-Q8 gate/up projections along their output axis at model load and execute one stock grouped Q8 call for single-token decode. Packed storage is shared with the unchanged prefill/fallback views; routing, down projection, FP32 reduction, BF16 rounding, and shared-expert addition are unchanged. Tested outputs and real hashes match, but warm fixed64 regressed from 43.4 to 43.2 decode tok/s and cold also regressed, so this remains opt-in. Set it before model loading. It is an alternative to the other decode modes, not a mode to combine with them.
 - `GIGA_MOE_DECODE=occupancy`: use the experimental custom M=1 grouped-Q8 down/combine kernel with one eight-simdgroup threadgroup per output column. It preserves BF16 expert-row rounding, ordered FP32 routed product/sum, and the following shared-expert addition, but its dot-reduction order differs from stock MLX. Warm and cold fixed64 regressed and the fixed64 hash changed, so it is diagnostic only and never the default.
-- `GIGA_MOE_INVERSE=scatter`: force the exact one-thread-per-slot `u32` Metal scatter for sorted-prefill inverse permutations. It is the default for 768–1,408-route (96–176-token-chunk) permutations as part of the validated combination; other sizes retain `argsort`. Use `GIGA_MOE_INVERSE=argsort` to disable the default. Tested route order, MoE outputs, and real hashes match.
+- `GIGA_MOE_INVERSE=scatter`: force the exact one-thread-per-slot `u32` Metal scatter for sorted-prefill inverse permutations. It is the default for 768–1,408-route (96–176 tokens) and 2048–3072-route (256–384 tokens) permutations; other sizes retain `argsort`. Use `GIGA_MOE_INVERSE=argsort` to disable the default. Tested route order, MoE outputs, and real hashes match.
 - `GIGA_MOE_Q8=mlx`: force stock sorted MLX grouped Q8 instead of custom tiled kernels.
 - `GIGA_MOE_ROUTE_STATS=on`: emit per-MoE-call JSON with distinct experts, mean/min/max rows, BM16 useful fraction, and all expert counts. This performs a routing-ID host readback and is only for diagnostics; it does not change model execution or output hashes. Any other value disables it.
 - `GIGA_DENSE_Q8=tiled`: enable the experimental direct tiled Q8 path for dense, shared-expert, and GDN/MLA prefill projections with at least 128 rows. It is not a measured win and is disabled by default; selected MLPs use their uncompiled fallback. `GIGA_DENSE_Q8=mlx` explicitly selects the default stock behavior. Decode is unaffected.

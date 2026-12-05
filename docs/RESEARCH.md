@@ -5,7 +5,7 @@ This is a living research backlog for Gigapepyaka. External speedups come from d
 ## Current implementation facts
 
 - `mlx-rs 0.34` currently resolves a native MLX 0.32.2 build; backend changes need independent numerical qualification.
-- MoE prefill uses exact one-thread-per-slot inverse-route scatter for 768–1,408 slots (96–176 tokens) after combined warm/cold qualification. `GIGA_MOE_INVERSE=scatter` forces it elsewhere; `argsort` restores the fallback. Promotion above 176 is blocked by the 191 cold regression and the earlier 1K warm regression.
+- MoE prefill uses exact one-thread-per-slot inverse-route scatter for 768–1,408 slots (96–176 tokens) and 2048–3072 slots (256–384 tokens) after combined warm/cold qualification. `GIGA_MOE_INVERSE=scatter` forces it elsewhere; `argsort` restores the fallback. Promotion above 176 is blocked by the 191 cold regression and the earlier 1K warm regression.
 - Ordinary MoE decode fuses post-selection router normalization by default, while gathered projections, weighted reduction, and shared-expert addition remain separate. A fixed-shape full-MoE compiled graph is available through `GIGA_MOE_DECODE=compiled`, but remains unpromoted after a repeatable warm fixed64 regression. Decode-only gate/up packing and custom M=1 down/combine occupancy are available through `GIGA_MOE_DECODE=packed` and `occupancy`, but remain unpromoted after warm and cold fixed64 regressions.
 - GDN prefill defaults to a fused but serial token recurrence. A non-NAX C=8 chunked recurrence is available behind `GIGA_GDN_PREFILL=chunked`, but remains unpromoted because of fixed64 golden drift and non-repeatable cold gains. Direct depthwise convolution avoids the sliding-window stack by default only when total prompt and chunk lengths are both at most 1024 tokens. Decode and longer prompts retain the original convolution; `GIGA_GDN_CONV=legacy` forces the original prefill fallback.
 - GDN splits and reconcatenates Q/K/V around convolution in decode and prefill.
@@ -207,7 +207,7 @@ Only 3,694 expert-layer banks are selected, versus 5,952 in the full-bank upper 
 
 1. A stock-derived BM=8/BN=32/BK=32 small-M grouped kernel was implemented and rejected. Sorted RHS/down probes passed, but gate/up uses generic gathered QMM rather than `gather_qmm_rhs`; its different tile geometry broke stock parity. The implementation was removed without real-model or performance runs. Do not rerun rejected BM32/64 small-M variants.
 2. If BM=8 remains below the useful 50–55% bandwidth region, a separate weight-stationary 4–8-row split-K experiment is justified only with per-operation tolerances and real golden checks.
-3. GDN normalization/decay preparation passes exact output/state checks. Alone, warm ABBA changes by −0.005% and cold effects are inconsistent. It is promoted for 96–176-token chunks in the validated MoE/scatter combination; `GIGA_GDN_PREPARE=fused` forces it elsewhere and `unfused` restores separate operations. Factored GatedNorm and C=64 recurrence are independent higher-risk work.
+3. GDN normalization/decay preparation passes exact output/state checks. Alone, warm ABBA changes by −0.005% and cold effects are inconsistent. It is promoted for 96–176 and 256–384-token chunks in the validated combinations; `GIGA_GDN_PREPARE=fused` forces it elsewhere and `unfused` restores separate operations. Factored GatedNorm and C=64 recurrence are independent higher-risk work.
 4. Reject any claim based solely on dense small-M Q8, M5/NAX results, cold first-touch, or an isolated microkernel. Stock MLX already beats the existing direct dense custom tiles at the tested small shapes.
 
 ## 11. Qwen4, Splash, and GigaChat refresh (2026-12-05)
@@ -283,7 +283,7 @@ All existing experimental paths were audited before combining them. “Excluded�
 
 Fallback-only switches (`GIGA_MOE_Q8=mlx`, `GIGA_MOE_PREFILL=unsorted`, `GIGA_MOE_Q8_PAIR=separate`, `GIGA_GDN_CONV=legacy`, and eager decode) are controls, not disabled performance candidates. Route statistics are instrumentation.
 
-The exact 128 combination of offset-down + fused prepare + scatter passes two warm ABBA rounds and two cold ABBA rounds, improving warm mean throughput from 330.4 to 340.1 tok/s and cold from 31.3 to 31.9 tok/s. Independent `stock`/`unfused`/`argsort` fallbacks remain. The subsequent 1–256 campaign extends this default to 96–176 tokens; the 512, 1K, and 2K combinations are not promoted. Full raw conditions and distributions are in `docs/BENCHMARKS.md`.
+The exact 128 combination of offset-down + fused prepare + scatter passes two warm ABBA rounds and two cold ABBA rounds, improving warm mean throughput from 330.4 to 340.1 tok/s and cold from 31.3 to 31.9 tok/s. Independent `stock`/`unfused`/`argsort` fallbacks remain. The subsequent 1–256 campaign extends this default to 96–176 tokens, and section 14 adds 256–384. The 512, 1K, and 2K combinations are not promoted. Full raw conditions and distributions are in `docs/BENCHMARKS.md`.
 
 ## 13. Small-prompt dispatch research (1–256 tokens)
 
@@ -296,7 +296,31 @@ Optimal small-prefill dispatch cannot be inferred from the 128 point alone. The 
 
 The sweep uses seed-zero IDs at 1, 8, and every 16 tokens from 16 through 256, followed by fresh-process ABBA at low/negative controls and the 96/160/176/191/192/256 boundaries. Screening retains all warm outliers; promotion requires repeated mean and median no-regression, exact output IDs, a second seed, and separate cold controls. [MLX issue #4246](https://github.com/ml-explore/mlx/issues/4246) independently shows that sorted grouped execution is mandatory for small expert groups, but its M3 Ultra/Q4 shapes are not a GigaChat-Q8 performance forecast.
 
-Unit tests cover every token count from 1 through 256, not only the benchmark points. The tested policy includes offset eligibility, the large-tile boundary, inverse-scatter selection, and fused GDN preparation. The final default range is **96–176 tokens inclusive**. The one-token seed-0 gain does not reproduce on seed 1; 192/256 are unchanged; 191 fails both cold rounds and blocks promotion through 191. Cold direction flips at 96/176 rather than producing a repeatable regression, while 160 improves cold. Detailed distributions are in `docs/BENCHMARKS.md`.
+The initial unit-test campaign covers every token count from 1 through 256; section 14 extends the same policy tests through 512. The tested policy includes offset eligibility, the large-tile boundary, inverse-scatter selection, and fused GDN preparation. The initial default range is **96–176 tokens inclusive**, with a second 256–384 range added in section 14. The one-token seed-0 gain does not reproduce on seed 1; 192 is unchanged and 256 is resolved by the later transition campaign; 191 fails both cold rounds and blocks promotion through 191. Cold direction flips at 96/176 rather than producing a repeatable regression, while 160 improves cold. Detailed distributions are in `docs/BENCHMARKS.md`.
+
+## 14. Inference-path switch graph through 512 tokens
+
+The current dispatch is deliberately discontinuous: token count changes the native grouped-QMM regime, and GDN/scatter have independent measured costs. The final policy is:
+
+```text
+Stock small-M                 Combined small-M              Large custom Q8
+1 ───────────── 95 │ 96 ───────────── 176 │ 177 ─ 191 │ 192 ───────────── 255 │ 256 ───── 384 │ 385 ───── 512
+Separate + argsort │ Offset + fused + scatter│ Stock       │ Separate + argsort       │ Fused + scatter │ Separate + argsort
+                   │                         │ 191 cold ↓  │                         │ validated       │ 512 seed 1 ↓
+```
+
+| Tokens | Down/MoE execution | GDN prepare / inverse route | Why this switch exists |
+|---:|---|---|---|
+| 1–95 | Stock small-M | Separate / `argsort` | Fewer than four sorted slots per expert; no validated combined gain |
+| 96–176 | Expert-offset BM16 down; stock gate/up | Fused / scatter | Repeated warm gains, seed-1 agreement, no repeatable cold regression |
+| 177–191 | Stock down | Separate / `argsort` | Warm gains continue, but 191 cold throughput regresses in both rounds |
+| 192–255 | Existing large custom Q8 | Separate / `argsort` | Large-tile regime starts at 192; prepare/scatter is neutral through 240 and not qualified at 255 |
+| 256–384 | Existing large custom Q8 | Fused / scatter | Seed-1 warm gains are 3.0%/2.3% at 256/384; cold is neutral/positive |
+| 385–512 | Existing large custom Q8 | Separate / `argsort` | No range-wide qualification; at 512 seed-1 warm throughput regresses despite a cold gain |
+
+The 256–384 addition uses slots 2048–3072 for scatter. Offset-down remains limited to its validated 768–1,408-slot range because larger prompts already use the custom large path. The second regime improves small GDN/route overhead without reintroducing fused SwiGLU, which caused the earlier 512 regression.
+
+Policy tests cover every token count from 1 through 512, including both combined ranges, both fallback gaps, and the 192 large-tile transition. Benchmark tables at every measured step, warm process ranges, second-seed controls, and cold results are in `docs/BENCHMARKS.md`. Other hardware still requires local calibration rather than copying these thresholds.
 
 ## Memory-residency guidance
 
@@ -322,7 +346,7 @@ The WY/chunked GDN algorithm transfers algorithmically, but CUDA warp specializa
 
 ## Suggested execution order
 
-1. Add allocation/command/memory tracing; inverse-permutation scatter is promoted at 96–176 tokens and remains a forced diagnostic elsewhere.
+1. Add allocation/command/memory tracing; inverse-permutation scatter is promoted at 96–176 and 256–384 tokens and remains a forced diagnostic elsewhere.
 2. Implement preallocated MLA/DSA caches.
 3. Optimize GDN decode convolution and QKVZ layout; the full compiled M=1 MoE block is already an unpromoted opt-in.
 4. Port non-NAX C=8 GDN prefill behind an opt-in.

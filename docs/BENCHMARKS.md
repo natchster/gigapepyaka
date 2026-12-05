@@ -134,6 +134,62 @@ Cold ABBA used four fresh processes per arm at 96/160/176/191, with no warmup an
 
 The final default combination therefore covers **96–176 tokens inclusive**. One-token, 177–191, and 192+ behavior is unchanged. The exact policy tests cover every token count from 1 through 256 and the 1536-slot large-tile boundary. Fresh default-path confirmations at 96/176/191 retain hashes `5d9f9b8a2c62777171d2a56fa13f755499e19a08bbee4906dc2f09404f53c1d9`, `72e0a757c48a169ac2d2928b5e2d92b5048c5e40805ce9066184847cd458ce5a`, and `ba4b031a3b2272af3165ed441776a523de818f1211477a8990d2e4d95d3e74f9`. These short confirmations establish dispatch/output behavior, not replacement performance distributions.
 
+## 176–512 transition sweep
+
+A separate current-revision sweep isolates fused GDN prepare + inverse scatter from the earlier 512 fused-SwiGLU regression. Both arms already use large custom Q8 from 192 tokens. At 176–191 the candidate also enables offset-down. Each point uses fresh stock/combined processes, five warmups, five samples, seed zero, one output token, EOS disabled, and speculation off. Every paired output-ID sequence matches. These are screening distributions, not promotion evidence.
+
+| Tokens | Stock mean/median tok/s | Prepare+scatter mean/median tok/s | Mean change |
+|---:|---:|---:|---:|
+| 176 | 343.0 / 343.0 | 351.9 / 351.9 | +2.6% |
+| 180 | 344.6 / 344.6 | 352.7 / 352.8 | +2.4% |
+| 184 | 346.8 / 346.7 | 355.8 / 355.8 | +2.6% |
+| 188 | 348.5 / 348.5 | 356.8 / 356.9 | +2.4% |
+| 191 | 350.4 / 350.4 | 359.4 / 359.4 | +2.6% |
+| 192 | 398.3 / 398.2 | 399.3 / 399.4 | +0.3% |
+| 208 | 405.9 / 405.8 | 405.9 / 405.9 | 0.0% |
+| 224 | 425.7 / 425.6 | 426.1 / 426.3 | +0.1% |
+| 240 | 432.1 / 432.1 | 432.1 / 432.1 | +0.0% |
+| 256 | 448.0 / 447.9 | 450.3 / 450.1 | +0.5% |
+| 272 | 450.1 / 450.0 | 453.0 / 452.9 | +0.6% |
+| 288 | 464.8 / 464.9 | 467.3 / 467.7 | +0.5% |
+| 304 | 469.0 / 469.0 | 472.0 / 472.5 | +0.6% |
+| 320 | 482.0 / 481.9 | 486.2 / 486.3 | +0.9% |
+| 336 | 485.4 / 485.5 | 489.1 / 489.1 | +0.8% |
+| 352 | 499.6 / 499.5 | 503.9 / 504.2 | +0.9% |
+| 368 | 502.0 / 502.1 | 505.1 / 505.1 | +0.6% |
+| 384 | 513.9 / 514.1 | 517.8 / 517.7 | +0.8% |
+| 400 | 513.0 / 513.4 | 517.0 / 517.2 | +0.8% |
+| 416 | 523.3 / 523.1 | 527.9 / 528.0 | +0.9% |
+| 432 | 523.4 / 523.7 | 527.1 / 527.1 | +0.7% |
+| 448 | 533.5 / 533.9 | 537.3 / 537.1 | +0.7% |
+| 464 | 531.3 / 530.9 | 536.4 / 536.7 | +1.0% |
+| 480 | 540.8 / 540.9 | 545.7 / 545.7 | +0.9% |
+| 496 | 539.8 / 539.6 | 544.4 / 544.3 | +0.9% |
+| 512 | 549.5 / 549.7 | 555.3 / 555.4 | +1.1% |
+
+The earlier 512 combination also enabled fused SwiGLU and regressed. This sweep shows that fused prepare + scatter alone is positive at 512; the mechanisms must not be conflated. The 208–240 range is neutral, while 256 onward shows a consistent sub-1% screening gain.
+
+Repeated 240/256/384/512 ABBA used two independent rounds, four fresh processes per arm, five warmups, and five samples per process:
+
+| Tokens | Stock mean/median tok/s | Prepare+scatter mean/median tok/s | TTFT range, stock/combined, s |
+|---:|---:|---:|---:|
+| 240 | 431.1 / 431.1 | 431.3 / 431.4 | 0.56–0.56 / 0.55–0.56 |
+| 256 | 441.4 / 444.9 | 443.3 / 449.0 | 0.57–0.61 / 0.57–0.60 |
+| 384 | 511.0 / 512.0 | 512.7 / 513.3 | 0.75–0.76 / 0.74–0.76 |
+| 512 | 548.0 / 548.6 | 552.2 / 553.2 | 0.93–0.94 / 0.92–0.94 |
+
+All four pooled means and medians are nonnegative, but the gains are only 0.1%/0.4%/0.3%/0.8%. Process-level variation at 256/384 prevents treating these as large or architecture-independent wins.
+
+Second-seed warm ABBA and two-round cold controls give:
+
+| Tokens | Seed-1 stock/combined tok/s | Cold stock/combined tok/s | Decision |
+|---:|---:|---:|---|
+| 256 | 434.6 / 447.6 | 58.6 / 58.5 | Promote: warm +3.0%, cold neutral |
+| 384 | 498.1 / 509.5 | 81.4 / 84.0 | Promote: warm +2.3%, cold +3.2% |
+| 512 | 537.5 / 536.3 | 101.5 / 103.5 | Reject: seed-1 warm mean and median regress |
+
+The final second switch is **256–384 tokens inclusive**, using the existing large custom Q8 plus fused prepare and scatter. The 512 seed-1 regression prevents extension through 512 despite its cold gain. The 240 neutral control and 192/208/224 screening points remain on separate preparation/argsort. All paired output IDs match. Raw reports are under `target/mid-range-56c6d37/`.
+
 ## Expert-offset small-M isolated probe
 
 A 2026-12-05 probe evaluated the expert-offset scheduler from [MLX PR #4572](https://github.com/ml-explore/mlx/pull/4572) without changing the production backend. The control was the pinned MLX 0.32.2; the candidate was the existing MLX 0.32.4 build at native `36969c094354086e15d2a327a9c50feb20b9cf11`. Both used E=192, affine Q8/group 64, 1,024 sorted slots, and the first real MoE layer's 128-token seed-zero histogram, including empty experts and a 41-row maximum. Gate/up used `(N=768,K=2560)` with reversed `lhs_indices`; down used `(N=2560,K=768)` without gather. Each of four fresh ABBA processes per backend ran five warmups and 20 measured calls per shape. All 80 outputs per backend/shape were finite and their FNV-1a hashes matched across backends: `baefbb7c42e32325` gate/up and `1aa015b9a16f2325` down.

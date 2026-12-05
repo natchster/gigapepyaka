@@ -2137,7 +2137,7 @@ impl GroupedExperts {
 }
 
 fn inverse_uses_scatter(slots: i32, forced: Option<bool>) -> bool {
-    forced.unwrap_or(slots >= 768 && slots <= 1408)
+    forced.unwrap_or((768..=1408).contains(&slots) || (2048..=3072).contains(&slots))
 }
 
 fn inverse_permutation(order: &Array) -> Result<Array> {
@@ -3770,7 +3770,7 @@ mod tests {
 
     #[test]
     fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
-        for tokens in 1..=256 {
+        for tokens in 1..=512 {
             let rows = tokens * 8;
             assert_eq!(
                 offset_down_enabled(rows),
@@ -3784,7 +3784,7 @@ mod tests {
             );
             assert_eq!(
                 inverse_uses_scatter(rows, None),
-                (96..=176).contains(&tokens),
+                (96..=176).contains(&tokens) || (256..=384).contains(&tokens),
                 "tokens={tokens}"
             );
         }
@@ -3797,10 +3797,10 @@ mod tests {
         assert!(!large_tiled_eligible(1535, 192));
         assert!(large_tiled_eligible(1536, 192));
         assert!(large_tiled_eligible(4096, 192));
-        for slots in [768, 1024, 1023, 1025, 1408] {
+        for slots in [768, 1024, 1023, 1025, 1408, 2048, 3072] {
             assert!(inverse_uses_scatter(slots, None), "slots={slots}");
         }
-        for slots in [8, 512, 760, 1416, 1536, 4096] {
+        for slots in [8, 512, 760, 1416, 1536, 2040, 3080, 4096] {
             assert!(!inverse_uses_scatter(slots, None), "slots={slots}");
         }
         assert!(inverse_uses_scatter(128, Some(true)));

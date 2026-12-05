@@ -687,7 +687,7 @@ fn fused_prefill_prologue_enabled(tokens: usize) -> bool {
         Ok("unfused") => Some(false),
         _ => None,
     });
-    forced.unwrap_or((96..=176).contains(&tokens))
+    forced.unwrap_or((96..=176).contains(&tokens) || (256..=384).contains(&tokens))
 }
 
 struct FusedPrefillPrologue {
@@ -1679,14 +1679,14 @@ mod tests {
 
     #[test]
     fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
-        for tokens in 1..=256 {
+        for tokens in 1..=512 {
             assert_eq!(
                 fused_prefill_prologue_enabled(tokens),
-                (96..=176).contains(&tokens),
+                (96..=176).contains(&tokens) || (256..=384).contains(&tokens),
                 "tokens={tokens}"
             );
         }
-        for tokens in [512, 1024, 2048] {
+        for tokens in [1024, 2048] {
             assert!(!fused_prefill_prologue_enabled(tokens), "tokens={tokens}");
         }
     }
