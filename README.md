@@ -110,7 +110,7 @@ Real instant Russian prompt, 19 input tokens, 64 output tokens, EOS disabled. Cu
 
 The Qwen comparison is **53.7 decode tok/s**. Current ordinary decode is 81.2% of that reference. NextN accepted 56.1% of proposals but was 15.8% slower than its 43.2 tok/s ordinary control. DFlash accepted 14.4% and was 24.1% slower than its 43.5 tok/s off control. Both speculative modes remain opt-in and are not demonstrated wins. Every current off/DFlash warmup/sample and the prior NextN series retained SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` over little-endian `u32` token IDs.
 
-Opt-in B=2/4 cohorts are numerically checked against each prompt's isolated output. At 128 fixed64 they improve aggregate throughput by **2.4%/4.7%**; at 1K prefill the mean change is **+2.9%/+14.0%**, with B=4's median gain **8.9%** because of a serial outlier. Results are mixed: 512 fixed64 regresses, while an initial B=4 2K regression did not reproduce in the second campaign. The current exact fallback does not pool model operations or experts. See [cohort ranges, outliers, and memory](docs/BENCHMARKS.md#measured-b24-cohorts-at-3e9c1ee).
+Opt-in B=2/4 cohorts preserve each prompt's exact isolated output. In two fresh recheck campaigns, 128 fixed64 aggregate throughput improves **2.5%/6.2%**, while 1K and 2K prefill improve **1.3%/8.2%** and **6.1%/10.0%**. The 512 fixed64 cohorts remain slower, so batching stays opt-in. The current exact fallback does not pool model operations or experts. Detailed ranges, memory, and outlier research are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#cohort-recheck-at-0d4544e).
 
 ## Benchmark commands
 

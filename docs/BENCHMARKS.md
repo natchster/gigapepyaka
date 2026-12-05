@@ -866,6 +866,34 @@ A Metal System Trace was captured under `target/outliers-metal/`, but its 150 s 
 
 The final opt-in probe sets `GIGA_BATCH_SACRIFICIAL_DECODE=on` only for the observed local batch path. After prefill, it clones eligible states, performs and reads one full sacrificial decode, discards it, and then executes the unchanged real step. Across three measured cohorts, the sacrificial pass takes 0.57/0.56/0.59 s; real step-0 totals fall to 0.10/0.10/0.10 s and evaluation to 0.09/0.09/0.10 s, matching ordinary later steps. All real IDs/hashes still match. This shows that a first-use runtime/residency transition can be absorbed by equivalent prior work, rather than the real step's token position or graph destruction being inherently slow. It does not distinguish allocator warming from lower-level MLX/Metal runtime initialization. The sacrificial work is included in wall time and gives no net speedup, so it is not promoted. Later clustered stalls and host pressure remain separate from this repeatable transition.
 
+## Cohort recheck at `0d4544e`
+
+Two independent fresh-process campaigns rechecked the README cohort claims on the current implementation. The M4 Pro/64 GB was allowed to become quiet before each campaign, with no build/benchmark process and no thermal/performance warning. All runs use distinct seed-zero-derived prompts, ordinary greedy execution, 1024-token chunks, EOS disabled, exact per-prompt isolated output oracles, and no sacrificial decode. Fixed64 uses two warmups and five measured isolated/batched pairs; 1K uses two warmups and five samples; 2K uses one warmup and three samples. All warmups and samples at every size/batch match per-prompt outputs.
+
+Fixed64 end-to-end results pool ten measured pairs per workload:
+
+| Tokens | Batch | Serial/batched mean, s | Batched range, s | Aggregate change |
+|---:|---:|---:|---:|---:|
+| 128 | 2 | 3.71 / 3.62 | 3.60–3.65 | **+2.5%** |
+| 128 | 4 | 7.49 / 7.05 | 6.84–7.36 | **+6.2%** |
+| 512 | 2 | 5.17 / 5.38 | 5.24–5.84 | **−3.8%** |
+| 512 | 4 | 11.68 / 11.89 | 10.97–16.96 | **−1.8%** |
+
+The 128 gains reproduce in both campaigns: B=2 improves 2.1%/2.9%, and B=4 improves 4.5%/8.1%. The 512 B=2 regression is 5.1%/2.5% by round. B=4 retains a 16.96 s batched tail and a 14.04 s serial tail; the mean remains negative even though the ratio of wall medians is slightly positive. No 512 speedup is claimed.
+
+One-token prefill results are:
+
+| Tokens | Batch | Serial/batched mean wall, s | Serial/batched aggregate prefill tok/s | Mean prefill change |
+|---:|---:|---:|---:|---:|
+| 1024 | 2 | 3.70 / 3.72 | 558.7 / 566.2 | **+1.3%** |
+| 1024 | 4 | 7.35 / 6.80 | 557.6 / 603.4 | **+8.2%** |
+| 2048 | 2 | 7.79 / 7.35 | 526.0 / 558.5 | **+6.1%** |
+| 2048 | 4 | 17.00 / 15.33 | 490.0 / 538.9 | **+10.0%** |
+
+B=2/1K retains a 5.96 s second-round batched tail; its wall mean is 0.6% slower despite the 1.3% prefill-mean gain, so only prefill is claimed. B=4/1K improves 9.5%/6.9% by round. B=2/2K improves 5.8%/6.4% in wall latency. The initial B=4/2K regression again does not reproduce: wall gains are 16.8%/4.6% in the two new rounds, with a retained 22.39 s serial tail and 17.20 s batched maximum. These distributions retain every outlier and do not establish universal no-regression. Cohorts therefore remain opt-in rather than becoming the server default.
+
+The first long wrapper reached its 30-minute limit after 15 complete reports. Only the missing second 2K/B=4 report was rerun after another idle wait; no partial output was used. Raw JSON/logs are under `target/cohort-recheck-0d4544e/`. The README carries only the corrected mean claims; the detailed outlier analysis remains here and in `docs/RESEARCH.md`.
+
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen reference | Status |
