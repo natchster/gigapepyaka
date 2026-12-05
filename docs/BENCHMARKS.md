@@ -20,7 +20,7 @@ Current implementation uses vectorized BK=64, per-expert static 32/48/64-row gro
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
-| 512 | 0.81 | 633.8 | 0.81 | 3.81 | 134.5 | 3.81 |
+| 512 | 0.79 | 644.9 | 0.79 | 3.72 | 137.8 | 3.72 |
 | 1024 | 1.56 | 656.9 | 1.55 | 4.56 | 224.5 | 4.56 |
 | 2048 | 3.28 | 624.2 | 3.29 | 8.72 | 235.8 | 8.72 |
 
@@ -264,6 +264,12 @@ Cold and multi-chunk qualification changes the final dispatch:
 Cold 1024 TTFT means are 4.49/4.67 s for prior/candidate. The 2048 warm round means are 522.7/525.8 prior and 559.3/560.6 candidate tok/s, with pooled medians of 533.0/560.8 and ranges of 505.4–536.5/526.3–584.5. Warm TTFT means are 3.91/3.66 s; cold TTFT means are 9.04/8.80 s. Every output hash matches `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
 
 Default stock sorted RHS therefore covers exact 512 and 1024-token chunks only when the total prompt is longer than 1024. Single-chunk 1024 retains custom execution despite its warm candidate win. `GIGA_MOE_Q8_GATHER=stock` restores the prior custom path. Raw reports are under `target/applerum-parity/stock-rhs-*.json`.
+
+## Offset-down scheduling on stock sorted RHS
+
+`GIGA_MOE_Q8_OFFSETS=down` can now apply the exact-tested expert-offset BM16 kernel to down projection even when stock sorted-RHS gate/up are selected at higher occupancy. Gate/up, routing, and other defaults are unchanged. Five-warmup screens retain every output hash and measure 644.9/646.8/594.4 tok/s at 512/1024/2048, versus 633.8/656.9/624.2 for stock down. Only 512 improves.
+
+Two seven-warmup/five-sample ABBA rounds at 512 both reproduce **644.9 versus 634.6 tok/s**, with tight 644.3–645.8 and 631.9–635.6 ranges. However, cold candidate means regress from 137.8 to **133.7 tok/s**, and both cold rounds regress (139.9/136.7 and 135.7/130.7 for control/candidate). TTFT means are 3.72/3.83 s. All hashes match. The final dispatch uses offset down only after each MoE layer has successfully completed an earlier chunk: warm 512 uses offset down, while the first/cold 512 execution retains stock down. This deterministic per-layer phase split preserves outputs and avoids the measured cold regression. `GIGA_MOE_Q8_OFFSETS=stock` forces stock down; `down` still forces offset execution for diagnostics. Raw reports are `target/applerum-parity/stock-offset-down-*.json`.
 
 ## Split-BF16 `kv_b_proj` numerical rejection
 
@@ -1100,7 +1106,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 633.8 | 656.9 | 624.2 |
+| This version warm prefill tok/s | 450.7 | 644.9 | 656.9 | 624.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 local prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 
@@ -1116,7 +1122,7 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.81 / 1.56 / 3.28 | 4.61 / 3.81 / 4.56 / 8.72 | 27.8 / 134.5 / 224.5 / 235.8 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.79 / 1.56 / 3.28 | 4.61 / 3.72 / 4.56 / 8.72 | 27.8 / 137.8 / 224.5 / 235.8 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 
 Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; Qwen4 ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Qwen4's first-token hash is `c9ef9bd66be720a334bfda5cb425f28b35f20c5c82cf95c86a41995bdaab34c9` at each size. Raw reports are under `target/comparison-cold/`.

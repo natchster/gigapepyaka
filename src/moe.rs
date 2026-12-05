@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use mlx_rs::{
     Array, Dtype,
@@ -1913,6 +1913,10 @@ fn offset_down_enabled(rows: i32) -> bool {
     forced.unwrap_or(rows >= 768 && rows <= 1408)
 }
 
+fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
+    offset_down_enabled(rows) || (warm_prefill && rows == 4096)
+}
+
 fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
     let rows = ids.shape()[0];
     let kernel = MetalKernel::new(
@@ -2091,11 +2095,22 @@ impl GroupedExperts {
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
-    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
+    fn forward_gather_chunk(
+        &self,
+        x: &Array,
+        ids: &Array,
+        warm_prefill: bool,
+    ) -> Result<(Array, Option<Array>)> {
         static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sorted =
             *SORTED.get_or_init(|| std::env::var("GIGA_MOE_PREFILL").as_deref() != Ok("unsorted"));
-        self.forward_gather_chunk_ordered(x, ids, sorted, gather_rhs_enabled(x.shape()[0]))
+        self.forward_gather_chunk_ordered(
+            x,
+            ids,
+            sorted,
+            gather_rhs_enabled(x.shape()[0]),
+            warm_prefill,
+        )
     }
 
     fn forward_gather_chunk_ordered(
@@ -2104,6 +2119,7 @@ impl GroupedExperts {
         ids: &Array,
         sorted: bool,
         gather_rhs: bool,
+        warm_prefill: bool,
     ) -> Result<(Array, Option<Array>)> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
@@ -2188,7 +2204,9 @@ impl GroupedExperts {
             }
         };
         let hidden = hidden.reshape(&[slots, 1, -1])?;
-        let output = if stock_rhs {
+        let output = if stock_rhs && stock_offset_down_enabled(ids.shape()[0], warm_prefill) {
+            self.down_proj.gather_offset_down(&hidden, &ids)?
+        } else if stock_rhs {
             self.down_proj.gather_mlx(&hidden, &ids, None, true)?
         } else {
             self.down_proj.gather(&hidden, &ids, None, sorted)?
@@ -2204,7 +2222,7 @@ impl GroupedExperts {
 
     #[cfg(test)]
     fn forward_gather_chunk_impl(&self, x: &Array, ids: &Array, sorted: bool) -> Result<Array> {
-        let (output, restore) = self.forward_gather_chunk_ordered(x, ids, sorted, false)?;
+        let (output, restore) = self.forward_gather_chunk_ordered(x, ids, sorted, false, false)?;
         match restore {
             Some(restore) => output.take_axis(&restore, 0)?.reshape(&[
                 x.shape()[0],
@@ -2416,12 +2434,17 @@ impl RoutedExperts {
         }
     }
 
-    fn forward_gather_chunk(&self, x: &Array, ids: &Array) -> Result<(Array, Option<Array>)> {
+    fn forward_gather_chunk(
+        &self,
+        x: &Array,
+        ids: &Array,
+        warm_prefill: bool,
+    ) -> Result<(Array, Option<Array>)> {
         match &self.storage {
             ExpertStorage::Separate(_) => Err(Exception::custom(
                 "gather-qmm dispatch requires grouped routed experts",
             )),
-            ExpertStorage::Grouped(experts) => experts.forward_gather_chunk(x, ids),
+            ExpertStorage::Grouped(experts) => experts.forward_gather_chunk(x, ids, warm_prefill),
         }
     }
 }
@@ -2529,6 +2552,7 @@ pub struct Moe {
     pub experts: RoutedExperts,
     pub shared_expert: Mlp,
     backend: MoeBackend,
+    prefill_warm: Cell<bool>,
 }
 
 impl Moe {
@@ -2538,6 +2562,7 @@ impl Moe {
             experts: RoutedExperts::new(experts),
             shared_expert,
             backend: MoeBackend::Legacy,
+            prefill_warm: Cell::new(false),
         }
     }
 
@@ -2547,6 +2572,7 @@ impl Moe {
             experts: RoutedExperts::new_grouped(experts)?,
             shared_expert,
             backend: MoeBackend::GatherQmm,
+            prefill_warm: Cell::new(false),
         })
     }
 
@@ -2639,6 +2665,7 @@ impl Moe {
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
     pub fn forward_chunk(&self, x: &Array) -> Result<Array> {
+        let warm_prefill = self.prefill_warm.get();
         let routing = if compiled_prefill_router_enabled() {
             self.router.route_chunk_compiled(x)?
         } else {
@@ -2663,7 +2690,10 @@ impl Moe {
                     .collect::<Result<Vec<_>>>()?;
                 (ops::stack(&outputs, 0)?, None)
             }
-            MoeBackend::GatherQmm => self.experts.forward_gather_chunk(x, &routing.ids)?,
+            MoeBackend::GatherQmm => {
+                self.experts
+                    .forward_gather_chunk(x, &routing.ids, warm_prefill)?
+            }
         };
         let routed = match restore {
             Some(restore) => reduce_sorted_experts(&experts, &restore, &routing.weights, tokens)?,
@@ -2673,7 +2703,9 @@ impl Moe {
                 .sum_axis(1, false)?
                 .as_dtype(Dtype::Bfloat16)?,
         };
-        routed.add(self.shared_expert.forward(x)?)
+        let output = routed.add(self.shared_expert.forward(x)?)?;
+        self.prefill_warm.set(true);
+        Ok(output)
     }
 }
 
@@ -2768,6 +2800,7 @@ mod tests {
             },
             shared_expert,
             backend: MoeBackend::GatherQmm,
+            prefill_warm: Cell::new(false),
         };
         let x = (0..64)
             .map(|index| (index % 17) as f32 * 0.125 - 1.0)
@@ -3836,7 +3869,7 @@ mod tests {
 
             let unsorted = experts.forward_gather_chunk_impl(&x, &ids, false).unwrap();
             let (sorted, _) = experts
-                .forward_gather_chunk_ordered(&x, &ids, true, false)
+                .forward_gather_chunk_ordered(&x, &ids, true, false, false)
                 .unwrap();
             let sorted = sorted
                 .take_axis(&actual, 0)
@@ -3921,6 +3954,10 @@ mod tests {
         }
         assert!(inverse_uses_scatter(128, Some(true)));
         assert!(!inverse_uses_scatter(1024, Some(false)));
+        assert!(!stock_offset_down_enabled(4096, false));
+        assert!(stock_offset_down_enabled(4096, true));
+        assert!(!stock_offset_down_enabled(4095, true));
+        assert!(!stock_offset_down_enabled(8192, true));
     }
 
     #[test]
@@ -4031,7 +4068,7 @@ mod tests {
         assert_same_output(&sorted, &expected);
 
         let (rhs, restore) = experts
-            .forward_gather_chunk_ordered(&chunk, &ids, true, true)
+            .forward_gather_chunk_ordered(&chunk, &ids, true, true, false)
             .unwrap();
         let rhs = rhs
             .take_axis(&restore.unwrap(), 0)
@@ -4068,6 +4105,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chunk_forward_marks_only_the_layer_warm_after_success() {
+        let moe = output_fixture();
+        assert!(!moe.prefill_warm.get());
+        moe.forward_chunk(&bf16_array(&[1.0, 2.0], &[1, 2]))
+            .unwrap();
+        assert!(moe.prefill_warm.get());
     }
 
     #[test]

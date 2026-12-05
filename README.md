@@ -88,7 +88,7 @@ Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 27.0 | 23.3 | 7.4 | — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 422.6 | **675.1** | **676.9** | **704.0** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | 633.8 | 656.9 | 624.2 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | 644.9 | 656.9 | 624.2 |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
 
 ### Warm TTFT, s
@@ -97,7 +97,7 @@ Measured on the reference M4 Pro/64 GB with local checkpoints and identical raw-
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 | 22.06 | 139.28 | — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | **0.76** | **1.51** | **2.91** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | 0.81 | 1.56 | 3.28 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | 0.79 | 1.56 | 3.28 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 | 0.81 | 1.77 | 3.63 |
 
 ### Warm decode and round trip
@@ -117,7 +117,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 14.3 | 21.6 | 11.6 | — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 54.0 | 138.3 | 195.1 | 357.2 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | 27.8 | 134.5 | 224.5 | 235.8 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 27.8 | 137.8 | 224.5 | 235.8 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | **79.5** | **202.6** | **307.5** | **409.3** |
 
 ### Cold TTFT, s
@@ -126,7 +126,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 8.96 | 23.74 | 88.52 | — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 2.37 | 3.97 | 5.25 | 5.73 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | 4.61 | 3.81 | 4.56 | 8.72 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 4.61 | 3.72 | 4.56 | 8.72 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | **1.70** | **2.53** | **3.33** | **5.00** |
 
 ### Cold decode and round trip
@@ -174,6 +174,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-The engine reproduces the Python reference IDs for the documented Russian instant prompt and substantially beats its prefill throughput. **SGLang has no benchmark result here:** its current Apple MLX path lacks the GigaChat4 architecture and its launch also hits a CUDA-only capability check; see [the exact SGLang blockers](docs/BENCHMARKS.md#sglang-comparison). Current throughput remains below the public Qwen comparison. Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Experimental kernels are opt-in unless a measured default is documented.
+Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum: it currently leads at 128-token prefill and warm fixed64 decode/round trip, but trails applerum's warm 512/1024/2048 prefill. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw public Qwen parity remains a stretch goal. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.
