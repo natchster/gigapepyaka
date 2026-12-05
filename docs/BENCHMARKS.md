@@ -15,14 +15,14 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512/2048 rows each use 20 warm measurements per arm from two seven-warmup C=8 ABBA rounds; 1024 uses the two-round C=8 plus stock-RHS combination campaign. All three use four cold processes per arm. The underlying stock-RHS layout campaigns remain documented below. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512/2048 rows each use 20 warm measurements per arm from two seven-warmup C=8 ABBA rounds; 1024 uses the two-round C=8 plus stock-RHS combination campaign. All three use four cold processes per arm. The underlying stock-RHS layout campaigns remain documented below. Chunk size is 1024 except for the automatic first/cold 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
 | 512 | 0.79 | 644.9 | 0.79 | 3.72 | 137.8 | 3.72 |
 | 1024 | 1.56 | 656.9 | 1.55 | 4.56 | 224.5 | 4.56 |
-| 2048 | 3.28 | 624.2 | 3.29 | 8.72 | 235.8 | 8.72 |
+| 2048 | 3.28 | 624.2 | 3.29 | 5.57 | 367.5 | 5.57 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -787,6 +787,21 @@ Five-warmup/five-sample screens give 634.1/666.3/597.9 tok/s at 512/1024/2048, v
 
 At 1024 the pooled gain is only 0.3% (649.6 versus 647.4 tok/s), and round two regresses, so it is not promoted. The default therefore fuses C=8 preparation only for a single 512-token prompt; 2048 and single-chunk 1024 retain separate preparation. `GIGA_GDN_PREPARE=unfused` provides the exact fallback. Raw reports are `target/applerum-parity/fused-chunked-*.json`.
 
+### 2048 chunk/layout screen
+
+On the current C=8 implementation, five-warmup/five-sample screens compare the established 1024-chunk default (624.2 tok/s) with:
+
+| 2048-token variant | Warm tok/s | TTFT, s |
+|---|---:|---:|
+| Four 512-token chunks | 597.1 | 3.43 |
+| One 2048 chunk, custom experts | **636.5** | 3.22 |
+| One 2048 chunk, forced stock experts | 565.6 | 3.67 |
+| Async 1024-token chunks | 612.0 | 3.35 |
+
+All variants retain output SHA-256 `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. The stock 2048 arm retains 479.0–645.8 tok/s outliers and is not a stable candidate. Single-chunk custom execution then fails warm promotion: two rounds include a 374.3 tok/s outlier and pool to 592.3 tok/s, versus 600.4 for two-chunk execution, despite a favorable 637.8 median. Cold is the opposite: single-chunk means are **367.5 tok/s** and 5.57 s TTFT, versus 245.4 tok/s and 8.44 s for two chunks, improving both rounds. All outputs match.
+
+Automatic serial generation therefore selects one 2048-token chunk only for the first/cold 2048-token prefill and 1024 chunks for later/warm runs. Explicit `--prefill-chunk-size` overrides this policy; parallel/batch paths retain their existing fixed/default 1024 behavior. Final automatic confirmations retain the hash and measure 362.0 cold and 628.1 warm tok/s; the qualified means above remain the table values. Raw reports are `target/applerum-parity/long-*.json` and `auto-chunk-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
@@ -1122,7 +1137,7 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.79 / 1.56 / 3.28 | 4.61 / 3.72 / 4.56 / 8.72 | 27.8 / 137.8 / 224.5 / 235.8 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.79 / 1.56 / 3.28 | 4.61 / 3.72 / 4.56 / 5.57 | 27.8 / 137.8 / 224.5 / 367.5 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 
 Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; Qwen4 ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Qwen4's first-token hash is `c9ef9bd66be720a334bfda5cb425f28b35f20c5c82cf95c86a41995bdaab34c9` at each size. Raw reports are under `target/comparison-cold/`.

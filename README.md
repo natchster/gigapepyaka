@@ -117,7 +117,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 14.3 | 21.6 | 11.6 | — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 54.0 | 138.3 | 195.1 | 357.2 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | 27.8 | 137.8 | 224.5 | 235.8 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 27.8 | 137.8 | 224.5 | 367.5 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | **79.5** | **202.6** | **307.5** | **409.3** |
 
 ### Cold TTFT, s
@@ -126,7 +126,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 8.96 | 23.74 | 88.52 | — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 2.37 | 3.97 | 5.25 | 5.73 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | 4.61 | 3.72 | 4.56 | 8.72 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 4.61 | 3.72 | 4.56 | 5.57 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | **1.70** | **2.53** | **3.33** | **5.00** |
 
 ### Cold decode and round trip

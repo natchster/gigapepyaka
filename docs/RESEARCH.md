@@ -400,6 +400,22 @@ The **32.1%** result belongs to the whole `c23ba38` change: pre-gathering, omiss
 
 This retrospective establishes process corrections, not individual motives. It does not show that examining applerum was theoretically necessary: a native predicate audit plus the matrix above could have exposed the same missing arm. Nor does it predict that every stock-derived layout will win; each cell still requires numerical qualification and repeatable end-to-end evidence.
 
+## 18. `mlx-metal-kernels` reference audit
+
+Reviewed [manishklach/mlx-metal-kernels](https://github.com/manishklach/mlx-metal-kernels) at `9fc1d38a0076a017ac8521653d3ab469abcc22bf` as a correctness-first kernel reference. Its README explicitly publishes no verified benchmark numbers, so it supplies mechanisms rather than performance evidence.
+
+Relevant techniques:
+
+- `q8_gate_up_matvec_tiled.metal` shares each activation load across gate/up and uses independent accumulators. Gigapepyaka already co-schedules paired gate/up at medium occupancy and has rejected slower decode packing; any new use must preserve affine-Q8 packing and BF16 rounding rather than copying this kernel's unpacked/scalar layout.
+- `fast_attention_threadgroup.metal` uses Q cached in threadgroup memory and streaming softmax without a full score matrix. This is a possible later long-context MLA/DSA memory experiment, not an exact-output default: its per-query serial reduction, FP32 conversion, and softmax order differ from the current implementation, and it has no MLA mismatched-head/DSA specialization.
+- `rmsnorm_residual.metal` fuses residual addition with norm-input generation. Giga's GatedNorm also includes two low-rank projections and a sigmoid gate and is already compiled, so only a measured residual boundary remains relevant.
+- The paged/sparse/offload schedulers are scaffolding with simulated—not real SSD/DMA—latency. They are not solutions to the current single-prompt prefill gap.
+- The local backend registry/autotune cache reinforces machine-specific calibration. Gigapepyaka should retain explicit shape/phase dispatch and verify it on each 64+ GB Mac rather than treating these configurations as universal.
+
+The later 2048 chunk screen shows why phase and layout must be separated: one custom-expert 2048 chunk is warm-unstable (592.3 versus 600.4 tok/s with a retained 374.3 outlier), but cold throughput improves from 245.4 to **367.5 tok/s** in both rounds. Automatic serial dispatch therefore uses 2048 only for the first/cold 2048-token prefill and retains 1024 warm; explicit CLI overrides and fixed batch behavior are preserved.
+
+No source from this repository is currently copied into the engine. Any future port needs an MLX reference comparison, exact required output hashes, and local ABBA measurements.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.

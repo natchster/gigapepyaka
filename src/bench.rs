@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     batch::{BatchRequest, BatchResult, BatchStepObservation},
-    engine::{GenerationResult, GigaChat4, VOCAB_SIZE},
+    engine::{DEFAULT_PREFILL_CHUNK_SIZE, GenerationResult, GigaChat4, VOCAB_SIZE},
     moe::MoeBackend,
     serve::WorkerTimings,
     speculation::{SpeculationMode, SpeculationTelemetry},
@@ -37,7 +37,7 @@ pub struct LocalBenchmarkConfig {
     pub output: Option<PathBuf>,
     pub reasoning: bool,
     pub max_tokens: usize,
-    pub prefill_chunk_size: usize,
+    pub prefill_chunk_size: Option<usize>,
     pub eos_token_id: u32,
     pub moe_backend: MoeBackend,
     pub speculation: SpeculationMode,
@@ -66,7 +66,7 @@ impl LocalBenchmarkConfig {
             if self.max_tokens == 0 {
                 bail!("local parallel mode requires max_tokens greater than zero");
             }
-            if self.prefill_chunk_size == 0 {
+            if self.prefill_chunk_size == Some(0) {
                 bail!("local parallel mode requires prefill chunk size greater than zero");
             }
         }
@@ -218,7 +218,7 @@ fn run_local_single(config: LocalBenchmarkConfig) -> Result<()> {
             warmups: config.warmups,
             reasoning: config.reasoning,
             max_tokens: config.max_tokens,
-            prefill_chunk_size: Some(config.prefill_chunk_size),
+            prefill_chunk_size: config.prefill_chunk_size,
             eos_token_id: Some(config.eos_token_id),
             moe_backend: Some(
                 match config.moe_backend {
@@ -287,15 +287,23 @@ fn local_sample(
             _ => bail!("exactly one text prompt or deterministic prompt length is required"),
         };
     memory::reset_peak_memory().context("could not reset MLX peak memory")?;
-    let generated = model
-        .generate_with_speculation(
+    let generated = if let Some(chunk_size) = config.prefill_chunk_size {
+        model.generate_with_speculation(
             &prompt_ids,
             config.max_tokens,
             config.eos_token_id,
-            config.prefill_chunk_size,
+            chunk_size,
             config.speculation,
         )
-        .context("generation failed")?;
+    } else {
+        model.generate_auto(
+            &prompt_ids,
+            config.max_tokens,
+            config.eos_token_id,
+            config.speculation,
+        )
+    }
+    .context("generation failed")?;
     let generation_memory = MemorySnapshot::read()?;
     let detokenization_start = Instant::now();
     let output_text = tokenizer
@@ -800,7 +808,7 @@ fn local_parallel_settings(
             warmups: config.warmups,
             reasoning: config.reasoning,
             max_tokens: config.max_tokens,
-            prefill_chunk_size: Some(config.prefill_chunk_size),
+            prefill_chunk_size: config.prefill_chunk_size,
             eos_token_id: Some(config.eos_token_id),
             moe_backend: Some(
                 match config.moe_backend {
@@ -948,7 +956,12 @@ fn local_parallel_isolated_serial(
             config.eos_token_id,
         )];
         let mut results = model
-            .generate_batch_with_prefill_chunk_size(&batch_request, config.prefill_chunk_size)
+            .generate_batch_with_prefill_chunk_size(
+                &batch_request,
+                config
+                    .prefill_chunk_size
+                    .unwrap_or(DEFAULT_PREFILL_CHUNK_SIZE),
+            )
             .with_context(|| format!("isolated request {} failed", index + 1))?;
         if results.len() != 1 || results[0].request_id != 0 {
             bail!(
@@ -1000,7 +1013,9 @@ fn local_parallel_batched(
     let mut results = model
         .generate_batch_with_step_callback(
             &batch_requests,
-            config.prefill_chunk_size,
+            config
+                .prefill_chunk_size
+                .unwrap_or(DEFAULT_PREFILL_CHUNK_SIZE),
             |observation| decode_steps.push(observation),
         )
         .context("batched batch generation failed")?;
@@ -2363,7 +2378,7 @@ mod tests {
             output: None,
             reasoning: false,
             max_tokens: 4,
-            prefill_chunk_size: 32,
+            prefill_chunk_size: Some(32),
             eos_token_id: u32::MAX,
             moe_backend: MoeBackend::GatherQmm,
             speculation: SpeculationMode::Off,
@@ -2638,9 +2653,9 @@ mod tests {
         config.max_tokens = 0;
         assert!(config.validate().is_err());
         config.max_tokens = 4;
-        config.prefill_chunk_size = 0;
+        config.prefill_chunk_size = Some(0);
         assert!(config.validate().is_err());
-        config.prefill_chunk_size = 32;
+        config.prefill_chunk_size = Some(32);
         config.samples = 0;
         assert!(config.validate().is_err());
 

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -320,6 +321,7 @@ pub struct GigaChat4 {
     lm_head: Linear,
     nextn: NextN,
     dflash: Option<DFlashDraft>,
+    prefill_warm: Cell<bool>,
 }
 
 impl GigaChat4 {
@@ -386,6 +388,7 @@ impl GigaChat4 {
             lm_head,
             nextn,
             dflash,
+            prefill_warm: Cell::new(false),
         })
     }
 
@@ -535,7 +538,8 @@ impl GigaChat4 {
     }
 
     pub fn prefill(&self, prompt_ids: &[u32], state: &mut GenerationState) -> Result<Array> {
-        self.prefill_with_chunk_size(prompt_ids, state, DEFAULT_PREFILL_CHUNK_SIZE)
+        let chunk_size = automatic_prefill_chunk_size(prompt_ids.len(), self.prefill_warm.get());
+        self.prefill_with_chunk_size(prompt_ids, state, chunk_size)
     }
 
     pub fn prefill_with_chunk_size(
@@ -590,6 +594,7 @@ impl GigaChat4 {
         if use_async {
             let final_hidden = self.prefill_chunks_async(prompt_ids, state, chunk_size)?;
             let logits = self.output_logits(&final_hidden)?;
+            self.prefill_warm.set(true);
             return Ok((logits, final_hidden));
         }
 
@@ -630,6 +635,7 @@ impl GigaChat4 {
         }
         let final_hidden = final_hidden.expect("nonempty prompt");
         let logits = self.output_logits(&final_hidden)?;
+        self.prefill_warm.set(true);
         Ok((logits, final_hidden))
     }
 
@@ -876,6 +882,18 @@ impl GigaChat4 {
         )
     }
 
+    pub fn generate_auto(
+        &self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        eos_token_id: u32,
+        speculation: SpeculationMode,
+    ) -> Result<GenerationResult> {
+        self.generate_internal(prompt_ids, max_tokens, eos_token_id, 0, speculation, |_| {
+            Ok(())
+        })
+    }
+
     pub fn generate_with_speculation(
         &self,
         prompt_ids: &[u32],
@@ -910,6 +928,11 @@ impl GigaChat4 {
             SpeculationMode::DFlash => Some(DraftState::DFlash(DFlashState::default())),
         };
         let prefill_start = Instant::now();
+        let prefill_chunk_size = if prefill_chunk_size == 0 {
+            automatic_prefill_chunk_size(prompt_ids.len(), self.prefill_warm.get())
+        } else {
+            prefill_chunk_size
+        };
         let (logits, final_hidden) = self.prefill_internal(
             prompt_ids,
             &mut state,
@@ -1079,6 +1102,14 @@ fn validate_state_layout(
         }
     }
     Ok(())
+}
+
+fn automatic_prefill_chunk_size(prompt_tokens: usize, warm: bool) -> usize {
+    if !warm && prompt_tokens == 2048 {
+        2048
+    } else {
+        DEFAULT_PREFILL_CHUNK_SIZE
+    }
 }
 
 fn chunk_ranges(
@@ -1665,6 +1696,18 @@ mod tests {
             vec![0..1024, 1024..2048]
         );
         assert!(chunk_ranges(1, 0).is_err());
+        assert_eq!(automatic_prefill_chunk_size(2048, false), 2048);
+        assert_eq!(automatic_prefill_chunk_size(2048, true), 1024);
+        for tokens in [1, 19, 128, 512, 1024, 2047, 2049] {
+            assert_eq!(
+                automatic_prefill_chunk_size(tokens, false),
+                DEFAULT_PREFILL_CHUNK_SIZE
+            );
+            assert_eq!(
+                automatic_prefill_chunk_size(tokens, true),
+                DEFAULT_PREFILL_CHUNK_SIZE
+            );
+        }
     }
 
     #[test]

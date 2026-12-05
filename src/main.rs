@@ -5,7 +5,7 @@ use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use giga_engine::{
     bench::{self, HttpBenchmarkConfig, LocalBenchmarkConfig},
     doctor,
-    engine::{DEFAULT_EOS_TOKEN_ID, DEFAULT_PREFILL_CHUNK_SIZE, GigaChat4},
+    engine::{DEFAULT_EOS_TOKEN_ID, GigaChat4},
     model::ModelPackage,
     moe::MoeBackend,
     serve::{self, ServeConfig},
@@ -108,8 +108,8 @@ enum Command {
         #[arg(long, default_value_t = 24)]
         max_tokens: usize,
         /// Number of prompt tokens evaluated per prefill chunk; must be positive.
-        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE, value_parser = parse_prefill_chunk_size)]
-        prefill_chunk_size: usize,
+        #[arg(long, value_parser = parse_prefill_chunk_size)]
+        prefill_chunk_size: Option<usize>,
         /// End-of-sequence token ID. EOS itself is not included in output_ids.
         #[arg(long, default_value_t = DEFAULT_EOS_TOKEN_ID)]
         eos_token_id: u32,
@@ -195,8 +195,8 @@ enum Command {
         #[arg(long, default_value_t = 24)]
         max_tokens: usize,
         /// Number of prompt tokens evaluated per prefill chunk; must be positive.
-        #[arg(long, default_value_t = DEFAULT_PREFILL_CHUNK_SIZE, value_parser = parse_prefill_chunk_size)]
-        prefill_chunk_size: usize,
+        #[arg(long, value_parser = parse_prefill_chunk_size)]
+        prefill_chunk_size: Option<usize>,
         /// End-of-sequence token ID. EOS itself is not included in output_ids.
         #[arg(long, default_value_t = DEFAULT_EOS_TOKEN_ID)]
         eos_token_id: u32,
@@ -352,15 +352,18 @@ fn main() -> Result<()> {
                 (None, Some(ids)) => ids,
                 _ => unreachable!("clap requires exactly one prompt input"),
             };
-            let mut result = model
-                .generate_with_speculation(
+            let mut result = if let Some(chunk_size) = prefill_chunk_size {
+                model.generate_with_speculation(
                     &prompt_ids,
                     max_tokens,
                     eos_token_id,
-                    prefill_chunk_size,
+                    chunk_size,
                     speculation.into(),
                 )
-                .context("generation failed")?;
+            } else {
+                model.generate_auto(&prompt_ids, max_tokens, eos_token_id, speculation.into())
+            }
+            .context("generation failed")?;
             result.output_text = Some(
                 tokenizer
                     .decode(&result.output_ids)
@@ -665,7 +668,7 @@ mod tests {
         assert_eq!(parallel, 1);
         assert_eq!(shared_prefix, None);
         assert!(!reasoning);
-        assert_eq!(prefill_chunk_size, 128);
+        assert_eq!(prefill_chunk_size, Some(128));
         assert_eq!(eos_token_id, u32::MAX);
         assert!(matches!(moe_backend, MoeBackendArg::Legacy));
         assert!(matches!(speculation, SpeculationArg::NextN));
@@ -789,7 +792,7 @@ mod tests {
                 output: None,
                 reasoning: false,
                 max_tokens: 4,
-                prefill_chunk_size: DEFAULT_PREFILL_CHUNK_SIZE,
+                prefill_chunk_size: Some(1024),
                 eos_token_id: DEFAULT_EOS_TOKEN_ID,
                 moe_backend: MoeBackend::GatherQmm,
                 speculation: speculation.into(),
@@ -946,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn prefill_chunk_size_defaults_to_1024_and_rejects_zero() {
+    fn prefill_chunk_size_defaults_to_auto_and_rejects_zero() {
         let default = Cli::try_parse_from([
             "giga",
             "generate",
@@ -962,7 +965,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(prefill_chunk_size, DEFAULT_PREFILL_CHUNK_SIZE);
+        assert_eq!(prefill_chunk_size, None);
 
         let custom = Cli::try_parse_from([
             "giga",
@@ -981,7 +984,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(prefill_chunk_size, 1);
+        assert_eq!(prefill_chunk_size, Some(1));
 
         for invalid in ["0", "-1", "not-a-number"] {
             assert!(
