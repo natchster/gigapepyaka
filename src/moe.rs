@@ -1819,6 +1819,16 @@ if (thread_index_in_threadgroup == 0) {
     }
 }
 
+fn gather_rhs_enabled(tokens: i32) -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q8_GATHER").as_deref() {
+        Ok("rhs") => Some(true),
+        Ok("stock") => Some(false),
+        _ => None,
+    });
+    forced.unwrap_or(tokens == 128)
+}
+
 fn live_q8_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_LIVE").as_deref() == Ok("on"))
@@ -2024,7 +2034,7 @@ impl GroupedExperts {
         static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sorted =
             *SORTED.get_or_init(|| std::env::var("GIGA_MOE_PREFILL").as_deref() != Ok("unsorted"));
-        self.forward_gather_chunk_ordered(x, ids, sorted)
+        self.forward_gather_chunk_ordered(x, ids, sorted, gather_rhs_enabled(x.shape()[0]))
     }
 
     fn forward_gather_chunk_ordered(
@@ -2032,6 +2042,7 @@ impl GroupedExperts {
         x: &Array,
         ids: &Array,
         sorted: bool,
+        gather_rhs: bool,
     ) -> Result<(Array, Option<Array>)> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
@@ -2087,6 +2098,17 @@ impl GroupedExperts {
                 };
                 let (gate, up) = match paired {
                     Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
+                    None if gather_rhs && sorted => {
+                        let gathered = input.take_axis(&lhs_indices, 0)?;
+                        (
+                            self.gate_proj
+                                .gather(&gathered, &ids, None, true)?
+                                .reshape(&[slots, -1])?,
+                            self.up_proj
+                                .gather(&gathered, &ids, None, true)?
+                                .reshape(&[slots, -1])?,
+                        )
+                    }
                     None => (
                         self.gate_proj
                             .gather(&input, &ids, Some(&lhs_indices), sorted)?
@@ -2112,7 +2134,7 @@ impl GroupedExperts {
 
     #[cfg(test)]
     fn forward_gather_chunk_impl(&self, x: &Array, ids: &Array, sorted: bool) -> Result<Array> {
-        let (output, restore) = self.forward_gather_chunk_ordered(x, ids, sorted)?;
+        let (output, restore) = self.forward_gather_chunk_ordered(x, ids, sorted, false)?;
         match restore {
             Some(restore) => output.take_axis(&restore, 0)?.reshape(&[
                 x.shape()[0],
@@ -3136,6 +3158,8 @@ mod tests {
         assert_eq!(ids.len(), 1024);
         let linear = grouped_q8_linear(192, 2560, 768);
         assert_offset_down_matches_mlx(&linear, &ids);
+        let gate_up = grouped_q8_linear(192, 768, 2560);
+        assert_offset_down_matches_mlx(&gate_up, &ids);
     }
 
     #[test]
@@ -3738,7 +3762,7 @@ mod tests {
 
             let unsorted = experts.forward_gather_chunk_impl(&x, &ids, false).unwrap();
             let (sorted, _) = experts
-                .forward_gather_chunk_ordered(&x, &ids, true)
+                .forward_gather_chunk_ordered(&x, &ids, true, false)
                 .unwrap();
             let sorted = sorted
                 .take_axis(&actual, 0)
@@ -3777,6 +3801,7 @@ mod tests {
                 (96..=176).contains(&tokens),
                 "tokens={tokens}"
             );
+            assert_eq!(gather_rhs_enabled(tokens), tokens == 128, "tokens={tokens}");
             assert_eq!(
                 large_tiled_eligible(rows, 192),
                 tokens >= 192,
@@ -3870,6 +3895,16 @@ mod tests {
             .forward_gather_chunk_impl(&chunk, &ids, true)
             .unwrap();
         assert_same_output(&sorted, &expected);
+
+        let (rhs, restore) = experts
+            .forward_gather_chunk_ordered(&chunk, &ids, true, true)
+            .unwrap();
+        let rhs = rhs
+            .take_axis(&restore.unwrap(), 0)
+            .unwrap()
+            .reshape(&[4, EXPERTS_PER_TOKEN as i32, -1])
+            .unwrap();
+        assert_grouped_close(&rhs, &expected, 1.0);
     }
 
     #[test]

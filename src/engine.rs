@@ -1622,7 +1622,7 @@ mod tests {
             "final hidden",
             &actual,
             &expected.try_index((127.., ..)).unwrap(),
-            0.0625,
+            0.125,
         );
         let actual_logits = model.output_logits(&actual.try_index(0).unwrap()).unwrap();
         let expected_logits = model

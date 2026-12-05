@@ -15,11 +15,11 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally combines expert-offset down projection, fused GDN preparation, and inverse-route scatter. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with two warmups and five samples in each of four processes per arm, plus four cold processes per arm. Other warm rows retain 40 measurements from two identical-default ABBA rounds after two lead-ins per process; other cold rows retain their earlier controls. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. Other warm rows retain 40 measurements from two identical-default ABBA rounds after two lead-ins per process; other cold rows retain their earlier controls. Chunk size is 1024 and speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.38 | 340.1 | 0.38 | 4.02 | 31.9 | 4.02 |
+| 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
 | 512 | 0.94 | 544.6 | 0.94 | 4.46 | 114.8 | 4.46 |
 | 1024 | 1.84 | 556.8 | 1.84 | 4.87 | 210.5 | 4.87 |
 | 2048 | 3.92 | 522.2 | 3.92 | 9.97 | 205.5 | 9.97 |
@@ -35,7 +35,7 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-Current warm TTFT ranges are 0.37–0.41 s at 128, 0.93–1.00 s at 512, 1.73–2.03 s at 1K, and 3.79–4.13 s at 2K, with warm CVs of 2.1%/2.1%/4.5%/2.7%. Median TTFT is 0.37/0.93/1.81/3.87 s. The new 128 cold range is 3.86–4.17 s. Historical lead-in ranges and earlier distributions remain visible in the old reports and are not mixed into current means. Raw 128 reports are under `target/candidate-combinations-88ef3fb/`; other raw process conditions and reports are under `target/outliers-b1f9d10/`.
+Current warm TTFT ranges are 0.28–0.29 s at 128, 0.93–1.00 s at 512, 1.73–2.03 s at 1K, and 3.79–4.13 s at 2K, with warm CVs of 0.2%/2.1%/4.5%/2.7%. Median TTFT is 0.28/0.93/1.81/3.87 s. The new 128 cold range is 4.34–4.88 s. Historical lead-in ranges and earlier distributions remain visible in the old reports and are not mixed into current means. Raw 128 reports are under `target/applerum-parity/`; other raw process conditions and reports are under `target/outliers-b1f9d10/`.
 
 Two independent rounds establish **non-recurrence of severe warm tails in the current single-prompt default**, not a permanent fix. All output hashes match. No severe warm tail exceeded 1.25x its shape median in either round. Only the exact 128-token combination became eligible for promotion; other rejected variants and sizes remain unchanged.
 
@@ -190,6 +190,26 @@ Second-seed warm ABBA and two-round cold controls give:
 
 The final second switch is **256–384 tokens inclusive**, using the existing large custom Q8 plus fused prepare and scatter. The 512 seed-1 regression prevents extension through 512 despite its cold gain. The 240 neutral control and 192/208/224 screening points remain on separate preparation/argsort. All paired output IDs match. Raw reports are under `target/mid-range-56c6d37/`.
 
+## Sorted-RHS applerum parity step
+
+Applerum's `SwitchGLU` gathers sorted activations before quantized expert projections. Gigapepyaka previously supplied `lhs_indices` to gate/up, selecting a different generic gathered-QMM kernel. The new sorted-RHS path gathers activations once and then uses the exact-tested expert-offset BM16 scheduler for gate/up and down. It is enabled by default only at 128 tokens; `GIGA_MOE_Q8_GATHER=rhs` forces it elsewhere and `stock` restores the prior path.
+
+Synthetic routed output passes the established `1 + 5%|expected|` tolerance. Direct stock-RHS comparisons are bitwise at both real shapes: down `(E=192,N=2560,K=768)` and gate/up `(192,768,2560)`, using the measured 1,024-slot route histogram. The deterministic 128 hash and Russian acceptance IDs match; default fixed64 retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
+
+A forced-evaluation applerum profile at 128 attributed about 263.74 ms to MoE, 81.87 ms to GDN, 86.46 ms to GatedNorm, and 33.72 ms to MLA in a 460.24 ms instrumented run. This is phase attribution rather than a production budget. It motivated the routed-projection change instead of treating applerum's newer MLX backend as a sufficient explanation.
+
+The first candidate screen reached 445.7 tok/s, but the initial two-warmup ABBA campaign had first-measurement tails in both arms and failed outlier-inclusive promotion. A fresh quiet-machine campaign with seven warmups was then clean in every process:
+
+| Metric | Prior path | Sorted RHS |
+|---|---:|---:|
+| Warm TTFT mean/median/range, s | 0.38 / 0.38 / 0.37–0.38 | 0.28 / 0.28 / 0.28–0.29 |
+| Warm prefill mean/median/range, tok/s | 341.3 / 341.4 / 339.9–342.5 | 450.7 / 450.6 / 449.0–452.5 |
+| Process-mean range, tok/s | 341.1–341.8 | 450.0–451.6 |
+| Cold TTFT mean/range, s | 4.56 / 4.43–4.75 | 4.61 / 4.34–4.88 |
+| Cold prefill mean/median, tok/s | 28.1 / 28.2 | 27.8 / 27.8 |
+
+Warm throughput improves **32.1%** and exceeds the 422.6 tok/s applerum baseline by **6.6%**. Cold round means move in opposite directions, so there is no repeatable cold regression or claimed cold win. A fresh promoted-default confirmation reaches 451.1 tok/s with the expected hash. The initial failed campaign and all later raw reports are retained under `target/applerum-parity/`.
+
 ## Expert-offset small-M isolated probe
 
 A 2026-12-05 probe evaluated the expert-offset scheduler from [MLX PR #4572](https://github.com/ml-explore/mlx/pull/4572) without changing the production backend. The control was the pinned MLX 0.32.2; the candidate was the existing MLX 0.32.4 build at native `36969c094354086e15d2a327a9c50feb20b9cf11`. Both used E=192, affine Q8/group 64, 1,024 sorted slots, and the first real MoE layer's 128-token seed-zero histogram, including empty experts and a 41-row maximum. Gate/up used `(N=768,K=2560)` with reversed `lhs_indices`; down used `(N=2560,K=768)` without gather. Each of four fresh ABBA processes per backend ran five warmups and 20 measured calls per shape. All 80 outputs per backend/shape were finite and their FNV-1a hashes matched across backends: `baefbb7c42e32325` gate/up and `1aa015b9a16f2325` down.
@@ -230,7 +250,7 @@ A warm 128 screen with two warmups and five samples retains TTFT mean/median/ran
 
 The opt-in `GIGA_FINAL_MOE=last-row` path preserves every final-layer attention/state update and computes only the final row of the last layer's MoE and following residual/norm. It runs only for ordinary single-request prefill's final chunk; batch and NextN/DFlash paths remain unchanged. Unset or other values preserve the default. This follows Splash's read-row pruning mechanism, with no assumption that its other-model gain transfers.
 
-A real 128-token test bounds pruned final-hidden drift to **0.0625 absolute and 0.016 scaled by `1 + |expected|`**, with equal greedy logits selection and bitwise position/GDN/MLA state. The hidden row itself is **not bitwise-equal** because reducing M=128 to M=1 changes MLX kernel selection and reduction geometry. The Russian acceptance IDs remain `[9375,10383,2356,3712,783,21900,16]`; fixed64 retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`; deterministic 128 retains `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61`. These fixtures pass only the documented bounded-drift/output/state policy, not exact hidden equivalence.
+A real 128-token test originally bounded pruned final-hidden drift to 0.0625 absolute; after the sorted-RHS default, the requalified combined bound is **0.125 absolute and 0.019 scaled by `1 + |expected|`**, with equal greedy logits selection and bitwise position/GDN/MLA state. The hidden row itself is **not bitwise-equal** because reducing M=128 to M=1 changes MLX kernel selection and reduction geometry. The Russian acceptance IDs remain `[9375,10383,2356,3712,783,21900,16]`; fixed64 retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`; deterministic 128 retains `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61`. These fixtures pass only the documented bounded-drift/output/state policy, not exact hidden equivalence.
 
 Warm timing used two fresh-process ABBA rounds at 128 seed-zero tokens, one output token, EOS disabled, two warmups, five samples, and 20 measured samples per arm. All outliers are retained. Throughput means are arithmetic means of per-sample rates. Peak MLX memory is 37.52 GiB in both arms at displayed precision.
 
@@ -965,7 +985,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 340.1 | 544.6 | 556.8 | 522.2 |
+| This version warm prefill tok/s | 450.7 | 544.6 | 556.8 | 522.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 public prefill tok/s | — | — | 661.4 | — |
 

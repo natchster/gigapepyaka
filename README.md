@@ -80,7 +80,7 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vectorized 64-wide K tiles and static 32/48/64-row paths selected from each expert's sorted range. The promoted 128-token path additionally combines expert-offset down projection, fused GDN preparation, and inverse-route scatter. Direct depthwise GDN convolution is the default only when total prompt and chunk lengths are both at most 1024 tokens; decode and longer prompts retain the original path. The 128 result uses 20 warm samples per arm from two fresh-process ABBA rounds; other warm rows retain the established 40-sample campaign. The 2048 median TTFT is 3.87 s (529.6 tok/s from the median). Full conditions, raw ranges, output hashes, memory, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB. The current grouped-Q8 kernel uses vectorized 64-wide K tiles and static 32/48/64-row paths selected from each expert's sorted range. The promoted 128-token path additionally combines sorted-RHS expert projections, expert-offset down projection, fused GDN preparation, and inverse-route scatter. Direct depthwise GDN convolution is the default only when total prompt and chunk lengths are both at most 1024 tokens; decode and longer prompts retain the original path. The 128 result uses 20 warm samples per arm from two fresh-process ABBA rounds; other warm rows retain the established 40-sample campaign. The 2048 median TTFT is 3.87 s (529.6 tok/s from the median). Full conditions, raw ranges, output hashes, memory, rejected experiments, and historical controls are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Prefill at different prompt sizes
 
@@ -90,10 +90,10 @@ Warm prefill tok/s. The first three rows use the existing local GigaChat Q8 chec
 |---|---:|---:|---:|---:|
 | Previous lesa80 Python implementation | 27.0 | 23.3 | 7.4 | — |
 | Current mainstream: applerum MLX-LM backport | **422.6** | **675.1** | **676.9** | **704.0** |
-| This version | 340.1 | 544.6 | 556.8 | 522.2 |
+| This version | **450.7** | 544.6 | 556.8 | 522.2 |
 | Qwen4-35B-A3B, [public oQ4e + MTP on M4 Pro/48 GB](https://omlx.ai/benchmarks/performance/8buc8ean) | — | — | 661.4 | — |
 
-This version's warm TTFT at 128/512/1024/2048 is 0.38/0.94/1.84/3.92 s; cold TTFT/throughput is 4.02 s/31.9, 4.46 s/114.8, 4.87 s/210.5, and 9.97 s/205.5 tok/s. The applerum values pool two fresh campaigns. Qwen4 uses different quantization and enables MTP. Full conditions, output hashes, memory, historical baselines, and rejected experiments are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+This version's warm TTFT at 128/512/1024/2048 is 0.28/0.94/1.84/3.92 s; cold TTFT/throughput is 4.61 s/27.8, 4.46 s/114.8, 4.87 s/210.5, and 9.97 s/205.5 tok/s. The applerum values pool two fresh campaigns. Qwen4 uses different quantization and enables MTP. Full conditions, output hashes, memory, historical baselines, and rejected experiments are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Decode and text round trip
 
