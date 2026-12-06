@@ -663,6 +663,12 @@ A separate cold-512 per-layer profile assigns early MoE feedforward about 20 ms,
 
 A later matched cold fixed64 recheck after a large native rebuild is retained as unresolved first-use evidence, not a new core baseline. Four Gigapepyaka processes average 5.15 s TTFT and 9.7 round-trip tok/s, versus applerum's 2.61 s/16.0 tok/s. Two settled Gigapepyaka runs still take 4.77/4.24 s TTFT but recover to 45.5 decode tok/s. A synchronized profile shows later-layer MoE feedforward at roughly 130–180 ms and retains the golden hash. The unchanged binary, changing first-use cost, and unknown paging/runtime cause prevent a valid replacement of the established cold fixed64 means. Raw reports and the profile are under `target/matched-cold-fixed64-8b53486/`.
 
+### Cold-19 detailed GDN profile and small-offset numerical rejection
+
+A synchronized cold fixed64-prefill profile on the current mapped/Metal-output-norm path assigns 280.09 ms to GDN input projections, 15.18 ms to convolution, 13.03 ms to preparation, 28.84 ms to recurrence, 9.83 ms to output normalization, and 86.67 ms to output projections. These 24-layer sums total 0.43 s and are attribution only. They redirect further work toward MoE rather than another GDN microkernel. Raw records are `target/cold19-gdn-detail-825981b/`.
+
+A temporary `GIGA_MOE_Q8_OFFSETS=small` dispatch then tested the existing offset kernel with sorted small-batch inputs. Focused offset kernels already had bitwise stock coverage, but the real fixed64 hash changed to `2ef4af747dee9b74c6b40fcc78b44cf8d3a7c4bbdcd4019eb6a21bce8fbd9b73`. This is a numerical rejection; no performance campaign was run and the dispatch source was removed. Raw output is `target/cold19-small-offset-825981b/fixed64.json`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.

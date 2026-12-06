@@ -325,6 +325,7 @@ All existing experimental paths were audited before combining them. â€œExcludedâ
 | `GIGA_BATCH_SACRIFICIAL_DECODE=on` | Extra diagnostic work; no net speedup | Not an optimization candidate |
 | Preallocated MLA/DSA caches | Removed after cold decode regression | No source available to combine |
 | BM=8 small-M and NAX tiles | Removed after numerical/instability failures | No source available to combine |
+| Small-batch offset scheduling | Removed after fixed64 changed to `2ef4af747dee9b74c6b40fcc78b44cf8d3a7c4bbdcd4019eb6a21bce8fbd9b73` | Numerically ineligible; no timing campaign |
 
 Fallback-only switches (`GIGA_MOE_Q8=mlx`, `GIGA_MOE_PREFILL=unsorted`, `GIGA_MOE_Q8_PAIR=separate`, `GIGA_GDN_CONV=legacy`, and eager decode) are controls for their specific branches, not disabled performance candidates or evidence that every stock operand layout was tested. In particular, `GIGA_MOE_Q8=mlx` does not itself choose an operand layout: the pre-`c23ba38` diagnostic campaign retained generic-LHS gate/up and was not equivalent to applerum's pre-gathered sorted-RHS `SwitchGLU`; the current 128 default now selects sorted RHS independently. Route statistics are instrumentation.
 
