@@ -512,6 +512,9 @@ fn legacy_convolution_enabled() -> bool {
 }
 
 fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool {
+    static FORCE_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let force_all =
+        *FORCE_ALL.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("direct-all"));
     match operation {
         ConvolutionOperation::Decode => false,
         ConvolutionOperation::Prefill {
@@ -519,8 +522,9 @@ fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool
             chunk_tokens,
         } => {
             !legacy
-                && prompt_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
-                && chunk_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
+                && (force_all
+                    || (prompt_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
+                        && chunk_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS))
         }
     }
 }

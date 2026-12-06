@@ -820,6 +820,18 @@ All variants retain output SHA-256 `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa16
 
 Automatic serial generation therefore selects one 2048-token chunk only for the first/cold 2048-token prefill and 1024 chunks for later/warm runs. Explicit `--prefill-chunk-size` overrides this policy; parallel/batch paths retain their existing fixed/default 1024 behavior. Final automatic confirmations retain the hash and measure 362.0 cold and 628.1 warm tok/s; the qualified means above remain the table values. Raw reports are `target/applerum-parity/long-*.json` and `auto-chunk-*.json`.
 
+The later warm offset-all campaign adds another untested cell: one 2048-token C=8 chunk with stock sorted-RHS and offset scheduling for all projections. Its seven-warmup screen gives **667.6 tok/s** and 3.07 s TTFT, versus 652.7 tok/s for two 1024 chunks, with the same output hash and no severe screen tail. Its ABBA campaign gives 659.6 versus 651.5 tok/s, only +1.2%, with a retained 469.3 tok/s candidate outlier. Additional single-chunk screens on that path are:
+
+| Added component | Warm 2048 tok/s | TTFT, s | Decision |
+|---|---:|---:|---|
+| Fused C=8 prologue | **695.1** | 2.95 | Best; proceed to repeated qualification |
+| Residual/GatedNorm fusion | 634.1 | 3.24 | Reject |
+| Compiled router | 643.7 | 3.18 | Reject |
+| Direct convolution | 681.1 | 3.01 | Reject |
+| Packed GDN input projection | 670.8 | 3.05 | Reject |
+
+All retain the expected 2048 hash. None of these additions exceeds applerum in its individual screen. The fused-prologue combination was stable in its screen, but its fresh ABBA campaign did not reproduce that result: candidate/control means are 617.6/607.2 tok/s, with severe retained minima of 354.2/353.5 tok/s and warm TTFT means of 3.44/3.46 s. Both arms were affected, and the screen's 695.1 tok/s is not promoted as a current result. The established 652.7 tok/s warm default remains unchanged. Direct convolution is available as `GIGA_GDN_CONV=direct-all` for diagnostics only and also regressed in its screen. Raw reports are `target/applerum-parity/single-2048-*.json` and `best-single-2048-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
