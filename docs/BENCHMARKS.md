@@ -15,14 +15,14 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. The 128 row uses two fresh-process ABBA rounds with seven warmups and five samples in each of four processes per arm, plus four cold processes per arm. The 512/2048 rows each use 20 warm measurements per arm from two seven-warmup C=8 ABBA rounds; 1024 uses the two-round C=8 plus stock-RHS combination campaign. All three use four cold processes per arm. The underlying stock-RHS layout campaigns remain documented below. Chunk size is 1024 except for the automatic first/cold 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. All four rows were refreshed together at `55a032d` in a matched Gigapepyaka/applerum campaign: two ABBA rounds with five warmups and five samples per fresh process give ten warm measurements per engine/size, while two fresh processes per engine/size give cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports, conditions, harnesses, and exact summaries are under `target/full-gigachat-55a032d/`; the earlier campaigns below remain historical evidence.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
-| 512 | 0.73 | 701.7 | 0.73 | 4.90 | 104.5 | 4.90 |
-| 1024 | 1.47 | 698.4 | 1.46 | 4.56 | 224.5 | 4.56 |
-| 2048 | 3.08 | 667.9 | 3.00 | 5.57 | 367.5 | 5.57 |
+| 128 | 0.28 | 453.3 | 0.28 | 3.30 | 38.8 | 3.30 |
+| 512 | 0.73 | 700.3 | 0.73 | 3.83 | 134.7 | 3.83 |
+| 1024 | 1.48 | 692.8 | 1.48 | 4.24 | 241.8 | 4.24 |
+| 2048 | 3.50 | 602.5 | 3.50 | 5.42 | 378.2 | 5.42 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -35,9 +35,7 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-Current warm TTFT ranges are 0.28–0.29 s at 128, 0.93–1.00 s at 512, 1.73–2.03 s at 1K, and 3.79–4.13 s at 2K, with warm CVs of 0.2%/2.1%/4.5%/2.7%. Median TTFT is 0.28/0.93/1.81/3.87 s. The new 128 cold range is 4.34–4.88 s. Historical lead-in ranges and earlier distributions remain visible in the old reports and are not mixed into current means. Raw 128 reports are under `target/applerum-parity/`; other raw process conditions and reports are under `target/outliers-b1f9d10/`.
-
-Two independent rounds establish **non-recurrence of severe warm tails in the current single-prompt default**, not a permanent fix. All output hashes match. No severe warm tail exceeded 1.25x its shape median in either round. Only the exact 128-token combination became eligible for promotion; other rejected variants and sizes remain unchanged.
+Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.44–1.52 s at 1K, and 2.90–4.87 s at 2K. Median TTFT is 0.28/0.73/1.48/3.27 s. Cold TTFT ranges are 3.23–3.37/3.48–4.18/4.20–4.27/5.39–5.44 s. Warm 2048 retains severe tails: its per-sample throughput range is 420.3–705.7 tok/s, versus a tight 673.6–699.5 tok/s applerum range. These tails are included in the 602.5 mean and prevent any sustained-parity claim. The earlier non-recurrence rounds remain historical and do not describe this refreshed distribution. All output hashes match across both engines and all warmups/samples.
 
 ## December 2026 128-token research controls
 
@@ -407,6 +405,12 @@ Two opt-in probes now separate recurrent execution and detailed GDN phases. `GIG
 `GIGA_PROFILE_GDN_DETAIL=1` separately evaluates input projection, convolution, preparation, recurrence, output norm, and output projection. Its measured 2048 run assigns **0.537 s** to input projection, 0.235 s to convolution, 0.016 s to preparation, 0.180 s to recurrence, 0.062 s to output norm, and 0.189 s to output projection. The instrumented prefill takes 3.62 s with the required hash. Forced synchronization makes this attribution rather than a production budget. The dominant targets are therefore Q8 input projection and convolution; a C=16 recurrence cannot close the whole applerum gap by itself. Raw files are `target/applerum-parity/gdn-{kernel,detail}-profile-2048.{json,log}`.
 
 The existing packed-input and direct-convolution candidates were then rescreened separately and together on the current single-chunk fused path. Control averaged 691.1 tok/s; direct averaged 584.8 tok/s with a retained 337.9 tok/s outlier, packed averaged 661.4 tok/s, and both averaged 601.6 tok/s. Every hash matched. Neither mechanism nor their combination merits an ABBA campaign, so this profiling does not promote the obvious existing alternatives. Raw reports are `target/applerum-parity/gdn-current-2048-*.json`.
+
+### 2048 QKVZ custom dense-Q8 rejection
+
+The generic `GIGA_DENSE_Q8=tiled` campaign rejected custom dense projections at 128–1024 rows but did not isolate QKVZ at 2048. A temporary `GIGA_GDN_PROJECTION=tiled` cell applied the existing BM=64 custom dense kernel only to QKVZ at M>=2048, leaving BA and all other projections on stock MLX. Every warmup/sample retained `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` and peak memory stayed 39.62 GiB.
+
+Five warmups/five samples produced **657.8/659.2 mean/median tok/s** and 3.11 s mean TTFT for custom QKVZ, versus **705.6/706.6 tok/s** and 2.90 s for the stock control. The clean stock screen exceeds applerum once but does not replace the established repeated core distribution. Custom mean/median regress, so no ABBA campaign is justified and the source change was removed. Raw reports are `target/tiled-gdn-55a032d/{control,tiled}.json`.
 
 ### Mixed QKVZ row-layout rejection
 
@@ -1314,13 +1318,13 @@ The README's current prefill table uses the following sources:
 3. This version: the current Rust/MLX/Metal engine.
 4. Qwen4-35B-A3B: MLX-VLM 0.8.3 uses `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` at `1818a053e7a73515b84be7661dd628c4db7e375f`; Splash 1.7.6 uses Q8 at `b53e4e4ca4baad8b669c019e3d84f5235bbc3f91` through bounded streaming HTTP.
 
-Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, greedy generation, 1024-token prefill chunks, and no tokenizer/server overhead. Two fresh processes per workload, each with two warmups and five samples, produce:
+Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, greedy generation, 1024-token prefill chunks, and no tokenizer/server overhead. The refreshed matched campaign uses two fresh processes per engine/size in ABBA order, each with five warmups and five samples:
 
 | Metric | 128 | 512 | 1024 | 2048 |
 |---|---:|---:|---:|---:|
-| Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
-| Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 701.7 | 698.4 | 667.9 |
+| Applerum warm TTFT, s | 0.31 | 0.76 | 1.51 | 2.98 |
+| Applerum warm prefill tok/s | 419.1 | 671.0 | 678.0 | 686.7 |
+| This version warm prefill tok/s | 453.3 | 700.3 | 692.8 | 602.5 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 oQ4e MLX-VLM prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 | Qwen4 Q8 Splash prefill tok/s | 352.8 | 656.6 | 769.6 | 1011.9 |
@@ -1331,7 +1335,7 @@ Qwen4 Q8 uses 12 shards totaling 59.88 GB. MLX-VLM 0.8.3 reaches about 60.7 GB a
 
 Splash warm prefill uses two warmups and five globally unique prompts per size, rejecting every cache hit. Warm TTFT means are 0.36/0.78/1.33/2.02 s and throughput means are 352.8/656.6/769.6/1011.9 tok/s. Cold values pool two fresh servers per size. Raw reports are `target/splash-q8-prefill-unique.json` and `target/comparison-cold/splash-*.json`.
 
-For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 45.5/43.1 for this version and 25.4/— for warm previous Python. MLX-VLM oQ4e measures **42.4 warm decode tok/s** and **39.6 warm round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its cold values are 38.7/20.7 tok/s. Splash Q8 measures **133.8 warm decode tok/s** and **116.3 warm round-trip output tok/s**, with 64 outputs and `finish_reason=length` in every sample and zero cached tokens. The HTTP harness records output text rather than token IDs, so it does not claim an output-ID hash comparison. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py`, `target/qwen_raw_bench.py`, and `target/splash_http_bench.py`. Splash fixed64 reports are `target/splash-q8-fixed64.json` and `target/comparison-cold/splash-fixed64-*.json`.
+For the raw Russian fixed64 fixture, the refreshed matched campaign measures **45.0 applerum decode tok/s** and **41.6 round-trip output tok/s**, versus **45.1/42.7** for this version and 25.4/— for warm previous Python. MLX-VLM oQ4e measures **42.4 warm decode tok/s** and **39.6 warm round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its cold values are 38.7/20.7 tok/s. Splash Q8 measures **133.8 warm decode tok/s** and **116.3 warm round-trip output tok/s**, with 64 outputs and `finish_reason=length` in every sample and zero cached tokens. The HTTP harness records output text rather than token IDs, so it does not claim an output-ID hash comparison. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Current matched GigaChat reports are `target/full-gigachat-55a032d/`; earlier local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py`, `target/qwen_raw_bench.py`, and `target/splash_http_bench.py`. Splash fixed64 reports are `target/splash-q8-fixed64.json` and `target/comparison-cold/splash-fixed64-*.json`.
 
 ### Cross-runtime TTFT and cold prefill
 
@@ -1340,12 +1344,12 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 | Model | Implementation | Warm TTFT 128/512/1024/2048, s | Cold TTFT 128/512/1024/2048, s | Cold prefill 128/512/1024/2048, tok/s |
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
-| GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.47 / 3.08 | 4.61 / 4.90 / 4.56 / 5.57 | 27.8 / 104.5 / 224.5 / 367.5 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 0.31 / 0.76 / 1.51 / 2.98 | 4.05 / 2.81 / 6.23 / 6.76 | 31.6 / 182.2 / 166.8 / 303.1 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.48 / 3.50 | 3.30 / 3.83 / 4.24 / 5.42 | 38.8 / 134.7 / 241.8 / 378.2 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 
-Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Raw reports are under `target/comparison-cold/`.
+Refreshed cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/6.75–6.76 s, and Gigapepyaka ranges are 3.23–3.37/3.48–4.18/4.20–4.27/5.39–5.44 s. MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Applerum cold prefill ranges are 31.2–32.1/181.0–183.5/146.7–187.0/302.9–303.4 tok/s; Gigapepyaka ranges are 37.9–39.7/122.5–147.0/239.9–243.7/376.3–380.0 tok/s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 1024 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Current GigaChat raw reports are under `target/full-gigachat-55a032d/`; Qwen reports are under `target/comparison-cold/`.
 
 ### Cold fixed64 decode and round trip
 
@@ -1354,20 +1358,20 @@ All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with 
 | Model | Implementation | Cold decode tok/s | Cold round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
-| GigaChat4-37B Q8 | applerum MLX-LM | 44.5 | 16.9 |
-| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 30.6 | 12.9 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | 16.1 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 26.2 | 11.0 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
-Cold decode ranges are 12.4–24.9 Python, 44.3–44.8 applerum, 28.4–31.9 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/16.8–17.1/12.0–13.4/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Raw reports are `target/comparison-cold/{python,applerum,qwen4,splash}-fixed64-*.json`.
+Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 25.3–27.2 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/10.7–11.3/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current GigaChat fixed64 reports are `target/full-gigachat-55a032d/{warm,cold}-fixed64-*.json`; Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
 
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen reference | Status |
 |---|---:|---:|---|
-| 1K prefill | 556.8 tok/s | 779.2 tok/s | 71.5%; parity not reached |
-| 1K TTFT | 1.84 s | 1.35 s target | Target not reached |
-| Ordinary decode, speculation off | 45.5 tok/s | 53.7 tok/s | 84.7%; raw Qwen parity not reached; above applerum's 45.2 |
+| 1K prefill | 692.8 tok/s | 779.2 tok/s | 88.9%; parity not reached |
+| 1K TTFT | 1.48 s | 1.35 s target | Target not reached |
+| Ordinary decode, speculation off | 45.1 tok/s | 53.7 tok/s | 84.0%; raw Qwen parity not reached; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than its 43.5 tok/s off control; opt-in |
 | 4K decode | Not cleanly measured | 45.3 tok/s | Open |

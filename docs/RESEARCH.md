@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current core measurements are **656.9 warm prefill tok/s at 1K** and **45.5 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The refreshed matched core measurements are **692.8 warm prefill tok/s at 1K** and **45.1 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
 
 ## Current implementation facts
 
@@ -48,7 +48,7 @@ Port requirements:
 
 Chunking changes reduction order and must not be assumed bitwise-identical.
 
-The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination bring current values to 701.7/698.4/667.9. Adding stock sorted-RHS experts at single-chunk 1024 then reaches 656.9 tok/s with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
+The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination reached 701.7/698.4/667.9 in that campaign; the matched `55a032d` refresh now reports 700.3/692.8/602.5, retaining severe 2048 tails. Adding stock sorted-RHS experts at single-chunk 1024 reached 656.9 tok/s in its earlier campaign with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
 
 The C=8 prologue can also reuse the existing fused Q/K/decay/beta Metal kernel by returning log-decay before exponentiation. Focused inputs and recurrent state/output match bitwise. Repeated warm and cold qualification promotes it only for a single 512-token prompt, reaching **633.8 warm tok/s** with neutral cold behavior. The 1024 campaign gains only 0.3% and has a round-level regression; 2048 regresses in screening, so both retain separate preparation.
 
@@ -102,9 +102,11 @@ Exact token-blocked direct kernels were also tested at T=2/4/8, reusing four con
 
 ### QKVZ row layout
 
+The existing custom dense BM=64 kernel was also isolated to QKVZ at M=2048, a cell missing from the earlier 128–1024-row campaign. It preserves the real hash and 39.62 GiB peak but reaches only 657.8 mean tok/s versus 705.6 for stock MLX. The smaller-shape rejection therefore extends to 2048 QKVZ; the source change was removed.
+
 A load-time `in_proj_qkvz` row permutation was first tested with an incorrect per-head-Q/K/V layout, which changed the real hash; the synthetic fixture initially shared that wrong assumption. Correcting it to global Q heads, global K heads, global V heads, then Z, with `D*R`-wide V heads, makes synthetic mixed/Z/BA outputs bitwise and restores every real 2048 hash. Performance still fails: corrected mixed and mixed+direct average 620.9/616.2 tok/s against a clean closing control of 685.0 tok/s, and mixed-only peak memory rises from 39.62 to 40.36 GiB because original and reordered weights coexist. Both variants were removed. Do not cite the earlier hash change as an inherent row-reordering limitation; the controlling rejection is now measured performance. Raw evidence is in `docs/BENCHMARKS.md`.
 
-`GIGA_GDN_CONV=mapped` is a separate exact-output diagnostic that reads convolution channels directly from the unchanged QKVZ projection. The layout is global Q heads, global K heads, then global V heads; V heads are `D*R` wide. A per-head-Q/K/V mapping or D-wide V indexing is incorrect. Real-shape bitwise probes and real 2048/fixed64 hashes pass, and peak 2048 memory falls from 39.62 to 38.86 GiB. However, two ABBA rounds reverse direction: mapped/control means are 680.5/662.2 then 649.1/657.0 tok/s. The pooled 664.8 tok/s does not replace the 667.9 core result despite a favorable 691.6 median. It remains unpromoted; see `docs/BENCHMARKS.md`.
+`GIGA_GDN_CONV=mapped` is a separate exact-output diagnostic that reads convolution channels directly from the unchanged QKVZ projection. The layout is global Q heads, global K heads, then global V heads; V heads are `D*R` wide. A per-head-Q/K/V mapping or D-wide V indexing is incorrect. Real-shape bitwise probes and real 2048/fixed64 hashes pass, and peak 2048 memory falls from 39.62 to 38.86 GiB. However, two ABBA rounds reverse direction: mapped/control means are 680.5/662.2 then 649.1/657.0 tok/s. The pooled 664.8 tok/s did not replace the then-current 667.9 core result despite a favorable 691.6 median. It remains unpromoted; see `docs/BENCHMARKS.md`.
 
 Direct prefill convolution is implemented with total-prompt and chunk-length dispatch. Tests establish bitwise output/history parity at the real channel width, including nonzero prefixes and ragged partitions, and all real hashes match. The initial all-shape experiment reached 331.9/545.0/536.3/514.8 warm tok/s at 128/512/1K/2K, but cold 2K regressed from 217.6 to 204.7 tok/s. Direct fixed64 decode also regressed from 43.4 to 43.0 warm and 18.4 to 18.2 cold. The promoted dispatch therefore uses direct prefill only through 1024 total/chunk tokens, retains legacy decode and 2K, and provides `GIGA_GDN_CONV=legacy`; see `docs/BENCHMARKS.md` for the follow-up ABBA evidence.
 
@@ -157,6 +159,8 @@ A standalone deterministic probe used unsorted affine Q8, group size 64, eight e
 The custom-kernel source/hash cache and `MLX_METAL_RUNTIME_COMPILE=0` are both absent from 0.32.4 and first appear in the numerically rejected 0.32.5 source. Source inspection also shows that the 0.32.5 generated-source cache belongs to the closure returned by one `metal_kernel` construction. Giga currently constructs `MetalKernel` anew for each operation call, so that cache would not persist across those calls without a separate engine change; the existing per-process compiled-library cache is a different mechanism. No custom-kernel caching or runtime-JIT performance result is claimed.
 
 For residency, 0.32.4 adds optional `MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS`, default 0, while the MLX wired limit remains 0 unless explicitly set. Giga does not set either. The 0.32.5 change that avoids wiring caller-owned buffers was inspected but not benchmarked because the patched backend failed numerical qualification. No wired/cache limit or global `sysctl` setting was changed, and no idle-TTFT or steady-state residency gain is claimed. M5/NAX scheduling and kernel results do not transfer to this M4 Pro qualification.
+
+A source-derived dispatch audit covers the dominant warm-2048 QKVZ projection `(M=2048,N=12288,K=2560)`, BF16 activations, affine Q8/group 64, transposed weights, and biases. NAX is unavailable because the M4 Pro is below the native generation-17 predicate. Split-K targets approximately 512 threadgroups, but this shape already has thousands of BM32/BN32 tiles, so `split_k=1` falls through to the ordinary non-NAX `qmm_t` BM32/BN32/BK32 path. The 0.32.4 changes primarily affect QMV, NAX, and split-K reduction rather than this matrix cell. Therefore a whole-backend upgrade offers no source-supported QKVZ performance remedy even before its numerical rejection; future dense work must change the actual non-NAX kernel or model graph.
 
 ## 8. Bounded asynchronous multi-chunk prefill
 
@@ -347,14 +351,14 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 
 | Tokens | Previous Python | Applerum MLX-LM | Gigapepyaka |
 |---:|---:|---:|---:|
-| 128 | 27.0 | 422.6 | 450.7 |
-| 512 | 23.3 | 675.1 | 701.7 |
-| 1024 | 7.4 | 676.9 | 698.4 |
-| 2048 | — | 704.0 | 667.9 |
+| 128 | 27.0 | 419.1 | 453.3 |
+| 512 | 23.3 | 671.0 | 700.3 |
+| 1024 | 7.4 | 678.0 | 692.8 |
+| 2048 | — | 686.7 | 602.5 |
 
-Two fresh campaigns pool to warm TTFT means of 0.30/0.76/1.51/2.91 s. Its ranges are tight in this campaign: 0.30–0.30/0.76–0.76/1.48–1.52/2.85–2.95 s. This establishes a significant remaining prefill gap and a better current mainstream baseline than the original Python implementation.
+The refreshed matched campaign uses two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Applerum warm TTFT means are 0.31/0.76/1.51/2.98 s, with 2.93–3.04 s at 2048. Gigapepyaka instead retains a 2.90–4.87 s warm 2048 range, so its 602.5 tok/s mean does not support parity. The shorter-prompt means remain ahead of applerum, and every deterministic hash matches.
 
-For raw Russian acceptance IDs with 64 greedy outputs, two fresh applerum processes measure **45.2 decode tok/s**, **1.53 s round trip**, and **41.8 round-trip output tok/s**, versus current Gigapepyaka 45.5/1.49/43.1. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
+For raw Russian acceptance IDs with 64 greedy outputs, the refreshed campaign measures **45.0 applerum decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current Gigapepyaka **45.1/1.49/42.7**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
 
 The current local comparison uses two explicitly labeled Qwen4 quantization classes. MLX-VLM 0.8.3 runs `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` at `1818a053e7a73515b84be7661dd628c4db7e375f` with MLX 0.32.5, ordinary greedy without MTP, two warmups, and five samples. Its warm prefill is **352.6/628.8/577.9/564.1 tok/s** at 128/512/1K/2K, with warm fixed64 **42.4 decode / 39.6 round-trip tok/s**. Cold prefill is **79.5/202.6/307.5/409.3 tok/s**, and cold fixed64 is **38.7/20.7 tok/s**.
 
@@ -545,7 +549,7 @@ This corresponds to approximately 20.97 ms TPOT. A sensitivity scenario that inc
 Active-weight equivalents are not measured DRAM counters:
 
 - Public Qwen: 53.7 × 3.2322 = 173.6 GB/s, 63.6% of theoretical bandwidth.
-- Current GigaChat: 45.5 × 3.64 = 165.6 GB/s, 60.7%.
+- Current GigaChat: 45.1 × 3.64 = 164.2 GB/s, 60.1%.
 - GigaChat at raw 54 tok/s: 196.6 GB/s, 72.0%.
 
 Thus raw 54 tok/s requires about 12% more active-weight bandwidth than the public Qwen result before cache/state traffic. Current short-context GigaChat is about 95% of the weight-only normalized reference, or 95–99% across the 1K traffic scenarios, rather than 85% of raw Qwen throughput.
@@ -561,7 +565,7 @@ GigaChat prefill tok/s = 779.2 × 6.0833 / 6.73
                        = 704.3 tok/s
 ```
 
-This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 3.75 TFLOP/s for current GigaChat. Current GigaChat reaches 79.1% of this simple compute-normalized reference, compared with 71.5% of raw Qwen throughput.
+This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 4.66 TFLOP/s for current GigaChat. Current GigaChat reaches 98.4% of this simple compute-normalized reference, compared with 88.9% of raw Qwen throughput.
 
 Expert reuse differs substantially at 1K:
 
@@ -579,7 +583,7 @@ Two sensitivity scenarios:
 1. If GigaChat's average 42.67-row range is padded to 48 rows, routed work rises 12.5%. Since routed experts are 43.5% of active-linear work, the normalized result becomes approximately **668.0 tok/s** and **1.53 s TTFT**.
 2. Adding causal attention-score/value estimates moves the equal-compute result to approximately **734–742 tok/s**. GDN recurrence, elementwise work, dispatch, and kernel efficiency remain uncounted.
 
-A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. Reaching the band from the refreshed 556.8 tok/s measurement requires about 20–33% more throughput, versus about 40% for raw 779.2 parity.
+A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. The refreshed 692.8 tok/s measurement is within that planning band; reaching the 740 tok/s upper end requires about 6.8% more throughput, versus about 12.4% for raw 779.2 parity.
 
 ### Required validation
 
