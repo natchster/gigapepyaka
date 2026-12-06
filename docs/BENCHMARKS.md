@@ -557,6 +557,10 @@ An isolated pinned-backend backport of [MLX PR #4852](https://github.com/ml-expl
 
 One warm-2048 ABBA round is sufficient to reject it: stock process means are 702.3/686.3 tok/s and reuse means are 631.3/624.3 tok/s. Pooled mean/median throughput is **694.3/698.4** stock versus **627.8/666.4** reuse, with ranges of 683.1–711.7 and 389.4–697.2 tok/s. Mean TTFT is 2.95/3.42 s, and peak memory is 39.62 GiB in both arms. Every outlier and hash is retained. No second round or source promotion follows; the exact ignored patch is `target/inflight-reuse-results/native.patch`.
 
+### Small-allocation cache-coalescing rejection
+
+An isolated adaptation of [MLX PR #3596](https://github.com/ml-explore/mlx/pull/3596) rounds sub-`small_size_` allocations to one 256-byte cache bucket before lookup, without changing arithmetic. The patched binary preserves both real hashes and passes all 214 library and 11 binary tests. Five-warmup/five-sample warm 2048 gives **705.2/706.4 mean/median tok/s** for stock and **695.7/698.3 tok/s** for coalescing, with unchanged 39.62 GiB peak. A cold fixed64 screen gives **15.8/15.2 round-trip tok/s**, also with unchanged peak. Both screens regress, so no ABBA campaign or promotion follows. The exact patch is `target/small-alloc-results/native.patch`.
+
 ### Command-buffer accounting rejection
 
 [MLX PR #4957](https://github.com/ml-explore/mlx/pull/4957) counts new output/temporary allocations rather than input weights when deciding Metal command-buffer commits. A temporary runtime-switchable adaptation preserved the old policy when unset and the candidate policy under `GIGA_CMD_ACCOUNTING=1`. The candidate retained both real fixed64 and 2048 hashes and initially reached a stable 679.6 tok/s.
