@@ -541,6 +541,8 @@ The pooled mean improves 2.3% and median is neutral, but paired directions rever
 
 Cold-512 ABBA also rejects the candidate: control/async round means are 159.2/144.3 and 160.2/159.9 tok/s, pooling to **159.7/152.1 tok/s**, with TTFT means of 3.21/3.38 s. Every hash matches, but cold throughput regresses. A thread-local persistent-stream revision was then tested to remove per-layer stream construction. Its warm 2048 mean/median is **629.0/691.6 tok/s**, versus a clean 705.3/705.8 control, with a retained 363.3 tok/s outlier. That revision was reverted; the original opt-in remains unchanged. Raw reports are `target/shared-async-cold512-e731676/` and `target/shared-stream-e731676/`.
 
+A later cold fixed64 ABBA campaign tested the same opt-in on the current short-text defaults. Round-0 control/async round-trip means are **13.6/12.1 tok/s**, with candidate TTFT rising to 3.93 s from 3.34 s; round 1 is 13.9/14.5 tok/s, with both arms slower than the earlier campaign. Every golden hash matches, but the severe candidate regression and changing process conditions fail promotion. Raw reports are `target/cold19-shared-async-7aa46c8/`.
+
 ### Command-buffer accounting rejection
 
 [MLX PR #4957](https://github.com/ml-explore/mlx/pull/4957) counts new output/temporary allocations rather than input weights when deciding Metal command-buffer commits. A temporary runtime-switchable adaptation preserved the old policy when unset and the candidate policy under `GIGA_CMD_ACCOUNTING=1`. The candidate retained both real fixed64 and 2048 hashes and initially reached a stable 679.6 tok/s.
