@@ -135,8 +135,8 @@ Cold values are means of fresh fixed64 processes.
 
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | **16.1** |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **45.9** | 15.9 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 45.3 | **17.8** |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.1** | 14.8 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
