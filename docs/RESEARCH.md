@@ -424,6 +424,14 @@ The Qwen comparison is moving from oQ4e to the same 8-bit quantization class as 
 
 Splash's [`/v1/completions` API](https://github.com/incoai/splash/blob/main/docs/api.md) accepts one explicit token-ID array and supports `ignore_eos`, so its runs can use the same deterministic IDs and fixed64 output length. The ignored `target/splash_http_bench.py` harness records streaming TTFT, per-token decode time, round trip, finish reason, and usage. This is an HTTP measurement and will be labeled separately from in-process MLX-VLM; cache hits, DFlash state, and actual token counts must be recorded. Those checks have now run: Splash reports zero cached tokens and the requested output count in every accepted warm/cold sample. Warm prefill reaches 352.8/656.6/769.6/1011.9 tok/s at 128/512/1024/2048, with 0.36/0.78/1.33/2.02 s TTFT. Fresh-server cold prefill reaches 135.3/342.0/515.3/1002.6 tok/s. Fixed64 warm decode/round trip is 133.8/116.3 tok/s and cold is 85.9/56.3 tok/s. Raw reports are `target/splash-q8-{prefill-unique,fixed64}.json` and `target/comparison-cold/splash-*.json`.
 
+## 20. Splash 1.7.6 kernel-source findings
+
+Reviewed [incoai/splash](https://github.com/incoai/splash) source at `26e237fdc067d1f0622bba42a063835ef9656b2f` after the local Q8 benchmark. The strongest transferable MoE mechanism is its GPU-written `MoeTileDescriptor`/`MoeTileCount` layout: grouping produces occupied tiles and the gate/up and down grids, then `MTLDispatchThreadgroupsIndirectArguments` launches only those live tiles. `moe_live_rows` chooses 8/16/32/64-row matmuls, and gate/up share one pass. This differs materially from Gigapepyaka's fixed-grid live-inner diagnostic. A real port needs direct-Metal indirect command encoding and per-shape numerical/output checks; mlx-rs's current custom-kernel wrapper does not expose that scheduler.
+
+Splash's GDN prefill scan stages 16 tokens in threadgroup memory and prefetches the next block into registers. It uses BF16 Q/K inputs and eight lanes per output row, unlike Giga's FP32 prepared Q/K and exact four-lane reduction. Copying it would change required numerics; only threadgroup staging with the existing arithmetic could be considered, and current long prompts already use C=8.
+
+Its INT8 activation passes and reduced-precision state/cache options are not exact-output candidates. Expert streaming is why the Q8 target fits this host, not a speed optimization for the resident GigaChat model. These findings motivate a future direct-Metal occupied-tile scheduler, not a claim that its Qwen throughput transfers to GigaChat.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.
