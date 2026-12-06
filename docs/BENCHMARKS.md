@@ -892,6 +892,10 @@ The initial three-sample screen averaged 605.1 tok/s, including one 707.8 tok/s 
 
 The current single-chunk path was also screened with `GIGA_MOE_INVERSE=scatter`, rather than extending the old two-chunk rejection unchanged. The three-warmup screen reached **708.6 tok/s** over three stable samples, but the required full ABBA round did not reproduce it. Argsort process means were 685.1/693.9 tok/s and scatter means were 668.2/614.4 tok/s, pooling to **689.5 versus 641.3 tok/s**. Scatter retained 423.9/583.7 tok/s outliers and ranged from 423.9–693.0 tok/s; controls ranged from 672.9–699.6 tok/s. Every output retained the required hash. No second campaign or promotion is justified. Raw reports are `target/applerum-parity/scatter-2048-current.json` and `scatter2048-abba-r0-*.json`.
 
+### Applerum-matched warmup protocol at 2048
+
+Four fresh unchanged-current processes used applerum's exact two warmups and five samples. The first two means were 706.8/708.2 tok/s, above its 704.0 baseline, but the next two declined to 686.2/675.9 tok/s. The pooled mean is **694.3 tok/s**, median 700.6, and range 666.5–715.2 tok/s; TTFT averages 2.95 s. Every hash matched. Thus isolated processes can exceed the baseline, but the lead does not persist through the four-process campaign and the completion criterion is not met. The machine remained on AC power with `powermode=2` and no recorded thermal/performance warning; this does not establish the decline's hardware cause. Core values remain unchanged. Raw reports are `target/applerum-parity/current2048-applerum-protocol-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
