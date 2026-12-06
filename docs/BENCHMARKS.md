@@ -400,6 +400,12 @@ A temporary `GIGA_GDN_C8_TG` candidate changed only the number of C=8 simdgroups
 
 A temporary `GIGA_GDN_C8_LOOP=rolling` specialization disabled full unrolling only for the outer token-chunk loop, leaving WY arithmetic and all inner loops unchanged. The focused ragged-tail test passed in both modes. A three-warmup screen reached **710.3 tok/s** with the required hash, but full ABBA produced unrolled means of 672.4/690.7 tok/s and rolling means of 664.5/677.1 tok/s, pooling to **681.5 versus 670.8 tok/s**. Both paired directions regressed. Every output hash matched; the candidate was reverted without a second campaign. Raw reports are `target/applerum-parity/rolling-gdn-2048-smoke.json` and `rolling-gdn2048-abba-r0-*.json`.
 
+### GDN kernel-level attribution
+
+Two opt-in probes now separate recurrent execution and detailed GDN phases. `GIGA_PROFILE_GDN=1` evaluates prepared inputs before timing the C=8 kernel. Over the last 24 calls of a two-warmup/three-sample run, the recurrent kernel totals **0.165 s**, averaging 6.87 ms per layer with a 6.40–12.56 ms range. The ordinary production samples in that process retain the required hash and reach 696.5/702.4/700.6 tok/s; these are not new core values.
+
+`GIGA_PROFILE_GDN_DETAIL=1` separately evaluates input projection, convolution, preparation, recurrence, output norm, and output projection. Its measured 2048 run assigns **0.537 s** to input projection, 0.235 s to convolution, 0.016 s to preparation, 0.180 s to recurrence, 0.062 s to output norm, and 0.189 s to output projection. The instrumented prefill takes 3.62 s with the required hash. Forced synchronization makes this attribution rather than a production budget. The dominant targets are therefore Q8 input projection and convolution; a C=16 recurrence cannot close the whole applerum gap by itself. Raw files are `target/applerum-parity/gdn-{kernel,detail}-profile-2048.{json,log}`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.

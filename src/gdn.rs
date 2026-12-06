@@ -298,7 +298,13 @@ impl GatedDeltaNet {
         let tokens = x.shape()[0];
         assert!(tokens > 0, "prefill_chunk requires at least one token");
         assert!(prompt_tokens >= tokens as usize);
+        let detail = std::env::var_os("GIGA_PROFILE_GDN_DETAIL").is_some();
+        if detail {
+            transforms::eval([x])?;
+        }
+        let mut phase = std::time::Instant::now();
         let (qkvz, ba) = self.project_input_parts(x)?;
+        phase = profile_gdn_phase(detail, "input_projection", &[&qkvz, &ba], phase)?;
         let qkvz = qkvz.reshape(&[
             tokens,
             self.shape.num_key_heads,
@@ -341,6 +347,7 @@ impl GatedDeltaNet {
                 &self.weights.conv1d_weight,
             )?
         };
+        phase = profile_gdn_phase(detail, "convolution", &[&conv], phase)?;
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PrefillMode {
             Auto,
@@ -410,6 +417,18 @@ impl GatedDeltaNet {
             let (b, a) = project_ba()?;
             (None, q, k, v, b, a)
         };
+        if detail {
+            if let Some(prepared) = &prepared {
+                profile_gdn_phase(
+                    detail,
+                    "preparation",
+                    &[&q, &k, &v, &b, &a, &prepared.beta, &prepared.decay],
+                    phase,
+                )?;
+            } else {
+                phase = profile_gdn_phase(detail, "preparation", &[&q, &k, &v, &b, &a], phase)?;
+            }
+        }
 
         let (recurrent_state, out) = if chunked {
             match &prepared {
@@ -481,6 +500,7 @@ impl GatedDeltaNet {
                 (recurrent_state, ops::stack(&outputs, 0)?)
             }
         };
+        phase = profile_gdn_phase(detail, "recurrence", &[&recurrent_state, &out], phase)?;
 
         let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
         let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
@@ -492,13 +512,35 @@ impl GatedDeltaNet {
             .multiply(nn::sigmoid(z)?)?
             .as_dtype(Dtype::Bfloat16)?
             .reshape(&[tokens, self.shape.value_size()])?;
+        phase = profile_gdn_phase(detail, "output_norm", &[&gated], phase)?;
         let output = self.weights.out_proj.forward(&gated)?;
+        profile_gdn_phase(detail, "output_projection", &[&output], phase)?;
 
         state.convolution_history = convolution_history;
         state.recurrent_state = recurrent_state;
         self.prefill_warm.set(true);
         Ok(output)
     }
+}
+
+fn profile_gdn_phase(
+    enabled: bool,
+    name: &str,
+    values: &[&Array],
+    start: std::time::Instant,
+) -> Result<std::time::Instant> {
+    if enabled {
+        transforms::eval(values.iter().copied())?;
+        eprintln!(
+            "GIGA_GDN_DETAIL phase={name} seconds={:.6}",
+            start.elapsed().as_secs_f64()
+        );
+    }
+    Ok(if enabled {
+        std::time::Instant::now()
+    } else {
+        start
+    })
 }
 
 fn assert_array_shape(name: &str, array: &Array, expected: &[i32]) {
@@ -1283,6 +1325,10 @@ fn chunked_recurrent_prefill_with_beta(
     assert_eq!(beta.dtype(), Dtype::Bfloat16);
     assert_eq!(log_decay.shape(), [tokens, 32]);
     assert_eq!(log_decay.dtype(), Dtype::Float32);
+    let profile = std::env::var_os("GIGA_PROFILE_GDN").is_some();
+    if profile {
+        transforms::eval([state, q, k, v, &beta, log_decay])?;
+    }
     let kernel = MetalKernel::new(
         "giga_gdn_chunked_recurrent_prefill_c8",
         &["state_in", "q", "k", "v", "beta", "log_decay"],
@@ -1517,6 +1563,14 @@ fn chunked_recurrent_prefill_with_beta(
     };
     let out = outputs.remove(1);
     let state = outputs.remove(0);
+    if profile {
+        let start = std::time::Instant::now();
+        transforms::eval([&state, &out])?;
+        eprintln!(
+            "GIGA_GDN_RECURRENT seconds={:.6}",
+            start.elapsed().as_secs_f64()
+        );
+    }
     Ok((state, out))
 }
 
