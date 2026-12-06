@@ -1121,7 +1121,9 @@ All retain the expected 2048 hash. None of these additions exceeds applerum in i
 
 The follow-up 15-sample ABBA rounds retain complete slowdown episodes and favor the fused single-chunk candidate in both rounds: **667.9/681.9 mean/median tok/s**, versus 617.3/639.9 for two-chunk execution. Warm TTFT mean/median is 3.08/3.00 s. Ranges are 485.3–700.5 versus 349.9–650.7 tok/s, with every outlier included. This promotes automatic warm 2048 to one stock offset-all chunk with the fused C=8 prologue; cold remains on its prior single-chunk custom path.
 
-Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not. **2048 parity is therefore not claimed.** The core value remains the qualified 667.9 tok/s long-campaign mean. Raw final reports are `target/applerum-parity/best-single-final-*.json`.
+Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not. **2048 parity is therefore not claimed.** The qualified long-campaign mean at that promotion was 667.9 tok/s; the later matched recheck supplies the current core value. Raw final reports are `target/applerum-parity/best-single-final-*.json`.
+
+A later five-warmup/five-sample screen tests 1536- and 1792-token maximum chunks on the current path. Automatic single-chunk, 1536, and 1792 means are **698.8/600.2/537.5 tok/s**, with medians of 704.7/599.3/591.3 and mean TTFT of 2.93/3.41/4.05 s. The 1792 arm retains a 321.1 tok/s outlier. All hashes match. Intermediate partitions regress rather than reducing tails, so automatic warm 2048 remains a single chunk. Raw reports are `target/chunk-partition-2048-9247c0b/`.
 
 ### Fixed-grid descriptor scheduling rejection
 
