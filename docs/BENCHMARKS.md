@@ -876,6 +876,12 @@ A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler
 
 A separate `GIGA_MOE_Q8_OFFSET_LIVE=on` candidate skipped the second 8-row MMA fragment whenever a tile had at most eight live rows. Focused boundary and GigaChat-shape tests matched stock MLX bitwise. Three warm 2048 samples after three warmups reached 663.4/663.5/660.8 tok/s (**662.6 mean**) with the required hash throughout. This stable but slower result does not support promotion or an ABBA campaign; all source changes were reverted. Raw output is `target/applerum-parity/offset-live-2048-smoke.json`.
 
+### Genuine indirect occupied-tile rejection
+
+A local-only native prototype added `MTLDispatchThreadgroupsIndirectArguments` support to the pinned MLX 0.32.2 command encoder. One GPU thread generated packed BM16 descriptors and the three grid counts; only custom kernels explicitly suffixed `_indirect` dispatched through the final grid buffer. Lazy evaluation and existing buffer dependency tracking remained intact. Both focused offset suites matched stock MLX bitwise at small boundaries and GigaChat shapes, and every real 2048 output retained the required hash.
+
+The initial three-sample screen averaged 605.1 tok/s, including one 707.8 tok/s sample and later 608.8/498.6 samples. A separate seven-warmup process averaged 678.1 tok/s. The subsequent fresh ABBA round gave indirect means of 658.5/679.3 tok/s and fixed-grid means of 575.1/553.2 tok/s; the controls retained severe 378.3/371.5 tok/s and other outliers. Indirect avoids those control tails in this round but still does not reach applerum's 704.0 tok/s baseline or establish an improvement over the established 667.9 tok/s current result. No native dependency or source change was promoted. Stock MLX was rebuilt after reversion. Ignored patches are `target/applerum-parity/indirect-{native,rust}.patch`; raw reports are `indirect-2048-*.json` and `indirect2048-abba-*.json` in the same directory.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
