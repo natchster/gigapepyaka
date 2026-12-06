@@ -112,7 +112,7 @@ Direct prefill convolution is implemented with total-prompt and chunk-length dis
 
 A compiled GDN output-norm/gating graph was tested with identical cast and multiplication order. Moving reshapes outside the compiled region was necessary for execution, but the real-width 19-token result failed bitwise equality. No real-model timing was run and the prototype was removed. This phase remains eager by default.
 
-A separate `GIGA_GDN_OUTNORM=metal` kernel reproduces MLX's 32-lane/four-value RMS reduction and handles Z strides directly. Precise FP32 exponential is required: ordinary `metal::exp` caused a one-ULP mismatch. Focused and real hashes now pass. Three ABBA rounds give a small 668.2 versus 657.8 tok/s mean gain but a median regression to 680.2 from 690.6, so it remains an unpromoted diagnostic. Full distributions are in `docs/BENCHMARKS.md`.
+A separate `GIGA_GDN_OUTNORM=metal` kernel reproduces MLX's 32-lane/four-value RMS reduction and handles Z strides directly. Precise FP32 exponential is required: ordinary `metal::exp` caused a one-ULP mismatch. Focused and real hashes now pass. Three ABBA rounds give a small 668.2 versus 657.8 tok/s mean gain but a median regression to 680.2 from 690.6, so it remains an unpromoted diagnostic. A four-row/shared-weight variant also regresses to 676.5 tok/s against a clean 707.5 control and was reverted. Full distributions are in `docs/BENCHMARKS.md`.
 
 ## 6. Decode-specific grouped-Q8 MoE work
 

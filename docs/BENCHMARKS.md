@@ -553,6 +553,8 @@ Three seven-warmup/five-sample ABBA rounds give:
 
 All outliers are retained. The 1.6% mean gain comes with a 1.5% median regression and mixed paired directions, so the path remains opt-in and core tables/defaults are unchanged. Raw reports are `target/gdn-outnorm-ab7ae3b/`.
 
+A separate four-row-per-threadgroup variant with shared FP32 RMS weights was tested as `metal4`. After correcting grid/group dimensions, focused real-width outputs are bitwise and the real 2048 hash matches. Its five-warmup/five-sample screen averages **676.5/672.8 mean/median tok/s**, versus a clean 707.5/707.4 control; peak memory is 39.64/39.62 GiB. No ABBA campaign is justified. The variant was reverted, and only the original one-row diagnostic remains. Raw reports are `target/gdn-outnorm4-1f45145/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
