@@ -410,9 +410,18 @@ The existing packed-input and direct-convolution candidates were then rescreened
 
 ### Mixed QKVZ row-layout rejection
 
-A temporary `GIGA_GDN_PROJECTION=mixed` prototype reordered each Q8 QKVZ weight, scale, and bias row once at load into convolution-ready `[Q/K/V,Z]`, leaving BA separate. This removed the prefill Q/K/V split and concatenation without changing the projection's M/N/K. A small synthetic Q8 probe matched the original split/concatenate result bitwise at every mixed/Z/BA element. The real 2048 run did not: its first warmup hash was `01b4f6bd5d6a06a7b74a8565ceb4f845afe0ae96a0ac05cf5e86066bf7b538ec`, and later warmups/samples retained `dbf1fa5d51a141c0e99e142d24701cbdbece83fbb03df42417f5d7c69755e365` instead of the required `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. Small-shape bitwise evidence therefore does not certify this real-shape reordering.
+A temporary `GIGA_GDN_PROJECTION=mixed` prototype reordered Q8 QKVZ weight, scale, and bias rows at load, leaving BA separate and avoiding the prefill split/concatenation. The first implementation incorrectly used per-head Q/K/V triplets; its synthetic fixture repeated the same wrong assumption. Real 2048 warmups/samples consequently changed the hash to `dbf1fa5d51a141c0e99e142d24701cbdbece83fbb03df42417f5d7c69755e365` instead of `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. This was a layout bug, not evidence that row reordering is inherently non-bitwise. That version also averaged 621.6 tok/s against a 677.8 control. Raw reports are `target/mixed-projection-ba21925/{control,mixed}.json`.
 
-The same-binary five-warmup/five-sample screen also regressed: control mean/median throughput was **677.8/707.1 tok/s**, versus **621.6/657.7 tok/s** for mixed layout. Control TTFT averaged 3.04 s with a retained 3.58 s maximum; mixed averaged 3.35 s with a retained 4.32 s maximum. Mixed peak memory was 40.36 GiB versus 39.62 GiB, and model active memory increased because both original and reordered weights remained resident. Numerical rejection and the performance regression independently block promotion; no ABBA campaign was run and all source changes were removed. Raw reports are `target/mixed-projection-ba21925/{control,mixed}.json`.
+The follow-up corrected the ordering to global Q heads, global K heads, global V heads, then Z, with `D*R`-wide V heads. Its synthetic mixed/Z/BA outputs match split/concatenate bitwise, and every real 2048 warmup/sample now retains the required hash. A four-process five-warmup/five-sample screen gives:
+
+| 2048 arm | Mean/median tok/s | Mean TTFT, s | Peak GiB |
+|---|---:|---:|---:|
+| Opening control | 563.0 / 574.0 | 3.83 | 39.62 |
+| Corrected mixed layout | 620.9 / 639.0 | 3.31 | 40.36 |
+| Mixed + direct convolution | 616.2 / 669.2 | 3.47 | 39.63 |
+| Closing control | **685.0 / 683.0** | **2.99** | 39.62 |
+
+The opening control retains severe 411.2 tok/s and 4.98 s outliers; mixed-direct retains 398.5 tok/s and 5.14 s outliers. The clean closing control is faster than both candidates, so neither merits an ABBA campaign. Retaining original and reordered weights also raises mixed-only peak memory. Correctness no longer blocks the corrected layout, but performance does; all repack source changes were removed. Raw reports are `target/mixed-global-442a766/*.json`.
 
 ### Mapped-QKVZ direct convolution diagnostic
 
