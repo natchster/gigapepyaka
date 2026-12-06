@@ -444,11 +444,13 @@ Its INT8 activation passes and reduced-precision state/cache options are not exa
 
 ## 21. Next distinct candidate: factorized full MLA SDPA
 
-The route-scheduling probes do not close 2048. A counting-sort kernel replacing both argsorts and inverse construction preserved all mappings/hashes but reached only 661.9 tok/s in its pooled ABBA candidate result and was reverted.
+The route-scheduling probes do not close 2048. A counting-sort kernel replacing both argsorts and inverse construction preserved all mappings/hashes but reached only 661.9 tok/s in its pooled ABBA candidate result and was reverted. Thin LTO with one codegen unit also failed: round 0 favored it at 699.7 versus 689.1 tok/s, but round 1 reversed to 670.5 versus 699.7. Across both rounds it averaged 685.1 versus 694.4 tok/s, so the normal Cargo profile remains unchanged.
 
 Applerum's factorized MLA attention was the strongest remaining candidate. Current code concatenates Q/K to width 192 and uses separate FP32 QK, mask, softmax, and PV operations in `src/mla.rs`. Source inspection confirmed that existing 192/128 fast attention falls outside the multi-row fused predicate, while 128/128 is eligible. Applerum computes a separate 64-wide RoPE score and invokes SDPA on 128-wide non-RoPE Q/K/V in `target/applerum-main/applerum/engine/backports/gigachat4.py:575-592`.
 
 The opt-in no-prefix dense-2048 implementation retained Q8 `kv_b_proj`, scaled FP32 RoPE scores, additive causal masking, and FP32 output. Synthetic outputs passed within `2e-5`, and all real 2048 hashes matched. Nevertheless, full ABBA pooled to 648.7 tok/s versus 667.3 for legacy, with a median regression and retained outliers in both arms. The source was reverted. This was a source-derived dispatch conclusion; no valid native trace confirmed the executed kernel, and no further factorized campaign is justified from these measurements.
+
+The 2026-12-06 upstream refresh found no additional M4-Pro-ready 2048 remedy. Post-0.32.5 MLX changes are state-output work, NAX-only INT8 activation QMM, or other-shape SDPA fixes; Splash source HEAD remains `26e237fdc067d1f0622bba42a063835ef9656b2f`. Applerum remains `1df9ea5fca6b180fb105f1680c5765d7579ec6e4`. No newer stock inference path was substituted for the documented baselines.
 
 ## Memory-residency guidance
 

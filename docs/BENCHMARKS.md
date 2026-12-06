@@ -928,6 +928,10 @@ A temporary `GIGA_ROUTER_PRECAST=on` path converted each MoE router's BF16 weigh
 
 A temporary `GIGA_MOE_COUNTING=on` kernel replaced both route argsorts and inverse construction with one 256-thread counting sort over 192 experts, emitting sorted IDs, gathered token indices, and inverse restore positions. Synthetic checks covered every route/LHS/inverse mapping, empty experts, and single-expert inputs; every real 2048 hash matched. Its screen averaged 711.2 tok/s, but full ABBA argsort means were 613.0/686.9 tok/s and counting means were 656.4/667.5 tok/s. Pooled counting throughput was **661.9 tok/s**, below applerum, with a slight median regression and no repeatable lead. No second campaign or promotion is justified; the source was reverted. Raw reports are `target/applerum-parity/counting-2048-smoke.json` and `counting2048-abba-r0-*.json`.
 
+### Thin-LTO build rejection
+
+A separate build experiment used `CARGO_PROFILE_RELEASE_LTO=thin` and one codegen unit, preserving all arithmetic and real 2048 hashes. Its screen averaged 700.3 tok/s. In round 0, stock/LTO means were 680.0/698.1 versus 700.8/698.6 tok/s, pooling to 689.1 stock versus **699.7 LTO**. Round 1 reversed the result: stock means were 704.5/694.9 versus 658.4/682.6 LTO, pooling to 699.7 stock versus **670.5 LTO**. Across both rounds, stock averages 694.4 tok/s and LTO 685.1 tok/s, with all samples retained. No Cargo profile change is justified; the normal build remains the default. Saved binaries and raw reports are under `target/applerum-parity/`, including `thin-lto2048-abba-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
