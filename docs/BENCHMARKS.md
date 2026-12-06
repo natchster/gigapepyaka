@@ -511,6 +511,22 @@ Two seven-warmup/five-sample ABBA rounds reject it:
 
 All outliers are retained. Candidate tails occur in both rounds and pooled mean/median regress; this is not an outlier remedy. No second campaign or default change follows. The native changes were removed and stock MLX rebuilt. Raw reports are `target/cmd-accounting-e731676/`.
 
+### `MLX_MAX_MB_PER_BUFFER` limit rejection
+
+The related command-buffer commit limit was screened without source changes at 10 and 20 MB. Initial control/10/20 means are 593.8/665.9/583.6 tok/s, with severe tails in the control and 20 MB arms. Every hash matches. The 10 MB arm was then qualified in three seven-warmup/five-sample ABBA rounds:
+
+| 2048 warm metric | Default limit | 10 MB limit |
+|---|---:|---:|
+| Round-0 process means, tok/s | 683.3 / 682.9 | 697.2 / 707.1 |
+| Round-1 process means, tok/s | 685.7 / 599.9 | 664.3 / 672.4 |
+| Round-2 process means, tok/s | 680.2 / 676.9 | 517.0 / 666.1 |
+| Pooled mean/median, tok/s | 668.2 / 681.1 | 654.0 / 673.1 |
+| Mean TTFT, s | 3.11 | 3.19 |
+| Throughput range, tok/s | 358.3–704.4 | 392.5–715.6 |
+| Peak MLX memory, GiB | 39.62 | 39.25 |
+
+Round 0 favors the candidate and exceeds applerum, but later rounds reverse and the third candidate process has a severe tail. All outliers are retained; neither pooled mean nor median supports promotion. No environment setting or default changed. Raw reports are `target/cmd-limit-1098861/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
