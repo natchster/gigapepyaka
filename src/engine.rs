@@ -2,6 +2,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -25,6 +26,7 @@ pub const HIDDEN_SIZE: i32 = 2560;
 pub const VOCAB_SIZE: u32 = 128_256;
 pub const DEFAULT_EOS_TOKEN_ID: u32 = 2;
 pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 1024;
+static PREFILL_PROFILE_RUN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
@@ -139,6 +141,65 @@ impl DecoderLayer {
         Ok(self
             .post_feedforward_layernorm
             .forward_residual(&feedforward, &x)?)
+    }
+
+    fn forward_chunk_profiled(
+        &self,
+        x: &Array,
+        state: &mut LayerState,
+        prompt_tokens: usize,
+        layer_index: usize,
+        run: u64,
+    ) -> Result<Array> {
+        let start = Instant::now();
+        let normalized = self.input_layernorm.forward(x)?;
+        transforms::eval([&normalized])?;
+        let input_norm = start.elapsed();
+        let attention_start = Instant::now();
+        let attention = match (&self.attention, state) {
+            (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
+                attention.prefill_chunk(&normalized, state, prompt_tokens)?
+            }
+            (Attention::Mla(attention), LayerState::Mla(state)) => {
+                attention.prefill_chunk(&normalized, state)?
+            }
+            _ => bail!("layer attention and generation state types do not match"),
+        };
+        transforms::eval([&attention])?;
+        let attention_seconds = attention_start.elapsed();
+        let residual_start = Instant::now();
+        let x = self
+            .post_self_attn_layernorm
+            .forward_residual(&attention, x)?;
+        transforms::eval([&x])?;
+        let attention_residual = residual_start.elapsed();
+        let norm_start = Instant::now();
+        let normalized = self.post_attention_layernorm.forward(&x)?;
+        transforms::eval([&normalized])?;
+        let post_attention_norm = norm_start.elapsed();
+        let feedforward_start = Instant::now();
+        let feedforward = match &self.feedforward {
+            FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
+            FeedForward::MoE(moe) => moe.forward_chunk(&normalized)?,
+        };
+        transforms::eval([&feedforward])?;
+        let feedforward_seconds = feedforward_start.elapsed();
+        let output_start = Instant::now();
+        let output = self
+            .post_feedforward_layernorm
+            .forward_residual(&feedforward, &x)?;
+        transforms::eval([&output])?;
+        eprintln!(
+            "GIGA_PROFILE run={run} layer={layer_index} kind={:?} input_norm={:.6} attention={:.6} attention_residual={:.6} post_attention_norm={:.6} feedforward={:.6} output_residual={:.6}",
+            attention_kind(layer_index),
+            input_norm.as_secs_f64(),
+            attention_seconds.as_secs_f64(),
+            attention_residual.as_secs_f64(),
+            post_attention_norm.as_secs_f64(),
+            feedforward_seconds.as_secs_f64(),
+            output_start.elapsed().as_secs_f64(),
+        );
+        Ok(output)
     }
 
     fn forward_batch_decode(
@@ -519,11 +580,15 @@ impl GigaChat4 {
         let mut x = self.embeddings.take_axis(&index, 0)?;
         let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
         let final_chunk = state.position + tokens.len() == prompt_tokens;
+        let profile_run = std::env::var_os("GIGA_PROFILE_PREFILL")
+            .map(|_| PREFILL_PROFILE_RUN.fetch_add(1, Ordering::Relaxed));
         for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
             let prune =
                 allow_final_moe_row_pruning && final_chunk && index + 1 == self.layers.len();
             x = if prune {
                 layer.forward_chunk_impl(&x, layer_state, prompt_tokens, true)?
+            } else if let Some(run) = profile_run {
+                layer.forward_chunk_profiled(&x, layer_state, prompt_tokens, index, run)?
             } else {
                 layer.forward_chunk(&x, layer_state, prompt_tokens)?
             };
