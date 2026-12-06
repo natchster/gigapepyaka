@@ -12,6 +12,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 
 ## Repository map
 
+- `src/resources.rs`: macOS `proc_pidinfo` snapshots for generation and instrumented layer phases.
 - `src/model.rs`: local package configuration and validation.
 - `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
 - `src/ops.rs`: dense/Q8 linear, GatedNorm, 512-row residual/norm fusion, clipped SwiGLU, soft cap, YaRN.

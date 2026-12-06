@@ -153,10 +153,19 @@ impl DecoderLayer {
         run: u64,
     ) -> Result<Array> {
         let start = Instant::now();
+        let phase_resources = crate::resources::snapshot();
         let normalized = self.input_layernorm.forward(x)?;
         transforms::eval([&normalized])?;
+        crate::resources::log_phase(
+            run,
+            layer_index,
+            "input_norm",
+            phase_resources,
+            crate::resources::snapshot(),
+        );
         let input_norm = start.elapsed();
         let attention_start = Instant::now();
+        let phase_resources = crate::resources::snapshot();
         let attention = match (&self.attention, state) {
             (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
                 attention.prefill_chunk(&normalized, state, prompt_tokens)?
@@ -167,29 +176,68 @@ impl DecoderLayer {
             _ => bail!("layer attention and generation state types do not match"),
         };
         transforms::eval([&attention])?;
+        crate::resources::log_phase(
+            run,
+            layer_index,
+            "attention",
+            phase_resources,
+            crate::resources::snapshot(),
+        );
         let attention_seconds = attention_start.elapsed();
         let residual_start = Instant::now();
+        let phase_resources = crate::resources::snapshot();
         let x = self
             .post_self_attn_layernorm
             .forward_residual(&attention, x)?;
         transforms::eval([&x])?;
+        crate::resources::log_phase(
+            run,
+            layer_index,
+            "attention_residual",
+            phase_resources,
+            crate::resources::snapshot(),
+        );
         let attention_residual = residual_start.elapsed();
         let norm_start = Instant::now();
+        let phase_resources = crate::resources::snapshot();
         let normalized = self.post_attention_layernorm.forward(&x)?;
         transforms::eval([&normalized])?;
+        crate::resources::log_phase(
+            run,
+            layer_index,
+            "post_attention_norm",
+            phase_resources,
+            crate::resources::snapshot(),
+        );
         let post_attention_norm = norm_start.elapsed();
         let feedforward_start = Instant::now();
+        let feedforward_resources = crate::resources::snapshot();
         let feedforward = match &self.feedforward {
             FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
             FeedForward::MoE(moe) => moe.forward_chunk(&normalized)?,
         };
         transforms::eval([&feedforward])?;
+        crate::resources::log_phase(
+            run,
+            layer_index,
+            "feedforward",
+            feedforward_resources,
+            crate::resources::snapshot(),
+        );
         let feedforward_seconds = feedforward_start.elapsed();
         let output_start = Instant::now();
+        let phase_resources = crate::resources::snapshot();
         let output = self
             .post_feedforward_layernorm
             .forward_residual(&feedforward, &x)?;
         transforms::eval([&output])?;
+        crate::resources::log_phase(
+            run,
+            layer_index,
+            "output_residual",
+            phase_resources,
+            crate::resources::snapshot(),
+        );
         eprintln!(
             "GIGA_PROFILE run={run} layer={layer_index} kind={:?} input_norm={:.6} attention={:.6} attention_residual={:.6} post_attention_norm={:.6} feedforward={:.6} output_residual={:.6}",
             attention_kind(layer_index),

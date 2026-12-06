@@ -19,6 +19,7 @@ use crate::{
     batch::{BatchRequest, BatchResult, BatchStepObservation},
     engine::{DEFAULT_PREFILL_CHUNK_SIZE, GenerationResult, GigaChat4, VOCAB_SIZE},
     moe::MoeBackend,
+    resources::{self, ResourceSnapshot},
     serve::WorkerTimings,
     speculation::{SpeculationMode, SpeculationTelemetry},
     tokenizer::LocalTokenizer,
@@ -255,85 +256,6 @@ impl MemorySnapshot {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ResourceSnapshot {
-    page_faults: i64,
-    page_ins: i64,
-    context_switches: i64,
-    threads: i64,
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Default)]
-struct ProcTaskInfo {
-    virtual_size: u64,
-    resident_size: u64,
-    total_user: u64,
-    total_system: u64,
-    threads_user: u64,
-    threads_system: u64,
-    policy: i32,
-    faults: i32,
-    page_ins: i32,
-    cow_faults: i32,
-    messages_sent: i32,
-    messages_received: i32,
-    syscalls_mach: i32,
-    syscalls_unix: i32,
-    context_switches: i32,
-    thread_count: i32,
-    running_threads: i32,
-    priority: i32,
-}
-
-#[cfg(target_os = "macos")]
-#[link(name = "proc")]
-unsafe extern "C" {
-    fn proc_pidinfo(
-        pid: std::os::raw::c_int,
-        flavor: std::os::raw::c_int,
-        arg: u64,
-        buffer: *mut std::ffi::c_void,
-        buffer_size: std::os::raw::c_int,
-    ) -> std::os::raw::c_int;
-}
-
-fn generation_resource_snapshot() -> Option<ResourceSnapshot> {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var_os("GIGA_PROFILE_RESOURCES").is_some()) {
-        return None;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut info = ProcTaskInfo::default();
-        // SAFETY: ProcTaskInfo has the macOS SDK layout, the buffer is valid for its full size,
-        // and PROC_PIDTASKINFO (4) is the matching documented flavor.
-        let size = unsafe {
-            proc_pidinfo(
-                std::process::id() as std::os::raw::c_int,
-                4,
-                0,
-                &mut info as *mut ProcTaskInfo as *mut std::ffi::c_void,
-                std::mem::size_of::<ProcTaskInfo>() as std::os::raw::c_int,
-            )
-        };
-        if size != std::mem::size_of::<ProcTaskInfo>() as std::os::raw::c_int {
-            return None;
-        }
-        return Some(ResourceSnapshot {
-            page_faults: info.faults.into(),
-            page_ins: info.page_ins.into(),
-            context_switches: info.context_switches.into(),
-            threads: info.thread_count.into(),
-        });
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
 fn profile_generation_resources(
     sample: usize,
     before: Option<ResourceSnapshot>,
@@ -383,7 +305,7 @@ fn local_sample(
             _ => bail!("exactly one text prompt or deterministic prompt length is required"),
         };
     memory::reset_peak_memory().context("could not reset MLX peak memory")?;
-    let resources_before = generation_resource_snapshot();
+    let resources_before = resources::snapshot();
     let generated = if let Some(chunk_size) = config.prefill_chunk_size {
         model.generate_with_speculation(
             &prompt_ids,
@@ -401,7 +323,7 @@ fn local_sample(
         )
     }
     .context("generation failed")?;
-    profile_generation_resources(sample, resources_before, generation_resource_snapshot());
+    profile_generation_resources(sample, resources_before, resources::snapshot());
     let generation_memory = MemorySnapshot::read()?;
     let detokenization_start = Instant::now();
     let output_text = tokenizer
@@ -2462,16 +2384,6 @@ fn save_report(report: &impl Serialize, output: Option<&Path>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::batch::BatchToken;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn proc_task_info_matches_the_macos_sdk_layout() {
-        assert_eq!(std::mem::size_of::<ProcTaskInfo>(), 96);
-        assert_eq!(std::mem::offset_of!(ProcTaskInfo, faults), 52);
-        assert_eq!(std::mem::offset_of!(ProcTaskInfo, page_ins), 56);
-        assert_eq!(std::mem::offset_of!(ProcTaskInfo, context_switches), 80);
-        assert_eq!(std::mem::offset_of!(ProcTaskInfo, thread_count), 84);
-    }
 
     fn test_local_config(parallel: usize) -> LocalBenchmarkConfig {
         LocalBenchmarkConfig {
