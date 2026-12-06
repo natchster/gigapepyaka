@@ -601,6 +601,12 @@ Two cold fixed64 ABBA rounds with no warmup produce:
 
 Every output retains the golden hash. Two final fresh default processes reproduce **46.0 decode / 15.5 round-trip tok/s**, exceeding applerum's 45.1 decode but not its 16.1 round trip. Warm forcing is not promoted: three warm ABBA rounds improve decode from 45.3 to 45.9 tok/s, but round-trip means are 42.8/42.9 candidate/control at displayed precision, with a slight unrounded candidate regression. Warm defaults therefore remain unchanged. Raw reports are `target/pipeline-decode-0541906/`.
 
+### Shifted-convolution cold-512 rejection and first-use profile
+
+Two fresh-process cold ABBA rounds at 512 tokens reject shifted convolution. Control/shifted round means are 152.7/150.5 and 159.0/151.4 tok/s, pooling to **155.8/150.9 tok/s**, with TTFT means of 3.31/3.39 s. Every hash matches; no cold-only promotion follows. Raw reports are `target/shifted-cold512-564abf0/`.
+
+A separate cold-512 per-layer profile assigns early MoE feedforward about 20 ms, rising to 150–190 ms in several later layers despite identical shapes. Grouped expert stacks are already evaluated at model load (`Moe::from_stacked`), so lazy weight stacking does not explain the pattern. System memory remains 95% free with no throttled pages. macOS `ps` exposes RSS but not usable page-fault counters in this configuration, so first-touch paging is not established as the cause. The profile retains golden `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe`; synchronized phase times are attribution only. Raw records are `target/cold512-profile-564abf0/` and `target/cold512-memory-564abf0/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
