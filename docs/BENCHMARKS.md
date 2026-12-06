@@ -11,7 +11,7 @@ This file contains the detailed benchmark record. The README carries only the cu
 - OS: macOS 27.0.
 - Power: AC. No concurrent GPU benchmark in the final deterministic runs.
 - Prompt IDs: deterministic SplitMix64 seed zero for synthetic prefill workloads.
-- Qwen reference: Qwen3-Coder-30B-A3B Q8 on an M4 Pro/64 GB, reported by [oMLX](https://omlx.ai/benchmarks/performance/jdinbjhr). It is a target, not a controlled same-process comparison.
+- Qwen references: local Qwen4-35B-A3B oQ4e with MLX-VLM 0.8.3/MLX 0.32.5 for ordinary decode, and local Qwen4-35B-A3B Q8 with Splash 1.7.6 for prefill and DFlash2 decode. Exact checkpoint revisions, prompt policies, and raw conditions are in `docs/RESEARCH.md`; these are controlled local measurements, but engine, quantization, HTTP, and speculative-mode differences remain explicit.
 
 ## Current deterministic prefill results
 
@@ -900,7 +900,7 @@ Timing compared explicit `eager` and `router` modes in the same final executable
 | Round-trip output tok/s | 41.3 | **41.4** |
 | Active/cache/peak MLX memory, GiB | 37.30 / 1.29 / 37.38 | 37.30 / 1.29 / 37.38 |
 
-Pooled unrounded decode and round-trip output means improve by 0.28% and 0.27%. The separate rounds improve decode by 0.35% and 0.22%; each of the four candidate process means exceeds every control process mean. Combined decode ranges are 43.3–43.6 eager and 43.3–44.0 router, so the claim rests on repeated process means rather than a best sample or nonoverlapping per-sample range. This result updates the ordinary core values but does not establish Qwen parity.
+Pooled unrounded decode and round-trip output means improve by 0.28% and 0.27%. The separate rounds improve decode by 0.35% and 0.22%; each of the four candidate process means exceeds every control process mean. Combined decode ranges are 43.3–43.6 eager and 43.3–44.0 router, so the claim rests on repeated process means rather than a best sample or nonoverlapping per-sample range. This result updates the ordinary core values but does not address the later local Qwen4 comparison.
 
 Four additional fresh processes ran cold fixed64 in ABBA order with one sample and no warmups:
 
@@ -1328,7 +1328,7 @@ The isolated interleaved kernel benchmark used 8192 sorted slots, 192 experts, B
 
 The real-model same-process ABBA comparison used one model load, two warmups per side, and 24 measured generations per side at 1K. Control mean/median TTFT was 2.09/2.07 s (490.8 tok/s from the mean); candidate mean/median was 1.96/1.95 s (523.2 tok/s). Candidate range was 1.83–2.06 s versus 2.03–2.29 s for the control. Every generation retained the 1K output hash. The temporary environment-switching harness was removed before the final default measurements.
 
-Rejected inner-loop variants are not retained: plain non-vectorized BK=64 was slower end-to-end; mixed BF16-input/FP32-accumulator MMA was neutral; two-buffer BK=32 pipelining reached 8.44/8.75 ms but remained slower than vectorized BK=64; two-buffer BK=64 required 36,872 bytes of threadgroup memory, above the 32,768-byte limit; and dynamic fragment pruning regressed to 10.12/10.31 ms. Static BM=48 won on balanced ranges but was slower than adaptive selection on the real imbalanced ranges. The then-final 1K warm mean was 530.8 tok/s, 4.60% above the established 507.3 but still below 779.2; grouped-MoE execution and first-touch/JIT remain bottlenecks.
+Rejected inner-loop variants are not retained: plain non-vectorized BK=64 was slower end-to-end; mixed BF16-input/FP32-accumulator MMA was neutral; two-buffer BK=32 pipelining reached 8.44/8.75 ms but remained slower than vectorized BK=64; two-buffer BK=64 required 36,872 bytes of threadgroup memory, above the 32,768-byte limit; and dynamic fragment pruning regressed to 10.12/10.31 ms. Static BM=48 won on balanced ranges but was slower than adaptive selection on the real imbalanced ranges. The then-final 1K warm mean was 530.8 tok/s, 4.60% above the established 507.3 but still below the historical external target; grouped-MoE execution and first-touch/JIT remain bottlenecks.
 
 ### Direct dense/shared/attention Q8 probe
 
@@ -1603,25 +1603,25 @@ The latest matched cold campaign at `29268cb` uses two fresh-process ABBA rounds
 
 ## Qwen target comparison
 
-| Metric | Current GigaChat | Qwen reference | Status |
+| Metric | Current GigaChat | Qwen4 reference | Status |
 |---|---:|---:|---|
-| 1K prefill | 692.8 tok/s | 779.2 tok/s | 88.9%; parity not reached |
-| 1K TTFT | 1.48 s | 1.35 s target | Target not reached |
-| Ordinary decode, speculation off | 45.1 tok/s | 53.7 tok/s | 84.0%; raw Qwen parity not reached; above applerum's 45.0 |
-| One-proposal NextN | 36.4 tok/s | 53.7 tok/s | 15.8% slower than its off control; opt-in |
-| Seven-proposal DFlash2 | 33.0 tok/s | 53.7 tok/s | 24.1% slower than its 43.5 tok/s off control; opt-in |
-| 4K decode | Not cleanly measured | 45.3 tok/s | Open |
-| 8K decode | Not cleanly measured | 37.9 tok/s | Open |
+| 1K prefill | 692.8 tok/s | 769.6 tok/s, Splash Q8 | 90.0% raw; 91.2% compute-normalized |
+| 1K TTFT | 1.48 s | 1.33 s, Splash Q8 HTTP | Raw parity not reached |
+| Ordinary decode, speculation off | 45.1 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 6.4% above ordinary Qwen4; above applerum's 45.0 |
+| One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
+| Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
+| 4K decode | Not cleanly measured | Not measured locally | Open |
+| 8K decode | Not cleanly measured | Not measured locally | Open |
 
 ## Architecture-normalized interpretation
 
-Raw Qwen parity is a stretch goal, not an architecture-adjusted requirement. The analysis in [docs/RESEARCH.md](RESEARCH.md#architecture-normalized-qwen-comparison) derives:
+Raw Qwen4 parity is separate from architecture-adjusted planning. The analysis in [docs/RESEARCH.md](RESEARCH.md#architecture-normalized-qwen-comparison) derives:
 
-- Ordinary decode: **about 46–48 tok/s**, using active-weight bytes and cache/state sensitivity scenarios.
-- 1K prefill: **about 670–740 tok/s**, using active-linear FLOPs, expert-reuse, padding, and attention sensitivities.
-- Normalized 1K TTFT: **1.38–1.53 s**.
+- Ordinary decode: **about 34.0 tok/s**, using the measured MLX-VLM oQ4e active-weight bytes and GigaChat Q8 active-weight bytes.
+- 1K prefill: **about 720–760 tok/s**, using Splash Q8 active-linear FLOPs and an explicit GigaChat padding sensitivity.
+- Normalized 1K TTFT: **1.35–1.42 s**.
 
-These are planning estimates, not controlled measurements. Current decode uses a short instant prompt while public Qwen decode is reported at 1K. Full formulas, sources, assumptions, and validation requirements are in the research file.
+The normalization scenarios are not measured replacements for the local results. Splash's DFlash2 decode is excluded from ordinary bandwidth normalization because accepted proposals can share target work. Full tensor accounting, formulas, sources, assumptions, and validation requirements are in the research file.
 
 ## SGLang comparison
 

@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The refreshed matched core measurements are **692.8 warm prefill tok/s at 1K** and **45.1 decode tok/s**. The public Qwen reference remains 779.2/53.7 tok/s, subject to the size-aware comparison work.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The refreshed matched core measurements are **692.8 warm prefill tok/s at 1K** and **45.1 decode tok/s**. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
 
 ## Current implementation facts
 
@@ -543,98 +543,97 @@ Every experiment requires release tests, real acceptance IDs, the fixed 64-token
 
 ## Architecture-normalized Qwen comparison
 
-Raw Qwen throughput is useful as an external stretch goal, but it is not an architecture-adjusted requirement. The following normalization uses Qwen3-Coder-30B-A3B-Instruct Q8 and the existing GigaChat Q8 checkpoint. It uses configs, index JSON, and SafeTensors headers only; no weight payloads were downloaded.
+Raw Qwen throughput remains an external comparison, not an architecture-adjusted requirement. This normalization uses the actual local Qwen4-35B-A3B checkpoints and the existing GigaChat Q8 checkpoint. The obsolete public comparison is retired: Qwen4 has a different hybrid architecture, and both local engines have now been measured.
 
 Sources:
 
-- [Public Qwen oMLX result](https://omlx.ai/benchmarks/performance/jdinbjhr): 779.2 prefill tok/s and 53.7 decode tok/s at 1K on M4 Pro/64 GB.
-- [Qwen model card](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct) and [config](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/config.json).
-- [Qwen MLX Q8 config/index](https://huggingface.co/mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit/tree/7c6ee1bbb5ee3051c4b3bc6553f24bdc2d01393a), revision `7c6ee1bbb5ee3051c4b3bc6553f24bdc2d01393a`.
+- [Official Qwen4-35B-A3B config](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920), revision `849378c8db0d4537b7c6731738147378729d8920`.
+- [MLX-VLM oQ4e checkpoint](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f), revision `1818a053e7a73515b84be7661dd628c4db7e375f`: 42.4 ordinary fixed64 decode tok/s and 577.9 warm 1K prefill tok/s.
+- [Splash Q8 checkpoint](https://huggingface.co/mlx-community/Qwen4-35B-A3B-8bit/tree/b53e4e4ca4baad8b669c019e3d84f5235bbc3f91), revision `b53e4e4ca4baad8b669c019e3d84f5235bbc3f91`: 133.8 DFlash2 fixed64 decode tok/s and 769.6 warm 1K prefill tok/s through [Splash 1.7.6](https://github.com/incoai/splash/releases/tag/1.7.6).
 - [GigaChat model card](https://huggingface.co/ai-sage/GigaChat4-37B-A4B), [official config](https://huggingface.co/ai-sage/GigaChat4-37B-A4B/blob/main/config.json), and [local Q8 card](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8).
 - [Apple M4 Pro announcement](https://www.apple.com/newsroom/2024/10/apple-introduces-m4-pro-and-m4-max/) for 273 GB/s theoretical memory bandwidth.
 
 ### Model-size accounting
 
-| Quantity | Qwen3-Coder Q8 | GigaChat4 Q8 |
+| Quantity | Qwen4-35B-A3B | GigaChat4 Q8 |
 |---|---:|---:|
-| Published total parameters | 30.5B | 37.0B |
+| Published total parameters | 35B | 37.0B |
 | Published active parameters, rounded | 3.3B | 4.0B |
-| Q8 tensor payload | 32.44 GB | 41.30 GB |
-| Active matrix parameters/token | 3.04B | 3.37B |
-| Active linear storage/token | 3.23 GB | 3.64 GB |
-| Active linear arithmetic/token | 6.08 GFLOP | 6.73 GFLOP |
-| MoE layers | 48 | 31 plus one dense FFN |
-| Routed experts / selected | 128 / 8 | 192 / 8 plus shared |
+| Q8 tensor payload | 59.88 GB | 41.30 GB |
+| Active matrix parameters/token | 3.321709B | 3.37B |
+| Active linear storage/token, Q8 | 3.529315 GB | 3.64 GB |
+| Active linear storage/token, measured MLX-VLM oQ4e | 2.914588 GB | — |
+| Active linear arithmetic/token | 6.643417 GFLOP | 6.73 GFLOP |
+| MoE layers | 40: 30 GDN plus 10 full attention | 31 plus one dense FFN |
+| Routed experts / selected | 256 / 8 plus shared | 192 / 8 plus shared |
 
-Qwen's active-byte estimate comes from active attention, router, expert, and LM-head matrices. For MLX affine Q8/group 64, each logical matrix parameter occupies approximately 1.0625 bytes after packed weights and BF16 scales/biases. Small BF16 norm tensors are included in the 3.23 GB estimate. Embedding lookup, elementwise work, activation traffic, and NextN/speculation are excluded.
+The Qwen audit enumerates the local index and every SafeTensors header. Matrix multiplication is counted as two FLOPs per logical parameter per token. The total includes active attention, eight selected routed experts per layer, shared experts, routers, hyperconnection projections, PLE key/value projections, and LM head:
 
-The published active-parameter figures are rounded and should not be used as exact FLOP counts. GigaChat's 3.64 GB and 6.73 GFLOP values come from the existing local audit.
+| Component | Active matrix parameters | Arithmetic/token |
+|---|---:|---:|
+| 30 GDN layers | 1.010565B | 2.021130 GFLOP |
+| 10 full-attention layers | 0.285737B | 0.571474 GFLOP |
+| Selected routed experts | 1.006633B | 2.013266 GFLOP |
+| Shared experts and routers | 0.146883B | 0.293765 GFLOP |
+| Hyperconnections | 0.342360B | 0.684720 GFLOP |
+| PLE projections | 0.020972B | 0.041943 GFLOP |
+| LM head | 0.508559B | 1.017119 GFLOP |
+| **Total** | **3.321709B** | **6.643417 GFLOP** |
+
+For MLX affine Q8/group 64, packed weights plus BF16 scales/biases occupy 1.0625 bytes per logical matrix parameter. The oQ4e build mixes four-, six-, and eight-bit matrices, so its storage is summed from actual tensor bytes rather than inferred from Q8. Embedding lookup, the 20.48B-parameter PLE n-gram table, vision tensors, elementwise work, activation traffic, inactive routed experts, and MTP/speculative execution are excluded. GigaChat's 3.64 GB and 6.73 GFLOP values come from its existing local audit.
 
 ### Decode normalization
 
-Decode cannot amortize an expert weight read across many prompt rows, so active weight bytes, cache/state traffic, and small-matrix efficiency dominate. On identical hardware, theoretical bandwidth cancels:
+Decode cannot amortize expert weight reads across prompt rows. The ordinary baseline must use the measured oQ4e checkpoint's bytes, not Q8 bytes. On identical hardware, theoretical bandwidth cancels:
 
 ```text
-GigaChat tok/s = Qwen tok/s × Qwen active bytes / GigaChat active bytes
-               = 53.7 × 3.2322 / 3.64
-               = 47.7 tok/s
+GigaChat tok/s = MLX-VLM oQ4e tok/s × oQ4e active bytes / GigaChat Q8 active bytes
+               = 42.4 × 2.914588 / 3.64
+               = 34.0 tok/s
 ```
 
-This corresponds to approximately 20.97 ms TPOT. A sensitivity scenario that includes 1K KV/MLA history reads and zero to two GDN recurrent-state transfers produces approximately **45.8–47.7 tok/s**, summarized as **about 46–48 tok/s**.
-
-| Scenario | Normalized GigaChat tok/s | TPOT |
-|---|---:|---:|
-| Active weights only | 47.7 | 20.97 ms |
-| Add 1K KV/MLA history reads | 47.0 | 21.29 ms |
-| Add one GDN state read | 46.4 | 21.57 ms |
-| Add GDN state read and write | 45.8 | 21.85 ms |
+This active-weight-only scenario corresponds to 29.45 ms TPOT. It excludes recurrent state, attention history, allocator behavior, and different kernel efficiency, so it is not a measured 1K forecast.
 
 Active-weight equivalents are not measured DRAM counters:
 
-- Public Qwen: 53.7 × 3.2322 = 173.6 GB/s, 63.6% of theoretical bandwidth.
-- Current GigaChat: 45.1 × 3.64 = 164.2 GB/s, 60.1%.
-- GigaChat at raw 54 tok/s: 196.6 GB/s, 72.0%.
+- MLX-VLM oQ4e: 42.4 × 2.914588 = 123.6 GB/s, 45.3% of theoretical bandwidth.
+- Current GigaChat Q8: 45.1 × 3.64 = 164.2 GB/s, 60.1%.
 
-Thus raw 54 tok/s requires about 12% more active-weight bandwidth than the public Qwen result before cache/state traffic. Current short-context GigaChat is about 95% of the weight-only normalized reference, or 95–99% across the 1K traffic scenarios, rather than 85% of raw Qwen throughput.
+Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 6.4% and this weight-only scenario by 32.8%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
 
-This does not convert GigaChat's existing short-prompt measurement into a measured 1K result. The public Qwen figure is at 1K, while the current GigaChat decode measurement uses a short instant prompt. Do not extrapolate the scenario directly to 4K/8K; DSA selection, indexer work, and Qwen KV growth differ above 2048 tokens.
+Splash's 133.8 tok/s uses DFlash2 and streaming HTTP. Multiplying it by Q8 active bytes would imply 472.2 GB/s, above M4 Pro's theoretical bandwidth, because multiple accepted outputs can share target work. It is not an ordinary-decode bandwidth baseline and is excluded from this normalization.
 
 ### Prefill normalization
 
-At equal effective active-linear compute throughput:
+Splash's prefill does not depend on its speculative decode acceptance. At equal effective active-linear compute throughput:
 
 ```text
-GigaChat prefill tok/s = 779.2 × 6.0833 / 6.73
-                       = 704.3 tok/s
+GigaChat prefill tok/s = 769.6 × 6.643417 / 6.73
+                       = 759.7 tok/s
 ```
 
-This corresponds to approximately 1.45 s TTFT at 1024 tokens. Effective compute rates are 4.74 TFLOP/s for public Qwen and 4.66 TFLOP/s for current GigaChat. Current GigaChat reaches 98.4% of this simple compute-normalized reference, compared with 88.9% of raw Qwen throughput.
+This corresponds to 1.35 s TTFT at 1024 tokens. Effective active-linear compute rates are 5.11 TFLOP/s for Splash Qwen4 and 4.66 TFLOP/s for current GigaChat. Current GigaChat reaches 91.2% of this compute-normalized reference, compared with 90.0% of raw Splash throughput.
 
-Expert reuse differs substantially at 1K:
+Expert reuse differs at 1K:
 
 ```text
-Qwen average rows/expert = 1024 × 8 / 128 = 64.0
+Qwen4 average rows/expert = 1024 × 8 / 256 = 32.0
 GigaChat average rows/expert = 1024 × 8 / 192 = 42.67
 ```
 
-Qwen offers 50% more average rows per routed-expert weight tile. This can improve weight reuse and tile utilization, but actual routing is nonuniform.
+GigaChat offers one-third more average rows per routed-expert weight tile, although actual routing is nonuniform. Qwen4's selected routed experts account for 2.013266 GFLOP/token, versus 2.93 for GigaChat; both also evaluate a shared expert. Qwen4's 30 GDN and ten full-attention layers are not interchangeable with GigaChat's 24 GDN and eight MLA/DSA layers.
 
-The expert arithmetic itself does not favor GigaChat. Qwen's routed experts account for about 3.62 GFLOP/token, versus 2.93 for GigaChat. Qwen also has no shared expert. GigaChat's 24 recurrent GDN layers and eight MLA/DSA layers are not interchangeable with Qwen's 48 GQA layers.
+One explicit padding sensitivity illustrates the remaining scheduling uncertainty. If GigaChat's average 42.67-row range is padded to 48 rows, routed work rises 12.5%. Routed experts are 43.5% of GigaChat's active-linear work, so dividing the equal-compute result by that additional work gives **720.5 tok/s** and **1.42 s TTFT**. No causal-attention allowance is carried over from the old dense-attention comparison: both current architectures are hybrids, and their score/value work is shape-dependent.
 
-Two sensitivity scenarios:
-
-1. If GigaChat's average 42.67-row range is padded to 48 rows, routed work rises 12.5%. Since routed experts are 43.5% of active-linear work, the normalized result becomes approximately **668.0 tok/s** and **1.53 s TTFT**.
-2. Adding causal attention-score/value estimates moves the equal-compute result to approximately **734–742 tok/s**. GDN recurrence, elementwise work, dispatch, and kernel efficiency remain uncounted.
-
-A defensible planning band is therefore **about 670–740 prefill tok/s at 1K**, or **1.38–1.53 s TTFT**. The simplest single-number compute normalization is approximately **704 tok/s**, labelled approximate. The refreshed 692.8 tok/s measurement is within that planning band; reaching the 740 tok/s upper end requires about 6.8% more throughput, versus about 12.4% for raw 779.2 parity.
+The resulting planning band is **about 720–760 prefill tok/s at 1K**, or **1.35–1.42 s TTFT**. The simplest single-number normalization is **759.7 tok/s**. Current 692.8 tok/s is below this band; reaching its lower/upper ends requires about 4.0%/9.7% more throughput, versus 11.1% for raw Splash parity.
 
 ### Required validation
 
-- Pin the exact Qwen checkpoint and oMLX/native revisions.
-- Run both locally with identical prompt IDs and context lengths.
-- Use identical output lengths, warmup policy, cache state, and synchronization.
-- Measure actual expert-row histograms, cache/state traffic, and per-phase GPU time.
-- Keep raw public parity separate from architecture-normalized planning estimates.
+- Retain the exact Qwen4 checkpoint and engine revisions above.
+- Keep oQ4e ordinary decode and Q8 Splash DFlash2 results in separate comparison rows.
+- Use identical prompt IDs, output lengths, warmup policy, cache state, and synchronization for any refreshed local campaign.
+- Measure actual expert-row histograms, cache/state traffic, and per-phase GPU time before refining the scenarios.
+- Keep raw throughput separate from architecture-normalized planning estimates.
 
 
 ## Final-stage parallel-prompt benchmark

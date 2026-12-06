@@ -91,7 +91,7 @@ For a fixed 64-token comparison, disable EOS with `--eos-token-id 4294967295`. T
 
 ## Performance work
 
-The ordinary decode parity target is at least 54.0 tok/s on the M4 Pro/64 GB, with the additional prefill/context targets in `docs/PLAN.md`. Raw Qwen parity is a stretch goal, not an architecture-adjusted requirement. The size-aware planning scenarios are about 46–48 decode tok/s and 670–740 prefill tok/s at 1K; use the formulas and assumptions in `docs/RESEARCH.md`. Raw parity is not currently achieved.
+The local ordinary Qwen4 reference is 42.4 decode tok/s with MLX-VLM oQ4e on the M4 Pro/64 GB; retain Gigapepyaka's lead and exceed applerum's 45.0 tok/s, with additional prefill/context targets in `docs/PLAN.md`. Raw Splash Q8 prefill parity is a stretch goal, not an architecture-adjusted requirement. The size-aware scenarios are 34.0 ordinary decode tok/s and about 720–760 prefill tok/s at 1K; use the tensor accounting and assumptions in `docs/RESEARCH.md`. Splash's 133.8 tok/s DFlash2 result is not an ordinary-decode baseline. Raw Splash 1K/2K prefill parity is not currently achieved.
 
 Do not optimize from cold, contested, or single-run measurements. Use identical prompt IDs and fixed output lengths, several warmups, repeated interleaved A/B or ABBA order, and quiet-system conditions. Record model hashes, native revisions, hardware, OS, power, thermal/load state, cache mode, chunk size, and speculation settings. Separate model initialization, first-touch/JIT, prefill, and decode. Exclude tokenization/network only when both sides exclude them.
 
