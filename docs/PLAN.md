@@ -162,7 +162,7 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 - Freeze model revision, config, and weight hashes.
 - Produce official-reference fixtures for GatedNorm, clipped SwiGLU, router, DeltaNet, MLA, RoPE, DSA, soft cap, and NextN.
 - Separate BF16 architectural parity from Q8 quantization drift.
-- Capture Metal traces separating GPU execution, host graph construction, dispatch gaps, synchronization, and copies. `GIGA_PROFILE_PREFILL=1` provides opt-in per-phase evaluation timing for attribution; its forced synchronization is not production throughput.
+- Capture Metal traces separating GPU execution, host graph construction, dispatch gaps, synchronization, and copies. `GIGA_PROFILE_PREFILL=1` provides opt-in per-phase evaluation timing for attribution; its forced synchronization is not production throughput. `GIGA_PROFILE_RESOURCES=1` adds per-generation macOS page-fault/page-in/context-switch counters without including model loading.
 - Microbenchmark actual Q8 shapes for M=1/2/4/8 and prefill chunks; compare dense Q8, grouped QMM, sorted routing, and gate/up packing.
 - Establish clean real-prompt baselines at 32/128/512/1024/2048/4096 tokens with at least 256 generated tokens. Deterministic 2048 one-token prefill/TTFT/hash/memory coverage is now present, but the 256-output baseline remains open.
 - Exit: per-layer time/memory budget and a demonstrated backend path capable of approaching the required bandwidth.
