@@ -1645,6 +1645,14 @@ All 27 measured answers matched ordinary mode for 256/256 IDs. The report also f
 
 The matching DFlash2 artifact came from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`, only `dflash_draft/config.json` and `dflash_draft/model.safetensors`. The model's SHA-256 is `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`, exactly matching the Q8 package's existing `sha256.json` manifest. Legacy Python and current Rust DFlash2 both returned `Столица России — Москва.`; the current Rust fixed-64 result and controlled performance comparison are documented above.
 
+## Batched grouped-weight evaluation diagnostic
+
+`GIGA_BATCH_WEIGHT_EVAL=on` defers per-projection grouped-stack evaluation during MoE construction and evaluates all grouped arrays once after constructing the model. Positive integer values instead select a bounded number of layers per evaluation. Unset/off preserves the default. The implementation collects every gate/up/down Q8 weight, scale, and bias, including optional packed decode storage, before returning the model.
+
+Two cold fixed64 ABBA rounds favor all-at-once evaluation in every paired process. Control/batched means are **6.55/6.00 s model load**, **2.34/1.68 s TTFT**, **45.8/45.9 decode tok/s**, and **17.2/21.0 round-trip output tok/s**. Load-plus-TTFT falls from 8.89 to 7.67 s. Every output retains the golden hash. This exceeds applerum's latest 17.8 tok/s only as an opt-in candidate, not as a default performance claim.
+
+Warm 2048 blocks promotion. Two ABBA rounds pool to **699.0/697.8 mean/median tok/s** for stock and **661.0/673.9 tok/s** for batched, with TTFT means of 2.93/3.12 s and a retained 444.2 tok/s candidate outlier. Peak memory is 39.62 GiB in both arms. Bounded 4/8/16-layer screens also regress warm throughput to 634.5/665.9/692.2 tok/s from a 705.6 control and do not consistently improve cold 19-token TTFT. The path therefore remains explicitly opt-in, with no default or core-table change. Raw reports are `target/batch-weight-eval-83dd64f/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

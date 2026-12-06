@@ -500,6 +500,19 @@ impl GigaChat4 {
         } else {
             None
         };
+        let weight_eval_layers = crate::moe::batch_weight_eval_layers();
+        if weight_eval_layers != 0 {
+            for layer_group in layers.chunks(weight_eval_layers) {
+                let grouped = layer_group
+                    .iter()
+                    .flat_map(|layer| match &layer.feedforward {
+                        FeedForward::Dense(_) => Vec::new(),
+                        FeedForward::MoE(moe) => moe.grouped_arrays(),
+                    })
+                    .collect::<Vec<_>>();
+                transforms::eval(grouped.iter())?;
+            }
+        }
         Ok(Self {
             package,
             embeddings,

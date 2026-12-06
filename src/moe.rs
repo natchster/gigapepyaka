@@ -326,6 +326,21 @@ pub enum MoeBackend {
     GatherQmm,
 }
 
+pub(crate) fn batch_weight_eval_layers() -> usize {
+    static LAYERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LAYERS.get_or_init(
+        || match std::env::var("GIGA_BATCH_WEIGHT_EVAL").as_deref() {
+            Ok("on") => usize::MAX,
+            Ok("off") | Err(_) => 0,
+            Ok(value) => value.parse().unwrap_or(0),
+        },
+    )
+}
+
+pub(crate) fn batch_weight_eval_enabled() -> bool {
+    batch_weight_eval_layers() != 0
+}
+
 #[derive(Debug, Clone)]
 struct GroupedLinear {
     weight: Array,
@@ -365,8 +380,18 @@ impl GroupedLinear {
             scales: ops::stack(scales, 0)?,
             biases: ops::stack(biases, 0)?,
         };
-        transforms::eval([&grouped.weight, &grouped.scales, &grouped.biases])?;
+        if !batch_weight_eval_enabled() {
+            transforms::eval([&grouped.weight, &grouped.scales, &grouped.biases])?;
+        }
         Ok(grouped)
+    }
+
+    fn arrays(&self) -> [Array; 3] {
+        [
+            self.weight.clone(),
+            self.scales.clone(),
+            self.biases.clone(),
+        ]
     }
 
     fn pack_gate_up(experts: &[Mlp]) -> Result<(Self, Self, Self)> {
@@ -386,7 +411,9 @@ impl GroupedLinear {
             scales: ops::concatenate(&[&gate.scales, &up.scales], 1)?,
             biases: ops::concatenate(&[&gate.biases, &up.biases], 1)?,
         };
-        transforms::eval([&packed.weight, &packed.scales, &packed.biases])?;
+        if !batch_weight_eval_enabled() {
+            transforms::eval([&packed.weight, &packed.scales, &packed.biases])?;
+        }
         let view = |array: &Array, range: std::ops::Range<i32>| array.try_index((.., range, ..));
         let gate = Self {
             weight: view(&packed.weight, 0..outputs)?,
@@ -2050,6 +2077,22 @@ impl GroupedExperts {
         })
     }
 
+    fn arrays(&self) -> Vec<Array> {
+        let mut arrays = Vec::new();
+        for projection in [
+            Some(&self.gate_proj),
+            Some(&self.up_proj),
+            self.gate_up_proj.as_ref(),
+            Some(&self.down_proj),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            arrays.extend(projection.arrays());
+        }
+        arrays
+    }
+
     fn gather_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
         let input = x.reshape(&[1, 1, x.size() as i32])?;
         let (gate, up) = if let Some(gate_up_proj) = &self.gate_up_proj {
@@ -2421,6 +2464,13 @@ impl RoutedExperts {
         }
     }
 
+    fn grouped_arrays(&self) -> Vec<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Vec::new(),
+            ExpertStorage::Grouped(experts) => experts.arrays(),
+        }
+    }
+
     fn forward_selected(&self, x: &Array, host_ids: &[i32]) -> Result<Array> {
         match &self.storage {
             ExpertStorage::Separate(experts) => {
@@ -2597,6 +2647,10 @@ impl Moe {
             backend: MoeBackend::GatherQmm,
             prefill_warm: Cell::new(false),
         })
+    }
+
+    pub(crate) fn grouped_arrays(&self) -> Vec<Array> {
+        self.experts.grouped_arrays()
     }
 
     /// Executes one `[hidden]` token with the configured expert dispatch path.
