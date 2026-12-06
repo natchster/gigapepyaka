@@ -48,7 +48,7 @@ Port requirements:
 
 Chunking changes reduction order and must not be assumed bitwise-identical.
 
-The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination bring current values to 646.0/656.9/624.2. Adding stock sorted-RHS experts at single-chunk 1024 then reaches 656.9 tok/s with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
+The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination bring current values to 701.7/698.4/652.7. Adding stock sorted-RHS experts at single-chunk 1024 then reaches 656.9 tok/s with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
 
 The C=8 prologue can also reuse the existing fused Q/K/decay/beta Metal kernel by returning log-decay before exponentiation. Focused inputs and recurrent state/output match bitwise. Repeated warm and cold qualification promotes it only for a single 512-token prompt, reaching **633.8 warm tok/s** with neutral cold behavior. The 1024 campaign gains only 0.3% and has a round-level regression; 2048 regresses in screening, so both retain separate preparation.
 
@@ -340,9 +340,9 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 | Tokens | Previous Python | Applerum MLX-LM | Gigapepyaka |
 |---:|---:|---:|---:|
 | 128 | 27.0 | 422.6 | 450.7 |
-| 512 | 23.3 | 675.1 | 646.0 |
-| 1024 | 7.4 | 676.9 | 656.9 |
-| 2048 | — | 704.0 | 624.2 |
+| 512 | 23.3 | 675.1 | 701.7 |
+| 1024 | 7.4 | 676.9 | 698.4 |
+| 2048 | — | 704.0 | 652.7 |
 
 Two fresh campaigns pool to warm TTFT means of 0.30/0.76/1.51/2.91 s. Its ranges are tight in this campaign: 0.30–0.30/0.76–0.76/1.48–1.52/2.85–2.95 s. This establishes a significant remaining prefill gap and a better current mainstream baseline than the original Python implementation.
 
@@ -369,6 +369,8 @@ A later C=8 plus stock-RHS campaign supersedes the single-chunk 1K restriction: 
 The prefill-only BF16 `kv_b_proj` experiment dequantizes once at load, splits the weights into per-head key/value matrices, and avoids requantization. Focused dense-layout tests match the composed rows within the existing BF16 tolerance, and real seven-token acceptance passes, but fixed64 changes to `e983295dec9e5efa84336717df93596b829c06646a3efcb6069f971b984129d7`. It therefore remains `GIGA_MLA_KV_B=bf16` diagnostic-only with no timing claim. Applerum's absorbed decode cache representation is a separate, untested redesign.
 
 The C=8 plus stock-RHS combination removes the single-chunk 1K cold blocker and becomes the default at 656.9 warm tok/s. Forcing expert-offset down on stock sorted RHS improves warm 512 from 634.6 to 644.9 tok/s in both rounds, but cold regresses from 137.8 to 133.7 tok/s in both rounds. Per-layer first-chunk state now selects stock down for cold 512 and offset down for warm 512, preserving the warm win without accepting the cold regression. Forcing remains available for diagnostics; 1024/2048 regress in screening and do not use this warm dispatch.
+
+The follow-up `GIGA_MOE_Q8_OFFSETS=all` arm applies the same exact stock-derived offset scheduler to gate/up as well as down on sorted-RHS inputs. Two clean ABBA rounds improve 512/1024/2048 to **701.7/698.4/652.7 tok/s** from 645.5/660.6/611.9. This exceeds applerum at 512/1024 and leaves only its 2048 warm advantage. Warm 512/1024 chunks now select offset-all automatically; cold retains the prior path, and forcing remains available for diagnostics.
 
 Retesting compiled chunk routing on the C=8/stock-RHS default gives 627.1/660.0/598.2 tok/s at 512/1024/2048. The old 1K tails do not recur, but the 1K gain is only 0.5% and 2K regresses; it remains unpromoted and does not close the applerum gap.
 

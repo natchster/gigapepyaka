@@ -1917,6 +1917,15 @@ fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
     offset_down_enabled(rows) || (warm_prefill && rows == 4096)
 }
 
+fn offset_all_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("all"))
+}
+
+fn stock_offset_all_enabled(tokens: i32, warm_prefill: bool) -> bool {
+    offset_all_enabled() || (warm_prefill && matches!(tokens, 512 | 1024))
+}
+
 fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
     let rows = ids.shape()[0];
     let kernel = MetalKernel::new(
@@ -2178,17 +2187,23 @@ impl GroupedExperts {
                     Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
                     None if gather_rhs && sorted => {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
-                        let (gate, up) = if stock_rhs {
-                            (
-                                self.gate_proj.gather_mlx(&gathered, &ids, None, true)?,
-                                self.up_proj.gather_mlx(&gathered, &ids, None, true)?,
-                            )
-                        } else {
-                            (
-                                self.gate_proj.gather(&gathered, &ids, None, true)?,
-                                self.up_proj.gather(&gathered, &ids, None, true)?,
-                            )
-                        };
+                        let (gate, up) =
+                            if stock_rhs && stock_offset_all_enabled(tokens, warm_prefill) {
+                                (
+                                    self.gate_proj.gather_offset_down(&gathered, &ids)?,
+                                    self.up_proj.gather_offset_down(&gathered, &ids)?,
+                                )
+                            } else if stock_rhs {
+                                (
+                                    self.gate_proj.gather_mlx(&gathered, &ids, None, true)?,
+                                    self.up_proj.gather_mlx(&gathered, &ids, None, true)?,
+                                )
+                            } else {
+                                (
+                                    self.gate_proj.gather(&gathered, &ids, None, true)?,
+                                    self.up_proj.gather(&gathered, &ids, None, true)?,
+                                )
+                            };
                         (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?)
                     }
                     None => (
@@ -2204,7 +2219,10 @@ impl GroupedExperts {
             }
         };
         let hidden = hidden.reshape(&[slots, 1, -1])?;
-        let output = if stock_rhs && stock_offset_down_enabled(ids.shape()[0], warm_prefill) {
+        let output = if stock_rhs
+            && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
+                || stock_offset_all_enabled(tokens, warm_prefill))
+        {
             self.down_proj.gather_offset_down(&hidden, &ids)?
         } else if stock_rhs {
             self.down_proj.gather_mlx(&hidden, &ids, None, true)?
@@ -3958,6 +3976,11 @@ mod tests {
         assert!(stock_offset_down_enabled(4096, true));
         assert!(!stock_offset_down_enabled(4095, true));
         assert!(!stock_offset_down_enabled(8192, true));
+        assert!(!stock_offset_all_enabled(512, false));
+        assert!(stock_offset_all_enabled(512, true));
+        assert!(stock_offset_all_enabled(1024, true));
+        assert!(!stock_offset_all_enabled(1024, false));
+        assert!(!stock_offset_all_enabled(2048, true));
     }
 
     #[test]

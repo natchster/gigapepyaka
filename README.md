@@ -87,7 +87,7 @@ Measured on the reference M4 Pro/64 GB with local Q8 checkpoints. Reported rates
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 422.6 | **675.1** | **676.9** | **704.0** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | 646.0 | 656.9 | 624.2 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | **701.7** | **698.4** | 652.7 |
 | [Qwen4-35B-A3B Q8](https://huggingface.co/mlx-community/Qwen4-35B-A3B-8bit/tree/b53e4e4ca4baad8b669c019e3d84f5235bbc3f91) | MLX-VLM, memory-limited | — | — | — | — |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 352.8 | 656.6 | **769.6** | **1011.9** |
 
@@ -96,7 +96,7 @@ Measured on the reference M4 Pro/64 GB with local Q8 checkpoints. Reported rates
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | **0.76** | **1.51** | **2.91** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | 0.79 | 1.56 | 3.28 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | 1.47 | 3.14 |
 | Qwen4-35B-A3B Q8 | MLX-VLM, memory-limited | — | — | — | — |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 | 0.78 | **1.33** | **2.02** |
 
@@ -174,6 +174,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum: it currently leads at 128-token prefill and warm fixed64 decode/round trip, but trails applerum's warm 512/1024/2048 prefill. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw public Qwen parity remains a stretch goal. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished.
+Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum: it currently leads at 128/512/1024-token prefill and warm fixed64 decode/round trip, but trails applerum's warm 2048 prefill. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw public Qwen parity remains a stretch goal. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.

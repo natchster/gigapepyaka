@@ -20,9 +20,9 @@ Current implementation uses vectorized BK=64, per-expert static 32/48/64-row gro
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
-| 512 | 0.79 | 646.0 | 0.79 | 4.90 | 104.5 | 4.90 |
-| 1024 | 1.56 | 656.9 | 1.55 | 4.56 | 224.5 | 4.56 |
-| 2048 | 3.28 | 624.2 | 3.29 | 5.57 | 367.5 | 5.57 |
+| 512 | 0.73 | 701.7 | 0.73 | 4.90 | 104.5 | 4.90 |
+| 1024 | 1.47 | 698.4 | 1.46 | 4.56 | 224.5 | 4.56 |
+| 2048 | 3.14 | 652.7 | 3.13 | 5.57 | 367.5 | 5.57 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -270,6 +270,16 @@ Default stock sorted RHS therefore covers exact 512 and 1024-token chunks only w
 `GIGA_MOE_Q8_OFFSETS=down` can now apply the exact-tested expert-offset BM16 kernel to down projection even when stock sorted-RHS gate/up are selected at higher occupancy. Gate/up, routing, and other defaults are unchanged. Five-warmup screens retain every output hash and measure 644.9/646.8/594.4 tok/s at 512/1024/2048, versus 633.8/656.9/624.2 for stock down. Only 512 improves.
 
 Two seven-warmup/five-sample ABBA rounds at 512 both reproduce **644.9 versus 634.6 tok/s**, with tight 644.3–645.8 and 631.9–635.6 ranges. However, cold candidate means regress from 137.8 to **133.7 tok/s**, and both cold rounds regress (139.9/136.7 and 135.7/130.7 for control/candidate). TTFT means are 3.72/3.83 s. All hashes match. The final dispatch uses offset down only after each MoE layer has successfully completed an earlier chunk: warm 512 uses offset down, while the first/cold 512 execution retains stock down. This deterministic per-layer phase split preserves outputs and avoids the measured cold regression. `GIGA_MOE_Q8_OFFSETS=stock` forces stock down; `down` still forces offset execution for diagnostics. Raw reports are `target/applerum-parity/stock-offset-down-*.json`.
+
+The separate `GIGA_MOE_Q8_OFFSETS=all` arm applies the same exact-tested expert-offset kernel to gate/up as well as down on stock sorted-RHS inputs. Its first seven-warmup screen gives **702.2/700.2 tok/s at 512/1024**, exceeding applerum's 675.1/676.9, with matching hashes. At 2048 it is approximately neutral at 622.9 versus 624.2 tok/s. Two seven-warmup/five-sample ABBA rounds then favor offset-all at every size and in every process pair:
+
+| Tokens | Current-path warm tok/s | Offset-all warm tok/s | Gain |
+|---:|---:|---:|---:|
+| 512 | 645.5 | **701.7** | 8.7% |
+| 1024 | 660.6 | **698.4** | 5.7% |
+| 2048 | 611.9 | **652.7** | 6.7% |
+
+Warm TTFT means are 0.73/1.47/3.14 s, versus 0.79/1.55/3.35 s. All hashes match. Offset-all is now automatic in warm 512/1024 chunks, including warm 2048's two chunks; first/cold execution retains the previous paths. `GIGA_MOE_Q8_OFFSETS=all` forces the kernel and `stock` forces stock scheduling. Final automatic confirmations preserve every hash and reproduce 701.7/699.9/649.0 warm tok/s. Raw reports are `target/applerum-parity/offset-all-*.json`.
 
 ## Split-BF16 `kv_b_proj` numerical rejection
 
@@ -1129,7 +1139,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 646.0 | 656.9 | 624.2 |
+| This version warm prefill tok/s | 450.7 | 701.7 | 698.4 | 652.7 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 Q8 MLX-VLM prefill tok/s | — | — | — | — |
 | Qwen4 Q8 Splash prefill tok/s | 352.8 | 656.6 | 769.6 | 1011.9 |
@@ -1148,7 +1158,7 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.79 / 1.56 / 3.28 | 4.61 / 4.90 / 4.56 / 5.57 | 27.8 / 104.5 / 224.5 / 367.5 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.47 / 3.14 | 4.61 / 4.90 / 4.56 / 5.57 | 27.8 / 104.5 / 224.5 / 367.5 |
 | Qwen4-35B-A3B Q8 | MLX-VLM, memory-limited | — | — | — |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 
