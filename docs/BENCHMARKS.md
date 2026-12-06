@@ -904,6 +904,10 @@ Four fresh unchanged-current processes used applerum's exact two warmups and fiv
 
 A temporary `GIGA_WIRED_GIB=40` setting called MLX's process-local `set_wired_limit` before model loading, without changing global `sysctl`. Its three-sample screen reached 722.4 tok/s with exact hashes. Full ABBA default process means were 656.2/697.2 tok/s and wired means were 668.1/689.4 tok/s, pooling to **676.7 versus 678.8 tok/s**. One pair improved and the other regressed, and the candidate remained below applerum's 704.0 tok/s. This is a neutral result, not evidence that wired residency fixes mid-run episodes. The opt-in and all source changes were reverted. Raw reports are `target/applerum-parity/wired40-2048-*.json`.
 
+### Router-weight precast rejection
+
+A temporary `GIGA_ROUTER_PRECAST=on` path converted each MoE router's BF16 weights and correction bias to FP32 once per layer instead of rebuilding those conversions in warm routing calls. The 192-expert extreme-routing test passed, and every real 2048 hash matched. The initial screen averaged 606.6 tok/s with a retained 483.3 tok/s sample; a separate seven-warmup process averaged **660.7 tok/s** over five samples. There is no repeatable gain or basis for an ABBA campaign, so the source change was reverted. Raw reports are `target/applerum-parity/router-precast-2048-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
