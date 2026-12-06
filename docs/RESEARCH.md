@@ -96,6 +96,8 @@ Preserve materialization/FMA order, accumulation dtype, and BF16 rounding points
 
 Replace the token-slice/stack loop with one depthwise causal-convolution kernel over `[tokens,channels]`. Each output reads at most three history values and three earlier in-chunk values. A small epilogue writes the final three history rows. This removes the 64 MiB logical window tensor at 1K per GDN layer.
 
+Applerum instead calls stock MLX `nn.Conv1d`. A pinned `ops::conv1d` probe with equivalent depthwise shapes is numerically rejected: at real-width length 1, channel 0, it produces 29.25 versus the required 29.375 after SiLU, with many other BF16 differences. No real-model timing was run. Stock convolution cannot replace the current BF16 per-tap accumulation under the exact-output contract.
+
 ### QKVZ row layout
 
 A load-time `in_proj_qkvz` row permutation was first tested with an incorrect per-head-Q/K/V layout, which changed the real hash; the synthetic fixture initially shared that wrong assumption. Correcting it to global Q heads, global K heads, global V heads, then Z, with `D*R`-wide V heads, makes synthetic mixed/Z/BA outputs bitwise and restores every real 2048 hash. Performance still fails: corrected mixed and mixed+direct average 620.9/616.2 tok/s against a clean closing control of 685.0 tok/s, and mixed-only peak memory rises from 39.62 to 40.36 GiB because original and reordered weights coexist. Both variants were removed. Do not cite the earlier hash change as an inherent row-reordering limitation; the controlling rejection is now measured performance. Raw evidence is in `docs/BENCHMARKS.md`.

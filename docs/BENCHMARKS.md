@@ -423,6 +423,12 @@ The follow-up corrected the ordering to global Q heads, global K heads, global V
 
 The opening control retains severe 411.2 tok/s and 4.98 s outliers; mixed-direct retains 398.5 tok/s and 5.14 s outliers. The clean closing control is faster than both candidates, so neither merits an ABBA campaign. Retaining original and reordered weights also raises mixed-only peak memory. Correctness no longer blocks the corrected layout, but performance does; all repack source changes were removed. Raw reports are `target/mixed-global-442a766/*.json`.
 
+### Stock MLX depthwise-convolution numerical rejection
+
+Applerum calls MLX `nn.Conv1d` directly, whereas the current long-prompt fallback explicitly stacks four-row windows, multiplies, and sums with BF16 accumulation. A temporary `GIGA_GDN_CONV=mlx` path used the pinned Rust `ops::conv1d` with `[1,tokens+3,channels]` input, `[channels,4,1]` weights, unit stride/dilation, zero padding, and `groups=channels`, followed by the existing stabilized SiLU and history view.
+
+The real-width diverse-BF16 probe rejects it before any real-model timing: at length 1, channel 0, stock convolution/SiLU produces **29.25** versus the required direct/legacy result **29.375**, with many other BF16 differences. This is an accumulation/rounding incompatibility, not a performance rejection. No hash-changing real run or ABBA campaign was attempted, and all candidate source changes were removed. Applerum's use of stock convolution therefore does not provide an exact-output default for this engine.
+
 ### Mapped-QKVZ direct convolution diagnostic
 
 `GIGA_GDN_CONV=mapped` retains the original QKVZ projection and Z view, but a custom Metal kernel reads global-Q/global-K/global-V channels directly from each token's per-head QKVZ storage. This avoids materializing the mixed Q/K/V concatenation. V channels use the wider value-head width, not the Q/K head width. The focused test covers lengths 1/2/3/4/5/7/8/9/17 at the real 8192-channel shape with diverse BF16 inputs and nonzero history; output and next history match the existing direct kernel bitwise. The real 2048 run retains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`, and a cold fixed64 correctness run retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
