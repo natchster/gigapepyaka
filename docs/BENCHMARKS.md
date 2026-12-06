@@ -527,6 +527,10 @@ The related command-buffer commit limit was screened without source changes at 1
 
 Round 0 favors the candidate and exceeds applerum, but later rounds reverse and the third candidate process has a severe tail. All outliers are retained; neither pooled mean nor median supports promotion. No environment setting or default changed. Raw reports are `target/cmd-limit-1098861/`.
 
+### Command-buffer operation-limit rejection
+
+`MLX_MAX_OPS_PER_BUFFER` defaults to 40 on this M4 Pro. Five-warmup/five-sample 2048 screens at 80 and 160 operations produce **652.5/660.3** and **607.6/671.3 mean/median tok/s**, versus **691.8/706.7** for the default. TTFT means are 3.14/3.49/2.97 s for 80/160/default. The 160 arm retains a 423.3 tok/s outlier; every hash matches. Both candidates regress, so no ABBA campaign or environment change follows. Raw reports are `target/ops-limit-1f45145/`.
+
 ### Compiled GDN output-norm rejection
 
 A temporary `GIGA_GDN_OUTNORM=compiled` prototype placed the existing BF16→FP32 cast, RMS norm, FP32 sigmoid, multiplication order, and BF16 output cast into a compiled prefill graph. Initial shapeless/fixed-shape versions failed in wrapper reshapes. Moving all reshapes outside the compiled region allowed execution, but the real-width 19-token output failed the graph's bitwise equality check. Compilation therefore does not preserve the required numerics; no real-model benchmark was run and all source changes were removed. No performance claim or default change follows.
