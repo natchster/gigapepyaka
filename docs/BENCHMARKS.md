@@ -441,6 +441,23 @@ A temporary `GIGA_GDN_CONV=strided` path replaced per-token slicing/stacking wit
 
 Five warmups/five samples produce **677.8/681.5 mean/median tok/s** and 3.02 s mean TTFT, versus **707.3/708.2 tok/s** and 2.90 s for the stacked control. Peak memory is 39.62 GiB in both arms. Host slice elimination does not compensate for slower strided reduction; no ABBA campaign or promotion follows, and the source change was removed. Raw reports are `target/strided-convolution-dfa897a/`.
 
+### Compiled shifted-slice convolution diagnostic
+
+`GIGA_GDN_CONV=shifted` replaces the window stack/reduction with four shifted `[tokens,channels]` views and a fixed-shape compiled BF16 multiply/add chain in the established sequential order. SiLU and the history view remain outside the compiled region. Focused real-width cases at 1/2/3/4/7/8/9/17 tokens match legacy output/history bitwise; real 2048 and fixed64 hashes match. The forced-mode GDN suite passes.
+
+The initial screen reached **719.6 tok/s** versus a clean 705.7 control, with unchanged 39.62 GiB peak. Three seven-warmup/five-sample ABBA rounds retain all tails:
+
+| 2048 warm metric | Legacy stack/reduce | Shifted compiled |
+|---|---:|---:|
+| Round-0 process means, tok/s | 612.3 / 694.7 | 689.4 / 697.9 |
+| Round-1 process means, tok/s | 701.0 / 635.3 | 631.8 / 727.8 |
+| Round-2 process means, tok/s | 679.1 / 689.3 | 599.9 / 689.0 |
+| Pooled mean/median, tok/s | 668.6 / 694.5 | 672.6 / 692.9 |
+| Mean TTFT, s | 3.14 | 3.11 |
+| Throughput range, tok/s | 343.0–715.5 | 405.8–737.5 |
+
+The candidate has a small pooled mean gain but a median regression and candidate tails in two rounds. A shifted + 10 MB command-buffer-limit screen also regresses to **615.0 tok/s** from a clean 712.0 control. Neither variant is promoted; shifted remains an opt-in diagnostic and defaults/core tables are unchanged. Raw reports are `target/shifted-convolution-e90731c/`.
+
 ### Stock MLX depthwise-convolution numerical rejection
 
 Applerum calls MLX `nn.Conv1d` directly, whereas the current long-prompt fallback explicitly stacks four-row windows, multiplies, and sums with BF16 accumulation. A temporary `GIGA_GDN_CONV=mlx` path used the pinned Rust `ops::conv1d` with `[1,tokens+3,channels]` input, `[channels,4,1]` weights, unit stride/dilation, zero padding, and `groups=channels`, followed by the existing stabilized SiLU and history view.

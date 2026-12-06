@@ -666,6 +666,11 @@ fn legacy_convolution_enabled() -> bool {
     *LEGACY.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("legacy"))
 }
 
+fn shifted_convolution_enabled() -> bool {
+    static SHIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHIFTED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("shifted"))
+}
+
 fn mapped_convolution_enabled() -> bool {
     static MAPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MAPPED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("mapped"))
@@ -710,6 +715,9 @@ fn convolution_chunk(
     mixed: &Array,
     conv1d_weight: &Array,
 ) -> Result<(Array, Array)> {
+    if shifted_convolution_enabled() {
+        return shifted_convolution_chunk(history, mixed, conv1d_weight);
+    }
     let tokens = mixed.shape()[0];
     let mixed_size = mixed.shape()[1];
     let buffer = ops::concatenate(&[history, mixed], 0)?;
@@ -789,6 +797,57 @@ history_out[2 * channels + channel] = mixed[channel];
     let history = outputs.remove(1);
     let conv = outputs.remove(0);
     Ok((conv, history))
+}
+
+fn shifted_convolution_chunk(
+    history: &Array,
+    mixed: &Array,
+    conv1d_weight: &Array,
+) -> Result<(Array, Array)> {
+    let tokens = mixed.shape()[0];
+    let channels = mixed.shape()[1];
+    let buffer = ops::concatenate(&[history, mixed], 0)?;
+    let taps = conv1d_weight
+        .reshape(&[channels, GDN_CONV_KERNEL_SIZE])?
+        .t();
+    let windows = (0..GDN_CONV_KERNEL_SIZE)
+        .map(|tap| buffer.try_index((tap..tap + tokens, ..)))
+        .collect::<Result<Vec<_>>>()?;
+    let conv = silu(&compiled_shifted_sum(&windows, &taps)?)?;
+    let history = buffer.try_index(tokens..)?;
+    Ok((conv, history))
+}
+
+fn compiled_shifted_sum(windows: &[Array], taps: &Array) -> Result<Array> {
+    thread_local! {
+        static COMPILED: std::cell::RefCell<
+            Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    let tap_values = (0..GDN_CONV_KERNEL_SIZE)
+        .map(|tap| taps.try_index(tap))
+        .collect::<Result<Vec<_>>>()?;
+    let args = windows
+        .iter()
+        .chain(tap_values.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let compiled = compiled.get_or_insert_with(|| {
+            Box::new(transforms::compile::compile(
+                |args: &[Array]| {
+                    let mut acc = args[0].multiply(&args[4])?;
+                    for tap in 1..4 {
+                        acc = acc.add(args[tap].multiply(&args[tap + 4])?)?;
+                    }
+                    Ok(vec![acc])
+                },
+                false,
+            ))
+        });
+        Ok(compiled(&args)?.remove(0))
+    })
 }
 
 fn direct_convolution_chunk(
@@ -2371,6 +2430,33 @@ mod tests {
                     .unwrap()
                     .iter()
                     .all(|value| value.is_finite())
+            );
+        }
+    }
+
+    #[test]
+    fn shifted_convolution_matches_legacy_bitwise_at_real_width() {
+        let channels = GatedDeltaNetShape::GIGACHAT4.mixed_size();
+        let history = bf16_array(&diverse_values(3 * channels as usize, 1), &[3, channels]);
+        let weights = bf16_array(&diverse_values(channels as usize * 4, 2), &[channels, 1, 4]);
+        for tokens in [1, 2, 3, 4, 7, 8, 9, 17] {
+            let mixed = bf16_array(
+                &diverse_values(tokens as usize * channels as usize, tokens as u64 + 3),
+                &[tokens, channels],
+            );
+            let (expected_conv, expected_history) =
+                convolution_chunk(&history, &mixed, &weights).unwrap();
+            let (actual_conv, actual_history) =
+                shifted_convolution_chunk(&history, &mixed, &weights).unwrap();
+            assert_eq!(
+                actual_conv.to_vec_exact::<bf16>().unwrap(),
+                expected_conv.to_vec_exact::<bf16>().unwrap(),
+                "convolution output for {tokens} tokens"
+            );
+            assert_eq!(
+                actual_history.to_vec_exact::<bf16>().unwrap(),
+                expected_history.to_vec_exact::<bf16>().unwrap(),
+                "history for {tokens} tokens"
             );
         }
     }
