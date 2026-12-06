@@ -23,7 +23,8 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/moe/metal.rs`: MoE Metal shader sources only; routing policy, operand layouts, launch geometry, and expert dispatch remain in `src/moe.rs`.
 - `src/engine.rs`: full 32-layer model, independent state, single/packed prefill, cold-only ordinary prefill→decode pipelining, single/compacted greedy generation, and opt-in per-phase prefill/first-two-step decode profiling.
 - `src/batch.rs`: bounded ordinary-greedy cohort sessions, stable request IDs, cancellation/EOS/limit removal, exact-output tests, and per-request timing.
-- `src/bench.rs`: repeated local round trips, isolated-serial/batched local cohorts, per-prompt output hashes, local JSON reports, and opt-in per-generation macOS resource counters; `run_http` delegates to the HTTP module.
+- `src/bench.rs`: repeated single-request local round trips, per-prompt output hashes, local JSON reports, and opt-in per-generation macOS resource counters; public local/HTTP entry points dispatch to focused modules.
+- `src/bench/local_parallel.rs`: deterministic local cohorts, isolated-serial/batched ABBA execution, exact per-request oracles, memory/timing aggregation, and parallel JSON reports.
 - `src/bench/http_benchmark.rs`: serial and concurrent real-HTTP benchmark execution, worker/client timing separation, cohort validation, output repeatability, summaries, and reports.
 - `src/bench/common.rs`: shared benchmark settings, validation, deterministic prompts, output hashing, rates, metric summaries, repeatability, and JSON persistence; public helpers are re-exported by `src/bench.rs`.
 - `src/bench/http.rs`: minimal blocking HTTP client, URL validation, response parsing, and chunked-body decoding for real-server benchmarks; it contains no model execution or report aggregation.
