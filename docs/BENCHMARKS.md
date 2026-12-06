@@ -492,6 +492,8 @@ The initial screen reached **682.3 tok/s** versus an outlier-heavy 596.2 control
 
 The pooled mean improves 2.3% and median is neutral, but paired directions reverse and both arms retain severe tails. This fails the repeatable paired-improvement rule. A composed shared-async + mapped-convolution screen reaches 682.1 tok/s versus a clean 693.9 control, with 38.95/39.62 GiB peak; it also regresses and receives no ABBA campaign. The path remains opt-in and defaults/core tables are unchanged. Raw reports are `target/shared-async-c3e7a84/`.
 
+Cold-512 ABBA also rejects the candidate: control/async round means are 159.2/144.3 and 160.2/159.9 tok/s, pooling to **159.7/152.1 tok/s**, with TTFT means of 3.21/3.38 s. Every hash matches, but cold throughput regresses. A thread-local persistent-stream revision was then tested to remove per-layer stream construction. Its warm 2048 mean/median is **629.0/691.6 tok/s**, versus a clean 705.3/705.8 control, with a retained 363.3 tok/s outlier. That revision was reverted; the original opt-in remains unchanged. Raw reports are `target/shared-async-cold512-e731676/` and `target/shared-stream-e731676/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
