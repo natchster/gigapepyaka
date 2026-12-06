@@ -335,6 +335,8 @@ The opt-in `GIGA_FINAL_MOE=last-row` path preserves every final-layer attention/
 
 A real 128-token test originally bounded pruned final-hidden drift to 0.0625 absolute; after the sorted-RHS default, the requalified combined bound is **0.125 absolute and 0.019 scaled by `1 + |expected|`**, with equal greedy logits selection and bitwise position/GDN/MLA state. The hidden row itself is **not bitwise-equal** because reducing M=128 to M=1 changes MLX kernel selection and reduction geometry. The Russian acceptance IDs remain `[9375,10383,2356,3712,783,21900,16]`; fixed64 retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`; deterministic 128 retains `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61`. These fixtures pass only the documented bounded-drift/output/state policy, not exact hidden equivalence.
 
+A later two-round cold fixed64 campaign tested pruning on the mapped-convolution/Metal-output-norm baseline. Full/pruned pooled round-trip output is **15.4/15.4 tok/s** at displayed precision, with a small unrounded candidate gain, but TTFT is 2.78/2.77 s with opposite round directions. Every golden hash matches. The inconsistent TTFT result and tiny round-trip difference do not justify promotion; pruning remains opt-in. Raw reports are `target/cold19-final-row-e35cfbd/`.
+
 Warm timing used two fresh-process ABBA rounds at 128 seed-zero tokens, one output token, EOS disabled, two warmups, five samples, and 20 measured samples per arm. All outliers are retained. Throughput means are arithmetic means of per-sample rates. Peak MLX memory is 37.52 GiB in both arms at displayed precision.
 
 | Arm | TTFT mean/median/range, s | Prefill mean/median/range, tok/s |
