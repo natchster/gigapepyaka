@@ -15,12 +15,12 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. All four rows were refreshed together at `55a032d` in a matched Gigapepyaka/applerum campaign: two ABBA rounds with five warmups and five samples per fresh process give ten warm measurements per engine/size, while two fresh processes per engine/size give cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports, conditions, harnesses, and exact summaries are under `target/full-gigachat-55a032d/`; the earlier campaigns below remain historical evidence.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. All four rows were refreshed together at `55a032d` in a matched Gigapepyaka/applerum campaign: two ABBA rounds with five warmups and five samples per fresh process give ten warm measurements per engine/size, while two fresh processes per engine/size give cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports, conditions, harnesses, and exact summaries are under `target/full-gigachat-55a032d/`; cold 512 was subsequently updated by the four-process offset-all campaign below, and the earlier campaigns remain historical evidence.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
 | 128 | 0.28 | 453.3 | 0.28 | 3.30 | 38.8 | 3.30 |
-| 512 | 0.73 | 700.3 | 0.73 | 3.83 | 134.7 | 3.83 |
+| 512 | 0.73 | 700.3 | 0.73 | 3.10 | 165.2 | 3.10 |
 | 1024 | 1.48 | 692.8 | 1.48 | 4.24 | 241.8 | 4.24 |
 | 2048 | 3.50 | 602.5 | 3.50 | 5.42 | 378.2 | 5.42 |
 
@@ -35,7 +35,7 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.44–1.52 s at 1K, and 2.90–4.87 s at 2K. Median TTFT is 0.28/0.73/1.48/3.27 s. Cold TTFT ranges are 3.23–3.37/3.48–4.18/4.20–4.27/5.39–5.44 s. Warm 2048 retains severe tails: its per-sample throughput range is 420.3–705.7 tok/s, versus a tight 673.6–699.5 tok/s applerum range. These tails are included in the 602.5 mean and prevent any sustained-parity claim. The earlier non-recurrence rounds remain historical and do not describe this refreshed distribution. All output hashes match across both engines and all warmups/samples.
+Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.44–1.52 s at 1K, and 2.90–4.87 s at 2K. Median TTFT is 0.28/0.73/1.48/3.27 s. Cold TTFT ranges are 3.23–3.37/2.98–3.22/4.20–4.27/5.39–5.44 s; the 512 range comes from the later offset-all campaign. Warm 2048 retains severe tails: its per-sample throughput range is 420.3–705.7 tok/s, versus a tight 673.6–699.5 tok/s applerum range. These tails are included in the 602.5 mean and prevent any sustained-parity claim. The earlier non-recurrence rounds remain historical and do not describe this refreshed distribution. All output hashes match across both engines and all warmups/samples.
 
 ## December 2026 128-token research controls
 
@@ -277,7 +277,9 @@ The separate `GIGA_MOE_Q8_OFFSETS=all` arm applies the same exact-tested expert-
 | 1024 | 660.6 | **698.4** | 5.7% |
 | 2048 | 611.9 | **652.7** | 6.7% |
 
-Warm TTFT means are 0.73/1.47/3.14 s, versus 0.79/1.55/3.35 s. All hashes match. Offset-all is now automatic in warm 512/1024 chunks, including warm 2048's two chunks; first/cold execution retains the previous paths. `GIGA_MOE_Q8_OFFSETS=all` forces the kernel and `stock` forces stock scheduling. Final automatic confirmations preserve every hash and reproduce 701.7/699.9/649.0 warm tok/s. Raw reports are `target/applerum-parity/offset-all-*.json`.
+Warm TTFT means are 0.73/1.47/3.14 s, versus 0.79/1.55/3.35 s. All hashes match. Final automatic confirmations preserve every hash and reproduce 701.7/699.9/649.0 warm tok/s. Raw reports are `target/applerum-parity/offset-all-*.json`.
+
+A later two-round cold-512 ABBA campaign at `141393f` tested the previously unqualified combined cold scheduler. Control/candidate round means are 160.8/165.2 and 160.1/165.3 tok/s, pooling to **160.5/165.3 tok/s**; mean TTFT is 3.19/3.10 s and peak memory is 37.59/37.60 GiB. Every output retains `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe`. This distinct result does not contradict the cold offset-down-only rejection: gate/up plus down improves both rounds. Offset-all is therefore automatic at 512 tokens in both cold and warm execution, and in warm 1024/2048 chunks; other cold sizes retain their previous paths. `GIGA_MOE_Q8_OFFSETS=all` forces the kernel and `stock` forces stock scheduling. Raw reports are `target/cold512-offset-all-141393f/`.
 
 ## Split-BF16 `kv_b_proj` numerical rejection
 

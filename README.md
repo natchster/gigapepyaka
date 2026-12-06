@@ -116,7 +116,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 31.6 | **182.2** | 166.8 | 303.1 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **38.8** | 134.7 | **241.8** | **378.2** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **38.8** | 165.2 | **241.8** | **378.2** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 79.5 | 202.6 | 307.5 | 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **135.3** | **342.0** | **515.3** | **1002.6** |
 
@@ -125,7 +125,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 4.05 | **2.81** | 6.23 | 6.76 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **3.30** | 3.83 | **4.24** | **5.42** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **3.30** | 3.10 | **4.24** | **5.42** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 1.70 | 2.53 | 3.33 | 5.00 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **0.95** | **1.50** | **1.99** | **2.04** |
 

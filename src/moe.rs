@@ -1923,7 +1923,7 @@ fn offset_all_enabled() -> bool {
 }
 
 fn stock_offset_all_enabled(tokens: i32, warm_prefill: bool) -> bool {
-    offset_all_enabled() || (warm_prefill && matches!(tokens, 512 | 1024 | 2048))
+    offset_all_enabled() || tokens == 512 || (warm_prefill && matches!(tokens, 1024 | 2048))
 }
 
 fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
@@ -4001,7 +4001,7 @@ mod tests {
         assert!(stock_offset_down_enabled(4096, true));
         assert!(!stock_offset_down_enabled(4095, true));
         assert!(!stock_offset_down_enabled(8192, true));
-        assert!(!stock_offset_all_enabled(512, false));
+        assert!(stock_offset_all_enabled(512, false));
         assert!(stock_offset_all_enabled(512, true));
         assert!(stock_offset_all_enabled(1024, true));
         assert!(!stock_offset_all_enabled(1024, false));
