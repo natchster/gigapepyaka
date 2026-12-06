@@ -27,6 +27,7 @@ pub const VOCAB_SIZE: u32 = 128_256;
 pub const DEFAULT_EOS_TOKEN_ID: u32 = 2;
 pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 1024;
 static PREFILL_PROFILE_RUN: AtomicU64 = AtomicU64::new(0);
+static DECODE_PROFILE_STEP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
@@ -549,8 +550,21 @@ impl GigaChat4 {
             .take_axis(&index, 0)?
             .reshape(&[HIDDEN_SIZE])?;
         let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
+        let profile = std::env::var_os("GIGA_PROFILE_DECODE").is_some()
+            && DECODE_PROFILE_STEP.fetch_add(1, Ordering::Relaxed) < 2;
         for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
-            x = layer.forward(&x, layer_state)?;
+            if profile {
+                let start = Instant::now();
+                x = layer.forward(&x, layer_state)?;
+                transforms::eval([&x])?;
+                eprintln!(
+                    "GIGA_DECODE_PROFILE layer={index} kind={:?} seconds={:.6}",
+                    attention_kind(index),
+                    start.elapsed().as_secs_f64()
+                );
+            } else {
+                x = layer.forward(&x, layer_state)?;
+            }
             if capture_features && DFLASH_TARGET_LAYERS.contains(&index) {
                 features.push(x.clone());
             }

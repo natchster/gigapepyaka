@@ -578,6 +578,12 @@ All outliers are retained. The 1.6% mean gain comes with a 1.5% median regressio
 
 A separate four-row-per-threadgroup variant with shared FP32 RMS weights was tested as `metal4`. After correcting grid/group dimensions, focused real-width outputs are bitwise and the real 2048 hash matches. Its five-warmup/five-sample screen averages **676.5/672.8 mean/median tok/s**, versus a clean 707.5/707.4 control; peak memory is 39.64/39.62 GiB. No ABBA campaign is justified. The variant was reverted, and only the original one-row diagnostic remains. Raw reports are `target/gdn-outnorm4-1f45145/`.
 
+### Cold decode first-use profile and fallback controls
+
+`GIGA_PROFILE_DECODE=1` evaluates and logs every decoder layer for only the first two decode steps. This is synchronized attribution, not production timing. A cold fixed64 run retains golden `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` and assigns **0.547 s** to first-step layer evaluations versus **0.030 s** for the second. GDN layers account for 0.468/0.023 s and MLA for 0.078/0.007 s. The largest first-step layer entry is 0.148 s at layer 13, but no single layer explains the total. Raw logs are `target/decode-profile-0541906/`.
+
+Cold fixed64 screens for default, legacy recurrence, eager router, and both produce 35.1/33.3/37.0/33.6 decode tok/s and 14.7/13.9/14.9/14.6 round-trip output tok/s; all hashes match. Two eager-router ABBA rounds then pool to **36.0 decode / 14.7 round-trip tok/s**, versus **36.9/15.1** for the default, with mixed paired directions. No first-decode fallback or cold promotion follows. Raw controls are `target/decode-cold-controls-0541906/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
