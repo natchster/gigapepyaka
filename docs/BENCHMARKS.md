@@ -543,6 +543,12 @@ Cold-512 ABBA also rejects the candidate: control/async round means are 159.2/14
 
 A later cold fixed64 ABBA campaign tested the same opt-in on the current short-text defaults. Round-0 control/async round-trip means are **13.6/12.1 tok/s**, with candidate TTFT rising to 3.93 s from 3.34 s; round 1 is 13.9/14.5 tok/s, with both arms slower than the earlier campaign. Every golden hash matches, but the severe candidate regression and changing process conditions fail promotion. Raw reports are `target/cold19-shared-async-7aa46c8/`.
 
+### In-flight same-stream buffer-reuse rejection
+
+An isolated pinned-backend backport of [MLX PR #4852](https://github.com/ml-explore/mlx/pull/4852) tracked released buffers by stream and added reader/writer fence handling. The adaptation uses standard unordered containers and omits later `wait_in_flight` and `Data::is_owned` scaffolding absent from 0.32.2; this is an experiment, not a production-complete upstream port. The patched native library compiles, both fixed64 and 2048 real hashes match, and the full isolated release suite passes all 214 library and 11 binary tests.
+
+One warm-2048 ABBA round is sufficient to reject it: stock process means are 702.3/686.3 tok/s and reuse means are 631.3/624.3 tok/s. Pooled mean/median throughput is **694.3/698.4** stock versus **627.8/666.4** reuse, with ranges of 683.1–711.7 and 389.4–697.2 tok/s. Mean TTFT is 2.95/3.42 s, and peak memory is 39.62 GiB in both arms. Every outlier and hash is retained. No second round or source promotion follows; the exact ignored patch is `target/inflight-reuse-results/native.patch`.
+
 ### Command-buffer accounting rejection
 
 [MLX PR #4957](https://github.com/ml-explore/mlx/pull/4957) counts new output/temporary allocations rather than input weights when deciding Metal command-buffer commits. A temporary runtime-switchable adaptation preserved the old policy when unset and the candidate policy under `GIGA_CMD_ACCOUNTING=1`. The candidate retained both real fixed64 and 2048 hashes and initially reached a stable 679.6 tok/s.
