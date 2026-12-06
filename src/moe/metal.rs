@@ -20,10 +20,10 @@ if (lane < 8) {
 pub(super) const OFFSET_DOWN_BM16: &str = r#"
 // Scheduling and affine tile structure adapted from MLX PR #4572 (MIT).
 // Copyright © 2026 Apple Inc.
-constexpr int BM = 16;
 constexpr int BN = 32;
 constexpr int BK = 32;
 constexpr int LDS = 40;
+constexpr int TM = BM / 8;
 threadgroup bfloat Xs[BM * LDS];
 threadgroup bfloat Ws[BN * LDS];
 const uint lane = thread_index_in_simdgroup;
@@ -71,19 +71,23 @@ const short qid = short(lane) / 4;
 const short fm = (qid & 4) + ((short(lane) / 2) % 4);
 const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
 const short tn = 8 * short(sg);
-simdgroup_float8x8 acc[2][2];
+simdgroup_float8x8 acc[TM][2];
 #pragma clang loop unroll(full)
-for (int i = 0; i < 2; ++i)
+for (int i = 0; i < TM; ++i)
 #pragma clang loop unroll(full)
     for (int j = 0; j < 2; ++j)
         acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 for (int k0 = 0; k0 < K; k0 += BK) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (x_row < rows) {
-        *(threadgroup metal::vec<bfloat, 8>*)x_dst =
-            *(device const metal::vec<bfloat, 8>*)(x_tile + k0);
-    } else {
-        *(threadgroup metal::vec<bfloat, 8>*)x_dst = metal::vec<bfloat, 8>(0);
+#pragma clang loop unroll(full)
+    for (int x_base = 0; x_base < BM; x_base += 16) {
+        if (x_row + x_base < rows) {
+            *(threadgroup metal::vec<bfloat, 8>*)(x_dst + x_base * LDS) =
+                *(device const metal::vec<bfloat, 8>*)(x_tile + x_base * K + k0);
+        } else {
+            *(threadgroup metal::vec<bfloat, 8>*)(x_dst + x_base * LDS) =
+                metal::vec<bfloat, 8>(0);
+        }
     }
     float scale = float(scale_tile[(k0 / 64)]);
     float bias = float(bias_tile[(k0 / 64)]);
@@ -96,10 +100,10 @@ for (int k0 = 0; k0 < K; k0 += BK) {
     const threadgroup bfloat* b_base = Ws + fm + (tn + fn) * LDS;
 #pragma clang loop unroll(full)
     for (int kk = 0; kk < BK; kk += 8) {
-        simdgroup_float8x8 a[2], b[2];
+        simdgroup_float8x8 a[TM], b[2];
         simdgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < TM; ++i) {
             const threadgroup bfloat* ap = a_base + i * 8 * LDS + kk;
             reinterpret_cast<thread float2&>(a[i].thread_elements()) =
                 float2(float(ap[0]), float(ap[1]));
@@ -113,7 +117,7 @@ for (int k0 = 0; k0 < K; k0 += BK) {
         }
         simdgroup_barrier(mem_flags::mem_none);
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < TM; ++i) {
 #pragma clang loop unroll(full)
             for (int jj = 0; jj < 2; ++jj) {
                 const int j = (i % 2) ? 1 - jj : jj;
@@ -123,7 +127,7 @@ for (int k0 = 0; k0 < K; k0 += BK) {
     }
 }
 #pragma clang loop unroll(full)
-for (int i = 0; i < 2; ++i) {
+for (int i = 0; i < TM; ++i) {
 #pragma clang loop unroll(full)
     for (int j = 0; j < 2; ++j) {
         auto elements = acc[i][j].thread_elements();

@@ -1181,6 +1181,12 @@ The fresh offset-path ABBA round used seven warmups and five retained samples pe
 
 A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler with BN=64/BK=64 and 128 threads per threadgroup. It preserved each output's reduction order and matched stock MLX bitwise at row/expert boundaries and both GigaChat projection shapes. After two warmups, two 2048 samples reached 648.0/530.1 tok/s (**589.0 mean**), well below the existing path. All warmups/samples retained the required hash. The clear regression did not justify an ABBA campaign; the candidate was reverted. Raw output is `target/applerum-parity/wide2048-smoke.json`.
 
+### Offset-BM32 mixed result
+
+`GIGA_MOE_Q8_OFFSET_BM=32` generalizes the occupied offset kernel from two to four row fragments, loads activation rows in 16-row strips, and halves the number of scheduled tiles. Both BM=16 and BM=32 match stock MLX bitwise at row/expert boundaries and both GigaChat projection shapes; every real 2048 warmup/sample retains the required hash.
+
+Fresh ABBA plus independent BAAB campaigns give control/candidate process means of 602.6/674.6, 666.7/662.1, 602.3/616.0, and 695.5/701.8 tok/s in paired order. Pooled control/candidate mean throughput is **641.8/663.6 tok/s**, but median throughput is **688.1/677.4 tok/s**. Mean TTFT is 3.29/3.14 s and peak memory is 39.62 GiB in both arms. One candidate process retains a 386.3 tok/s outlier. The mean gain does not overcome the median regression, and the candidate mean remains below applerum's 675.4 tok/s core baseline. BM=32 remains opt-in for calibration; no default changes. Raw reports are `target/offset-bm32-64c1366/`.
+
 ### Live-fragment offset-BM16 rejection
 
 A separate `GIGA_MOE_Q8_OFFSET_LIVE=on` candidate skipped the second 8-row MMA fragment whenever a tile had at most eight live rows. Focused boundary and GigaChat-shape tests matched stock MLX bitwise. Three warm 2048 samples after three warmups reached 663.4/663.5/660.8 tok/s (**662.6 mean**) with the required hash throughout. This stable but slower result does not support promotion or an ABBA campaign; all source changes were reverted. Raw output is `target/applerum-parity/offset-live-2048-smoke.json`.

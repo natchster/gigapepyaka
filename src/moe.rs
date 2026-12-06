@@ -442,6 +442,16 @@ impl GroupedLinear {
     }
 
     fn gather_offset_down(&self, x: &Array, ids: &Array) -> Result<Array> {
+        self.gather_offset_down_with_tile_rows(x, ids, offset_down_tile_rows())
+    }
+
+    fn gather_offset_down_with_tile_rows(
+        &self,
+        x: &Array,
+        ids: &Array,
+        tile_rows: i32,
+    ) -> Result<Array> {
+        assert!(matches!(tile_rows, 16 | 32));
         let rows = ids.shape()[0];
         let experts = self.weight.shape()[0];
         let outputs = self.weight.shape()[1];
@@ -467,7 +477,11 @@ impl GroupedLinear {
         }
         let offsets = expert_offsets(ids, experts)?;
         let kernel = MetalKernel::new(
-            "giga_moe_offset_down_bm16",
+            if tile_rows == 16 {
+                "giga_moe_offset_down_bm16"
+            } else {
+                "giga_moe_offset_down_bm32"
+            },
             &["x", "w", "scales", "biases", "offsets"],
             &["out"],
             metal::OFFSET_DOWN_BM16,
@@ -476,7 +490,7 @@ impl GroupedLinear {
                 ..Default::default()
             },
         )?;
-        let tiles = std::cmp::min(rows, (rows + 15) / 16 + experts - 1);
+        let tiles = std::cmp::min(rows, (rows + tile_rows - 1) / tile_rows + experts - 1);
         let mut outputs = unsafe {
             // SAFETY: scheduled tiles cover every sorted row exactly once; each tile reads only
             // in-bounds expert weights and zero-fills invalid activation rows before MMA.
@@ -490,6 +504,7 @@ impl GroupedLinear {
                 (64, 1, 1),
                 fast::MetalKernelApplyOptions {
                     template_args: vec![
+                        ("BM".into(), TemplateArg::Int(tile_rows)),
                         ("K".into(), TemplateArg::Int(inputs)),
                         ("N".into(), TemplateArg::Int(outputs)),
                         ("M".into(), TemplateArg::Int(rows)),
@@ -1070,6 +1085,17 @@ fn offset_down_enabled(rows: i32) -> bool {
         _ => None,
     });
     forced.unwrap_or(rows >= 768 && rows <= 1408)
+}
+
+fn offset_down_tile_rows() -> i32 {
+    static TILE_ROWS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *TILE_ROWS.get_or_init(|| {
+        if std::env::var("GIGA_MOE_Q8_OFFSET_BM").as_deref() == Ok("32") {
+            32
+        } else {
+            16
+        }
+    })
 }
 
 fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
@@ -2357,8 +2383,12 @@ mod tests {
         let x = bf16_array(&values, &[rows, 1, inputs]);
         let ids = Array::from_slice(ids, &[rows]);
         let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
-        let actual = linear.gather_offset_down(&x, &ids).unwrap();
-        assert_same_bf16(&actual, &expected);
+        for tile_rows in [16, 32] {
+            let actual = linear
+                .gather_offset_down_with_tile_rows(&x, &ids, tile_rows)
+                .unwrap();
+            assert_same_bf16(&actual, &expected);
+        }
     }
 
     fn assert_live_matches_custom(linear: &GroupedLinear, ids: &[u32], gather: bool) {
