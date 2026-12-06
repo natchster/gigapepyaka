@@ -850,6 +850,12 @@ A separate Metal System Trace launch left the benchmark suspended before model l
 
 The next isolated experiment retained single-chunk execution and the fused C=8 prologue but set `GIGA_MOE_Q8_OFFSETS=stock`, replacing all three offset-BM16 expert projections with stock MLX sorted-RHS gather-QMM. One fresh ABBA round with seven warmups and five retained samples per process gave offset means of 694.9/682.5 tok/s and stock means of 651.7/661.3 tok/s. Pooled throughput was **688.7 versus 656.5 tok/s**, respectively; ranges were 679.2–708.7 versus 643.3–664.0 tok/s. Every output retained hash `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. The regression needs no second campaign or source change; warm 2048 keeps offset-all. Raw reports are `target/applerum-parity/stock2048-abba-r0-*.json`.
 
+### Packed gate/up 2048 rejection
+
+A working-tree opt-in, `GIGA_MOE_Q8_PACKED=prefill`, ported applerum's output-axis gate/up concatenation and extended it to the current offset-BM16 path. One packed projection was split before the unchanged clipped SwiGLU. Focused tests matched separate projections bitwise on both stock and offset paths; existing packed-view prefill tests also passed.
+
+The fresh offset-path ABBA round used seven warmups and five retained samples per process. Separate-projection means were 700.5/667.5 tok/s and packed means were 647.7/632.6 tok/s, pooling to **684.0 versus 640.2 tok/s**. Packed samples ranged from 482.7–675.5 tok/s and controls from 624.1–707.2 tok/s. One-screen stock-packed gate/up with stock down reached 668.0 tok/s (547.4–706.3), while packed stock gate/up with offset down reached 671.2 tok/s (664.7–679.6). Neither qualifies over offset-all or applerum's 704.0 tok/s baseline. Every run retained the required 2048 hash. All candidate code was reverted; raw reports are `target/applerum-parity/packed2048-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
