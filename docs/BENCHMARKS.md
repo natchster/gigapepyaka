@@ -1653,6 +1653,8 @@ Two cold fixed64 ABBA rounds favor all-at-once evaluation in every paired proces
 
 Warm 2048 blocks promotion. Two ABBA rounds pool to **699.0/697.8 mean/median tok/s** for stock and **661.0/673.9 tok/s** for batched, with TTFT means of 2.93/3.12 s and a retained 444.2 tok/s candidate outlier. Peak memory is 39.62 GiB in both arms. Bounded 4/8/16-layer screens also regress warm throughput to 634.5/665.9/692.2 tok/s from a 705.6 control and do not consistently improve cold 19-token TTFT. The path therefore remains explicitly opt-in, with no default or core-table change. Raw reports are `target/batch-weight-eval-83dd64f/`.
 
+A separate `async` prototype scheduled each stack asynchronously in construction order before the final drain. Its cold 19-token screen improves TTFT from 2.21 to 2.02 s, but warm 2048 regresses from 704.7 to 663.6 tok/s with exact hashes. It is less effective than all-at-once batching on the cold path and was removed rather than retained as another mode.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
