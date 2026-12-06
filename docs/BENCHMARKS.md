@@ -414,6 +414,23 @@ A temporary `GIGA_GDN_PROJECTION=mixed` prototype reordered each Q8 QKVZ weight,
 
 The same-binary five-warmup/five-sample screen also regressed: control mean/median throughput was **677.8/707.1 tok/s**, versus **621.6/657.7 tok/s** for mixed layout. Control TTFT averaged 3.04 s with a retained 3.58 s maximum; mixed averaged 3.35 s with a retained 4.32 s maximum. Mixed peak memory was 40.36 GiB versus 39.62 GiB, and model active memory increased because both original and reordered weights remained resident. Numerical rejection and the performance regression independently block promotion; no ABBA campaign was run and all source changes were removed. Raw reports are `target/mixed-projection-ba21925/{control,mixed}.json`.
 
+### Mapped-QKVZ direct convolution diagnostic
+
+`GIGA_GDN_CONV=mapped` retains the original QKVZ projection and Z view, but a custom Metal kernel reads global-Q/global-K/global-V channels directly from each token's per-head QKVZ storage. This avoids materializing the mixed Q/K/V concatenation. V channels use the wider value-head width, not the Q/K head width. The focused test covers lengths 1/2/3/4/5/7/8/9/17 at the real 8192-channel shape with diverse BF16 inputs and nonzero history; output and next history match the existing direct kernel bitwise. The real 2048 run retains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`, and a cold fixed64 correctness run retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
+
+The initial five-warmup/five-sample screen reached **701.3 tok/s** versus a same-binary 686.3 control, with 2.92/2.98 s mean TTFT and 38.86/39.62 GiB peak memory. Two subsequent seven-warmup/five-sample ABBA rounds, each with four fresh processes and 20 pooled samples per arm, give:
+
+| 2048 warm metric | Control | Mapped |
+|---|---:|---:|
+| Round-0 mean tok/s | 662.2 | 680.5 |
+| Round-1 mean tok/s | 657.0 | 649.1 |
+| Pooled mean/median tok/s | 659.6 / 674.9 | 664.8 / 691.6 |
+| TTFT mean, s | 3.15 | 3.14 |
+| Throughput range, tok/s | 389.2–710.9 | 408.4–735.1 |
+| Peak MLX memory, GiB | 39.62 | 38.86 |
+
+Every warmup/sample hash matches. The favorable pooled median and lower memory do not hide the second-round mean regression or either arm's severe tails; the mapped pooled mean also remains below the established 667.9 core result. No cold performance campaign or promotion is justified. The path remains an opt-in diagnostic, and defaults/core tables are unchanged. Raw reports are `target/mapped-convolution-73dda5f/{control,mapped-correct,fixed64}.json` and `abba-*.json`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.

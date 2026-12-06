@@ -305,47 +305,67 @@ impl GatedDeltaNet {
         let mut phase = std::time::Instant::now();
         let (qkvz, ba) = self.project_input_parts(x)?;
         phase = profile_gdn_phase(detail, "input_projection", &[&qkvz, &ba], phase)?;
-        let qkvz = qkvz.reshape(&[
-            tokens,
-            self.shape.num_key_heads,
-            2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
-        ])?;
-        let mut qkvz = qkvz.split_at_indices(
-            &[
-                self.shape.head_dim,
-                2 * self.shape.head_dim,
-                self.shape.head_dim * (2 + self.shape.head_repeat()),
-            ],
-            -1,
-        )?;
-        let q = qkvz
-            .remove(0)
-            .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
-        let k = qkvz
-            .remove(0)
-            .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
-        let v = qkvz.remove(0).reshape(&[tokens, self.shape.value_size()])?;
-        let z = qkvz.remove(0);
-
-        let mixed = ops::concatenate(&[&q, &k, &v], 1)?;
-        let (conv, convolution_history) = if use_direct_convolution(
-            ConvolutionOperation::Prefill {
-                prompt_tokens,
-                chunk_tokens: tokens as usize,
-            },
-            legacy_convolution_enabled(),
-        ) {
-            direct_convolution_chunk(
+        let (conv, convolution_history, z) = if mapped_convolution_enabled() {
+            let qkvz = qkvz.reshape(&[-1, self.shape.qkvz_size()])?;
+            let (conv, history) = direct_convolution_chunk_qkvz(
                 &state.convolution_history,
-                &mixed,
+                &qkvz,
                 &self.weights.conv1d_weight,
-            )?
+                &self.shape,
+            )?;
+            let mut parts = qkvz
+                .reshape(&[
+                    tokens,
+                    self.shape.num_key_heads,
+                    2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
+                ])?
+                .split_at_indices(&[self.shape.head_dim * (2 + self.shape.head_repeat())], -1)?;
+            let z = parts.remove(1);
+            (conv, history, z)
         } else {
-            convolution_chunk(
-                &state.convolution_history,
-                &mixed,
-                &self.weights.conv1d_weight,
-            )?
+            let qkvz = qkvz.reshape(&[
+                tokens,
+                self.shape.num_key_heads,
+                2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
+            ])?;
+            let mut qkvz = qkvz.split_at_indices(
+                &[
+                    self.shape.head_dim,
+                    2 * self.shape.head_dim,
+                    self.shape.head_dim * (2 + self.shape.head_repeat()),
+                ],
+                -1,
+            )?;
+            let q = qkvz
+                .remove(0)
+                .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
+            let k = qkvz
+                .remove(0)
+                .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
+            let v = qkvz.remove(0).reshape(&[tokens, self.shape.value_size()])?;
+            let z = qkvz.remove(0);
+
+            let mixed = ops::concatenate(&[&q, &k, &v], 1)?;
+            let (conv, history) = if use_direct_convolution(
+                ConvolutionOperation::Prefill {
+                    prompt_tokens,
+                    chunk_tokens: tokens as usize,
+                },
+                legacy_convolution_enabled(),
+            ) {
+                direct_convolution_chunk(
+                    &state.convolution_history,
+                    &mixed,
+                    &self.weights.conv1d_weight,
+                )?
+            } else {
+                convolution_chunk(
+                    &state.convolution_history,
+                    &mixed,
+                    &self.weights.conv1d_weight,
+                )?
+            };
+            (conv, history, z)
         };
         phase = profile_gdn_phase(detail, "convolution", &[&conv], phase)?;
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -562,6 +582,11 @@ fn legacy_convolution_enabled() -> bool {
     *LEGACY.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("legacy"))
 }
 
+fn mapped_convolution_enabled() -> bool {
+    static MAPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MAPPED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("mapped"))
+}
+
 fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool {
     static FORCE_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let force_all =
@@ -748,6 +773,101 @@ if (token == tokens - 1) {
             (channels, tokens, 1),
             (channels.min(32), 1, 1),
             Default::default(),
+        )?
+    };
+    let history = outputs.remove(1);
+    let conv = outputs.remove(0);
+    Ok((conv, history))
+}
+
+fn direct_convolution_chunk_qkvz(
+    history: &Array,
+    qkvz: &Array,
+    conv1d_weight: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    let tokens = qkvz.shape()[0];
+    let channels = shape.mixed_size();
+    assert!(tokens > 0);
+    assert_eq!(qkvz.shape(), [tokens, shape.qkvz_size()]);
+    assert_eq!(history.shape(), [GDN_CONV_KERNEL_SIZE - 1, channels]);
+    assert_eq!(qkvz.dtype(), Dtype::Bfloat16);
+    assert_eq!(history.dtype(), Dtype::Bfloat16);
+    assert_eq!(conv1d_weight.shape(), [channels, 1, GDN_CONV_KERNEL_SIZE]);
+    assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
+    let kernel = MetalKernel::new(
+        "giga_gdn_direct_convolution_chunk_qkvz",
+        &["history_in", "qkvz", "weight"],
+        &["conv", "history_out"],
+        r#"
+#pragma METAL fp math_mode(safe)
+constexpr int KEY_WIDTH = H * D;
+constexpr int QKVZ_HEAD = 2 * D * (1 + R);
+const uint channel = thread_position_in_grid.x;
+const int token = thread_position_in_grid.y;
+const int tokens = qkvz_shape[0];
+const int qkvz_width = qkvz_shape[1];
+const int channels = history_in_shape[1];
+int column;
+if (channel < KEY_WIDTH) {
+    column = (channel / D) * QKVZ_HEAD + channel % D;
+} else if (channel < 2 * KEY_WIDTH) {
+    int key = channel - KEY_WIDTH;
+    column = (key / D) * QKVZ_HEAD + D + key % D;
+} else {
+    int value = channel - 2 * KEY_WIDTH;
+    column = (value / (D * R)) * QKVZ_HEAD + 2 * D + value % (D * R);
+}
+bfloat x = bfloat(0.0f);
+for (int tap = 0; tap < 4; ++tap) {
+    int source = token + tap;
+    bfloat value = source < 3
+        ? history_in[source * channels + channel]
+        : qkvz[(source - 3) * qkvz_width + column];
+    bfloat product = value * weight[channel * 4 + tap];
+    x = product + x;
+}
+bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+bfloat sigmoid = x < 0 ? y : bfloat(1.0f) - y;
+conv[token * channels + channel] = x * sigmoid;
+if (token == tokens - 1) {
+    for (int row = 0; row < 3; ++row) {
+        int source = tokens + row;
+        history_out[row * channels + channel] = source < 3
+            ? history_in[source * channels + channel]
+            : qkvz[(source - 3) * qkvz_width + column];
+    }
+}
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: output elements are disjoint; only the last token writes each history element.
+        kernel.apply(
+            &[history, qkvz, conv1d_weight],
+            &[
+                MetalKernelOutput {
+                    shape: vec![tokens, channels],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![GDN_CONV_KERNEL_SIZE - 1, channels],
+                    dtype: Dtype::Bfloat16,
+                },
+            ],
+            (channels, tokens, 1),
+            (channels.min(32), 1, 1),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![
+                    ("D".into(), TemplateArg::Int(shape.head_dim)),
+                    ("H".into(), TemplateArg::Int(shape.num_key_heads)),
+                    ("R".into(), TemplateArg::Int(shape.head_repeat())),
+                ],
+                ..Default::default()
+            },
         )?
     };
     let history = outputs.remove(1);
@@ -2167,6 +2287,71 @@ mod tests {
                     .unwrap()
                     .iter()
                     .all(|value| value.is_finite())
+            );
+        }
+    }
+
+    #[test]
+    fn direct_qkvz_convolution_matches_mixed_layout_bitwise() {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let channels = shape.mixed_size();
+        let history = bf16_array(&diverse_values(3 * channels as usize, 1), &[3, channels]);
+        let weights = bf16_array(&diverse_values(channels as usize * 4, 2), &[channels, 1, 4]);
+        let dim = shape.head_dim as usize;
+        let key_width = (shape.num_key_heads * shape.head_dim) as usize;
+        let value_head = (shape.value_size() / shape.num_key_heads) as usize;
+        let z_head = value_head;
+        for tokens in [1, 2, 3, 4, 5, 7, 8, 9, 17] {
+            let mixed_values =
+                diverse_values(tokens as usize * channels as usize, tokens as u64 + 3);
+            let z_values = diverse_values(
+                tokens as usize * shape.value_size() as usize,
+                tokens as u64 + 100,
+            );
+            let mixed = bf16_array(&mixed_values, &[tokens, channels]);
+            let mut qkvz_values = Vec::new();
+            for token in 0..tokens as usize {
+                for head in 0..shape.num_key_heads as usize {
+                    for (section, width) in [(0, dim), (1, dim), (2, value_head)] {
+                        let start = token * channels as usize + section * key_width + head * width;
+                        qkvz_values.extend_from_slice(&mixed_values[start..start + width]);
+                    }
+                    let z_start = token * shape.value_size() as usize + head * z_head;
+                    qkvz_values.extend_from_slice(&z_values[z_start..z_start + z_head]);
+                }
+            }
+            for channel in 0..channels as usize {
+                let (section, section_channel) = if channel < key_width {
+                    (0, channel)
+                } else if channel < 2 * key_width {
+                    (1, channel - key_width)
+                } else {
+                    (2, channel - 2 * key_width)
+                };
+                let width = if section == 2 { value_head } else { dim };
+                let column = (section_channel / width)
+                    * (shape.qkvz_size() as usize / shape.num_key_heads as usize)
+                    + section * dim
+                    + section_channel % width;
+                assert_eq!(
+                    qkvz_values[column], mixed_values[channel],
+                    "channel {channel}"
+                );
+            }
+            let qkvz = bf16_array(&qkvz_values, &[tokens, shape.qkvz_size()]);
+            let (expected_conv, expected_history) =
+                direct_convolution_chunk(&history, &mixed, &weights).unwrap();
+            let (actual_conv, actual_history) =
+                direct_convolution_chunk_qkvz(&history, &qkvz, &weights, &shape).unwrap();
+            assert_eq!(
+                actual_conv.to_vec_exact::<bf16>().unwrap(),
+                expected_conv.to_vec_exact::<bf16>().unwrap(),
+                "convolution output for {tokens} tokens"
+            );
+            assert_eq!(
+                actual_history.to_vec_exact::<bf16>().unwrap(),
+                expected_history.to_vec_exact::<bf16>().unwrap(),
+                "history for {tokens} tokens"
             );
         }
     }
