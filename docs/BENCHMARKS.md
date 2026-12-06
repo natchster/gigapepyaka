@@ -412,6 +412,12 @@ The generic `GIGA_DENSE_Q8=tiled` campaign rejected custom dense projections at 
 
 Five warmups/five samples produced **657.8/659.2 mean/median tok/s** and 3.11 s mean TTFT for custom QKVZ, versus **705.6/706.6 tok/s** and 2.90 s for the stock control. The clean stock screen exceeds applerum once but does not replace the established repeated core distribution. Custom mean/median regress, so no ABBA campaign is justified and the source change was removed. Raw reports are `target/tiled-gdn-55a032d/{control,tiled}.json`.
 
+### Non-NAX 64×64 QMM rejection
+
+[MLX PR #4826](https://github.com/ml-explore/mlx/pull/4826) reports a 9.8% median-latency reduction for isolated 8-bit affine QMM at M=2048 on M4 Max. A temporary ignored-native prototype adapted its BM=64/BN=64/BK=32 instantiation to the pinned 0.32.2 dispatcher, scoped to BF16 affine Q8, B=1, non-NAX, transpose=true, and M>=2048. A runtime flag permitted same-binary controls. Every real 2048 warmup/sample retained `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
+
+The seven-warmup/five-sample ABBA screen gives control process means of **711.1/627.0 tok/s** and candidate means of **663.0/672.0 tok/s**. The closing control retains a 363.0 tok/s outlier; all samples remain in the summaries. Pooled control/candidate means are 669.1/667.5 tok/s, but medians are **700.6/663.8 tok/s**, and the candidate loses decisively to the clean opening control. Mean TTFT is 3.19/3.07 s. This is not a repeatable end-to-end win, so no second ABBA round was run. The generated native changes were removed and stock MLX was rebuilt. Raw reports and build logs are under `target/qmm64-9bf96f3/`.
+
 ### Mixed QKVZ row-layout rejection
 
 A temporary `GIGA_GDN_PROJECTION=mixed` prototype reordered Q8 QKVZ weight, scale, and bias rows at load, leaving BA separate and avoiding the prefill split/concatenation. The first implementation incorrectly used per-head Q/K/V triplets; its synthetic fixture repeated the same wrong assumption. Real 2048 warmups/samples consequently changed the hash to `dbf1fa5d51a141c0e99e142d24701cbdbece83fbb03df42417f5d7c69755e365` instead of `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. This was a layout bug, not evidence that row reordering is inherently non-bitwise. That version also averaged 621.6 tok/s against a 677.8 control. Raw reports are `target/mixed-projection-ba21925/{control,mixed}.json`.
