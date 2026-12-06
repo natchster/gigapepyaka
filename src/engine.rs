@@ -78,13 +78,17 @@ impl DecoderLayer {
             }
             _ => bail!("layer attention and generation state types do not match"),
         };
-        let x = x.add(self.post_self_attn_layernorm.forward(&attention)?)?;
+        let x = self
+            .post_self_attn_layernorm
+            .forward_residual(&attention, x)?;
         let normalized = self.post_attention_layernorm.forward(&x)?;
         let feedforward = match &self.feedforward {
             FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
             FeedForward::MoE(moe) => moe.forward(&normalized)?,
         };
-        Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
+        Ok(self
+            .post_feedforward_layernorm
+            .forward_residual(&feedforward, &x)?)
     }
 
     fn forward_chunk(
@@ -113,7 +117,9 @@ impl DecoderLayer {
             }
             _ => bail!("layer attention and generation state types do not match"),
         };
-        let x = x.add(self.post_self_attn_layernorm.forward(&attention)?)?;
+        let x = self
+            .post_self_attn_layernorm
+            .forward_residual(&attention, x)?;
         let normalized = self.post_attention_layernorm.forward(&x)?;
         if final_moe_row_only {
             let FeedForward::MoE(moe) = &self.feedforward else {
@@ -122,13 +128,17 @@ impl DecoderLayer {
             let last = normalized.shape()[0] - 1;
             let feedforward = moe.forward_chunk(&normalized.try_index(last..)?)?;
             let x = x.try_index(last..)?;
-            return Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?);
+            return Ok(self
+                .post_feedforward_layernorm
+                .forward_residual(&feedforward, &x)?);
         }
         let feedforward = match &self.feedforward {
             FeedForward::Dense(mlp) => mlp.forward(&normalized)?,
             FeedForward::MoE(moe) => moe.forward_chunk(&normalized)?,
         };
-        Ok(x.add(self.post_feedforward_layernorm.forward(&feedforward)?)?)
+        Ok(self
+            .post_feedforward_layernorm
+            .forward_residual(&feedforward, &x)?)
     }
 
     fn forward_batch_decode(

@@ -14,7 +14,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 
 - `src/model.rs`: local package configuration and validation.
 - `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
-- `src/ops.rs`: dense/Q8 linear, GatedNorm, clipped SwiGLU, soft cap, YaRN.
+- `src/ops.rs`: dense/Q8 linear, GatedNorm, 512-row residual/norm fusion, clipped SwiGLU, soft cap, YaRN.
 - `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, default T=1 prefill-kernel decode and serial prefill kernel, opt-in fused prefill prologue, and shape-gated non-NAX C=8 chunked prefill at 512+ tokens.
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories, and the numerically rejected opt-in split-BF16 prefill `kv_b_proj` diagnostic.
 - `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including promoted 128-token custom sorted-RHS and 512/1024-token stock sorted-RHS execution and opt-in small-M/live-inner diagnostics.

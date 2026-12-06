@@ -48,7 +48,7 @@ Port requirements:
 
 Chunking changes reduction order and must not be assumed bitwise-identical.
 
-The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination bring current values to 644.9/656.9/624.2. Adding stock sorted-RHS experts at single-chunk 1024 then reaches 656.9 tok/s with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
+The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination bring current values to 646.0/656.9/624.2. Adding stock sorted-RHS experts at single-chunk 1024 then reaches 656.9 tok/s with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
 
 The C=8 prologue can also reuse the existing fused Q/K/decay/beta Metal kernel by returning log-decay before exponentiation. Focused inputs and recurrent state/output match bitwise. Repeated warm and cold qualification promotes it only for a single 512-token prompt, reaching **633.8 warm tok/s** with neutral cold behavior. The 1024 campaign gains only 0.3% and has a round-level regression; 2048 regresses in screening, so both retain separate preparation.
 
@@ -340,7 +340,7 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 | Tokens | Previous Python | Applerum MLX-LM | Gigapepyaka |
 |---:|---:|---:|---:|
 | 128 | 27.0 | 422.6 | 450.7 |
-| 512 | 23.3 | 675.1 | 644.9 |
+| 512 | 23.3 | 675.1 | 646.0 |
 | 1024 | 7.4 | 676.9 | 656.9 |
 | 2048 | — | 704.0 | 624.2 |
 
@@ -408,13 +408,21 @@ Relevant techniques:
 
 - `q8_gate_up_matvec_tiled.metal` shares each activation load across gate/up and uses independent accumulators. Gigapepyaka already co-schedules paired gate/up at medium occupancy and has rejected slower decode packing; any new use must preserve affine-Q8 packing and BF16 rounding rather than copying this kernel's unpacked/scalar layout.
 - `fast_attention_threadgroup.metal` uses Q cached in threadgroup memory and streaming softmax without a full score matrix. This is a possible later long-context MLA/DSA memory experiment, not an exact-output default: its per-query serial reduction, FP32 conversion, and softmax order differ from the current implementation, and it has no MLA mismatched-head/DSA specialization.
-- `rmsnorm_residual.metal` fuses residual addition with norm-input generation. Giga's GatedNorm also includes two low-rank projections and a sigmoid gate and is already compiled, so only a measured residual boundary remains relevant.
+- `rmsnorm_residual.metal` fuses residual addition with norm-input generation. Giga's GatedNorm also includes two low-rank projections and a sigmoid gate and is already compiled, so only a measured residual boundary remains relevant. The resulting compiled residual/GatedNorm experiment is promoted only at 512 rows: warm improves from 641.2 to 646.0 tok/s and cold from 99.7 to 104.5 tok/s, while 1024/2048 remain separate.
 - The paged/sparse/offload schedulers are scaffolding with simulated—not real SSD/DMA—latency. They are not solutions to the current single-prompt prefill gap.
 - The local backend registry/autotune cache reinforces machine-specific calibration. Gigapepyaka should retain explicit shape/phase dispatch and verify it on each 64+ GB Mac rather than treating these configurations as universal.
 
 The later 2048 chunk screen shows why phase and layout must be separated: one custom-expert 2048 chunk is warm-unstable (592.3 versus 600.4 tok/s with a retained 374.3 outlier), but cold throughput improves from 245.4 to **367.5 tok/s** in both rounds. Automatic serial dispatch therefore uses 2048 only for the first/cold 2048-token prefill and retains 1024 warm; explicit CLI overrides and fixed batch behavior are preserved.
 
 No source from this repository is currently copied into the engine. Any future port needs an MLX reference comparison, exact required output hashes, and local ABBA measurements.
+
+## 19. Qwen4 Q8 and Splash comparison protocol
+
+The Qwen comparison is moving from oQ4e to the same 8-bit quantization class as GigaChat. The selected checkpoint is [`mlx-community/Qwen4-35B-A3B-8bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-8bit) at `b53e4e4ca4baad8b669c019e3d84f5235bbc3f91`, including its own tokenizer and vision configuration. It is downloaded once into ignored `target/models/Qwen4-35B-A3B-8bit` and shared by both engines.
+
+[Splash 1.7.6](https://github.com/incoai/splash/releases/tag/1.7.6) supports Qwen4-35B-A3B, local MLX directories, and affine 2–8-bit targets. The machine's existing Splash 1.0 is too old and remains untouched; a checksum-verified release with SHA-256 `c46573ebf623a2a7e54c9a1a8b676783bdca6a9ff013a47cf26743f75ef93765` is staged locally under `target/`; its packaged native engine and documented no-network local launcher were found.
+
+Splash's [`/v1/completions` API](https://github.com/incoai/splash/blob/main/docs/api.md) accepts one explicit token-ID array and supports `ignore_eos`, so its runs can use the same deterministic IDs and fixed64 output length. The ignored `target/splash_http_bench.py` harness records streaming TTFT, per-token decode time, round trip, finish reason, and usage. This is an HTTP measurement and will be labeled separately from in-process MLX-VLM; cache hits, DFlash state, and actual token counts must be recorded. No Splash performance result is claimed before these checks run.
 
 ## Memory-residency guidance
 

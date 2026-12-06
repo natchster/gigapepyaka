@@ -154,6 +154,28 @@ impl GatedNorm {
         self.forward_uncompiled(x)
     }
 
+    pub fn forward_residual(&self, x: &Array, residual: &Array) -> Result<Array> {
+        static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_RESIDUAL_NORM").as_deref() {
+            Ok("fused") => Some(true),
+            Ok("separate") => Some(false),
+            _ => None,
+        });
+        if !forced.unwrap_or_else(|| residual_norm_default(x.ndim(), x.shape()[0])) {
+            return residual.add(self.forward(x)?);
+        }
+        if let (
+            Linear::Dense { weight: up_weight },
+            Linear::Dense {
+                weight: down_weight,
+            },
+        ) = (&self.gate_up_projection, &self.gate_down_projection)
+        {
+            return compiled_gated_norm_residual(x, &self.weight, up_weight, down_weight, residual);
+        }
+        residual.add(self.forward_uncompiled(x)?)
+    }
+
     fn forward_uncompiled(&self, x: &Array) -> Result<Array> {
         let normalized = fast::rms_norm(x, Some(&self.weight), RMS_EPSILON)?;
         let hidden = self.gate_up_projection.forward(&normalized)?;
@@ -164,6 +186,10 @@ impl GatedNorm {
         let gate = nn::sigmoid(gate)?.as_dtype(Dtype::Bfloat16)?;
         (&normalized * array!(2.0).as_dtype(Dtype::Bfloat16)?).multiply(gate)
     }
+}
+
+fn residual_norm_default(ndim: usize, tokens: i32) -> bool {
+    ndim == 2 && tokens == 512
 }
 
 fn compiled_gated_norm(
@@ -189,6 +215,39 @@ fn compiled_gated_norm(
             norm_weight.clone(),
             up_weight.clone(),
             down_weight.clone(),
+        ];
+        Ok(compiled(&args)?.remove(0))
+    })
+}
+
+fn compiled_gated_norm_residual(
+    x: &Array,
+    norm_weight: &Array,
+    up_weight: &Array,
+    down_weight: &Array,
+    residual: &Array,
+) -> Result<Array> {
+    thread_local! {
+        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+            const { RefCell::new(None) };
+    }
+    COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let compiled = compiled.get_or_insert_with(|| {
+            Box::new(transforms::compile::compile(
+                |args: &[Array]| {
+                    let normalized = gated_norm_graph(args)?;
+                    Ok(vec![args[4].add(normalized)?])
+                },
+                true,
+            ))
+        });
+        let args = [
+            x.clone(),
+            norm_weight.clone(),
+            up_weight.clone(),
+            down_weight.clone(),
+            residual.clone(),
         ];
         Ok(compiled(&args)?.remove(0))
     })
@@ -714,6 +773,44 @@ mod tests {
         let output = norm.forward(&bf16_array(&[0.0, 0.0], &[2])).unwrap();
 
         assert_bf16_close(&output, &[0.0, 0.0], 0);
+    }
+
+    #[test]
+    fn residual_norm_default_is_exactly_512_row_prefill() {
+        assert!(residual_norm_default(2, 512));
+        for (ndim, tokens) in [(1, 512), (2, 19), (2, 511), (2, 1024), (2, 2048)] {
+            assert!(!residual_norm_default(ndim, tokens));
+        }
+    }
+
+    #[test]
+    fn compiled_residual_gated_norm_matches_separate_operations_exactly() {
+        let norm = GatedNorm {
+            weight: bf16_array(&[2.0, -3.0], &[2]),
+            gate_up_projection: dense(&vec![0.5; 32], &[16, 2]),
+            gate_down_projection: dense(&vec![-0.25; 32], &[2, 16]),
+        };
+        let input = bf16_array(&[0.5, -1.0, 2.0, 0.25], &[2, 2]);
+        let residual = bf16_array(&[1.0, -0.5, -2.0, 0.75], &[2, 2]);
+        let expected = residual.add(norm.forward(&input).unwrap()).unwrap();
+        let actual = compiled_gated_norm_residual(
+            &input,
+            &norm.weight,
+            match &norm.gate_up_projection {
+                Linear::Dense { weight } => weight,
+                _ => unreachable!(),
+            },
+            match &norm.gate_down_projection {
+                Linear::Dense { weight } => weight,
+                _ => unreachable!(),
+            },
+            &residual,
+        )
+        .unwrap();
+        assert_eq!(
+            actual.to_vec_exact::<bf16>().unwrap(),
+            expected.to_vec_exact::<bf16>().unwrap()
+        );
     }
 
     #[test]
