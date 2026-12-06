@@ -110,6 +110,8 @@ A load-time `in_proj_qkvz` row permutation was first tested with an incorrect pe
 
 Direct prefill convolution is implemented with total-prompt and chunk-length dispatch. Tests establish bitwise output/history parity at the real channel width, including nonzero prefixes and ragged partitions, and all real hashes match. The initial all-shape experiment reached 331.9/545.0/536.3/514.8 warm tok/s at 128/512/1K/2K, but cold 2K regressed from 217.6 to 204.7 tok/s. Direct fixed64 decode also regressed from 43.4 to 43.0 warm and 18.4 to 18.2 cold. The promoted dispatch therefore uses direct prefill only through 1024 total/chunk tokens, retains legacy decode and 2K, and provides `GIGA_GDN_CONV=legacy`; see `docs/BENCHMARKS.md` for the follow-up ABBA evidence.
 
+A compiled GDN output-norm/gating graph was tested with identical cast and multiplication order. Moving reshapes outside the compiled region was necessary for execution, but the real-width 19-token result failed bitwise equality. No real-model timing was run and the prototype was removed. This phase remains eager by default.
+
 ## 6. Decode-specific grouped-Q8 MoE work
 
 Prefill packing/fusion results do not answer the M=1 decode case.

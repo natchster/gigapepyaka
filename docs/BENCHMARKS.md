@@ -527,6 +527,10 @@ The related command-buffer commit limit was screened without source changes at 1
 
 Round 0 favors the candidate and exceeds applerum, but later rounds reverse and the third candidate process has a severe tail. All outliers are retained; neither pooled mean nor median supports promotion. No environment setting or default changed. Raw reports are `target/cmd-limit-1098861/`.
 
+### Compiled GDN output-norm rejection
+
+A temporary `GIGA_GDN_OUTNORM=compiled` prototype placed the existing BF16→FP32 cast, RMS norm, FP32 sigmoid, multiplication order, and BF16 output cast into a compiled prefill graph. Initial shapeless/fixed-shape versions failed in wrapper reshapes. Moving all reshapes outside the compiled region allowed execution, but the real-width 19-token output failed the graph's bitwise equality check. Compilation therefore does not preserve the required numerics; no real-model benchmark was run and all source changes were removed. No performance claim or default change follows.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
