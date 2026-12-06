@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use mlx_rs::{
     Array, Dtype,
     error::Result,
@@ -110,6 +112,7 @@ pub struct GatedDeltaNet {
     pub weights: GatedDeltaNetWeights,
     pub shape: GatedDeltaNetShape,
     packed_in_proj: Option<Linear>,
+    prefill_warm: Cell<bool>,
 }
 
 impl GatedDeltaNet {
@@ -145,6 +148,7 @@ impl GatedDeltaNet {
             weights,
             shape,
             packed_in_proj,
+            prefill_warm: Cell::new(false),
         }
     }
 
@@ -380,7 +384,11 @@ impl GatedDeltaNet {
             Ok((b, a))
         };
         let use_fused_prologue = self.shape == GatedDeltaNetShape::GIGACHAT4
-            && fused_prefill_prologue_enabled(tokens as usize, prompt_tokens);
+            && fused_prefill_prologue_enabled(
+                tokens as usize,
+                prompt_tokens,
+                self.prefill_warm.get(),
+            );
         let (prepared, q, k, v, b, a) = if use_fused_prologue {
             let (b, a) = project_ba()?;
             let prepared = fused_prefill_prologue_impl(
@@ -488,6 +496,7 @@ impl GatedDeltaNet {
 
         state.convolution_history = convolution_history;
         state.recurrent_state = recurrent_state;
+        self.prefill_warm.set(true);
         Ok(output)
     }
 }
@@ -769,7 +778,7 @@ fn chunked_prefill_default(tokens: usize) -> bool {
     tokens >= 512
 }
 
-fn fused_prefill_prologue_enabled(tokens: usize, prompt_tokens: usize) -> bool {
+fn fused_prefill_prologue_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_GDN_PREPARE").as_deref() {
         Ok("fused") => Some(true),
@@ -779,7 +788,8 @@ fn fused_prefill_prologue_enabled(tokens: usize, prompt_tokens: usize) -> bool {
     forced.unwrap_or(
         (96..=176).contains(&tokens)
             || (256..=384).contains(&tokens)
-            || (tokens == 512 && prompt_tokens == 512),
+            || (tokens == 512 && prompt_tokens == 512)
+            || (warm_prefill && tokens == 2048 && prompt_tokens == 2048),
     )
 }
 
@@ -1920,19 +1930,21 @@ mod tests {
     fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
         for tokens in 1..=512 {
             assert_eq!(
-                fused_prefill_prologue_enabled(tokens, tokens),
+                fused_prefill_prologue_enabled(tokens, tokens, false),
                 (96..=176).contains(&tokens) || (256..=384).contains(&tokens) || tokens == 512,
                 "tokens={tokens}"
             );
         }
         for tokens in [1024, 2048] {
             assert!(
-                !fused_prefill_prologue_enabled(tokens, tokens),
+                !fused_prefill_prologue_enabled(tokens, tokens, false),
                 "tokens={tokens}"
             );
         }
-        assert!(!fused_prefill_prologue_enabled(512, 2048));
-        assert!(!fused_prefill_prologue_enabled(1024, 2048));
+        assert!(!fused_prefill_prologue_enabled(512, 2048, false));
+        assert!(!fused_prefill_prologue_enabled(1024, 2048, false));
+        assert!(!fused_prefill_prologue_enabled(2048, 2048, false));
+        assert!(fused_prefill_prologue_enabled(2048, 2048, true));
     }
 
     #[test]

@@ -87,7 +87,7 @@ Measured on the reference M4 Pro/64 GB with local Q8 checkpoints. Reported rates
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 422.6 | **675.1** | **676.9** | **704.0** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | **701.7** | **698.4** | 652.7 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | **701.7** | **698.4** | 667.9 |
 | [Qwen4-35B-A3B Q8](https://huggingface.co/mlx-community/Qwen4-35B-A3B-8bit/tree/b53e4e4ca4baad8b669c019e3d84f5235bbc3f91) | MLX-VLM, memory-limited | — | — | — | — |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 352.8 | 656.6 | **769.6** | **1011.9** |
 
@@ -96,7 +96,7 @@ Measured on the reference M4 Pro/64 GB with local Q8 checkpoints. Reported rates
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | **0.76** | **1.51** | **2.91** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | 1.47 | 3.14 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | 1.47 | 3.08 |
 | Qwen4-35B-A3B Q8 | MLX-VLM, memory-limited | — | — | — | — |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 | 0.78 | **1.33** | **2.02** |
 

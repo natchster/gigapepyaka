@@ -1114,8 +1114,8 @@ fn validate_state_layout(
     Ok(())
 }
 
-fn automatic_prefill_chunk_size(prompt_tokens: usize, warm: bool) -> usize {
-    if !warm && prompt_tokens == 2048 {
+fn automatic_prefill_chunk_size(prompt_tokens: usize, _warm: bool) -> usize {
+    if prompt_tokens == 2048 {
         2048
     } else {
         DEFAULT_PREFILL_CHUNK_SIZE
@@ -1707,7 +1707,7 @@ mod tests {
         );
         assert!(chunk_ranges(1, 0).is_err());
         assert_eq!(automatic_prefill_chunk_size(2048, false), 2048);
-        assert_eq!(automatic_prefill_chunk_size(2048, true), 1024);
+        assert_eq!(automatic_prefill_chunk_size(2048, true), 2048);
         for tokens in [1, 19, 128, 512, 1024, 2047, 2049] {
             assert_eq!(
                 automatic_prefill_chunk_size(tokens, false),

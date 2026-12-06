@@ -22,7 +22,7 @@ Current implementation uses vectorized BK=64, per-expert static 32/48/64-row gro
 | 128 | 0.28 | 450.7 | 0.28 | 4.61 | 27.8 | 4.61 |
 | 512 | 0.73 | 701.7 | 0.73 | 4.90 | 104.5 | 4.90 |
 | 1024 | 1.47 | 698.4 | 1.46 | 4.56 | 224.5 | 4.56 |
-| 2048 | 3.14 | 652.7 | 3.13 | 5.57 | 367.5 | 5.57 |
+| 2048 | 3.08 | 667.9 | 3.00 | 5.57 | 367.5 | 5.57 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -830,7 +830,11 @@ The later warm offset-all campaign adds another untested cell: one 2048-token C=
 | Direct convolution | 681.1 | 3.01 | Reject |
 | Packed GDN input projection | 670.8 | 3.05 | Reject |
 
-All retain the expected 2048 hash. None of these additions exceeds applerum in its individual screen. The fused-prologue combination was stable in its screen, but its fresh ABBA campaign did not reproduce that result: candidate/control means are 617.6/607.2 tok/s, with severe retained minima of 354.2/353.5 tok/s and warm TTFT means of 3.44/3.46 s. Both arms were affected, and the screen's 695.1 tok/s is not promoted as a current result. The established 652.7 tok/s warm default remains unchanged. Direct convolution is available as `GIGA_GDN_CONV=direct-all` for diagnostics only and also regressed in its screen. Raw reports are `target/applerum-parity/single-2048-*.json` and `best-single-2048-*.json`.
+All retain the expected 2048 hash. None of these additions exceeds applerum in its individual screen. The fused-prologue combination was stable in its screen, but its fresh ABBA campaign did not reproduce that result: candidate/control means are 617.6/607.2 tok/s, with severe retained minima of 354.2/353.5 tok/s and warm TTFT means of 3.44/3.46 s. Both arms were affected, and the screen's 695.1 tok/s is not promoted as a current result. The initial short campaign therefore did not justify promotion by itself. Sample-level inspection shows mid-run episodes rather than first-use JIT: one candidate round has sample-4/5 slowdowns in both processes, while a control round slows at samples 1/2 in one process. Peak memory stays fixed at 39.62/39.69 GiB. Longer 15-sample ABBA runs therefore retain complete episodes rather than selecting clean samples. Direct convolution is available as `GIGA_GDN_CONV=direct-all` for diagnostics only and also regressed in its screen. Raw reports are `target/applerum-parity/single-2048-*.json` and `best-single-2048-*.json`.
+
+The follow-up 15-sample ABBA rounds retain complete slowdown episodes and favor the fused single-chunk candidate in both rounds: **667.9/681.9 mean/median tok/s**, versus 617.3/639.9 for two-chunk execution. Warm TTFT mean/median is 3.08/3.00 s. Ranges are 485.3–700.5 versus 349.9–650.7 tok/s, with every outlier included. This promotes automatic warm 2048 to one stock offset-all chunk with the fused C=8 prologue; cold remains on its prior single-chunk custom path.
+
+Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not. **2048 parity is therefore not claimed.** The core value remains the qualified 667.9 tok/s long-campaign mean. Raw final reports are `target/applerum-parity/best-single-final-*.json`.
 
 ## Rejected preallocated MLA/DSA cache candidate
 
@@ -1151,7 +1155,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.30 | 0.76 | 1.51 | 2.91 |
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
-| This version warm prefill tok/s | 450.7 | 701.7 | 698.4 | 652.7 |
+| This version warm prefill tok/s | 450.7 | 701.7 | 698.4 | 667.9 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 Q8 MLX-VLM prefill tok/s | — | — | — | — |
 | Qwen4 Q8 Splash prefill tok/s | 352.8 | 656.6 | 769.6 | 1011.9 |
@@ -1170,7 +1174,7 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.47 / 3.14 | 4.61 / 4.90 / 4.56 / 5.57 | 27.8 / 104.5 / 224.5 / 367.5 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.47 / 3.08 | 4.61 / 4.90 / 4.56 / 5.57 | 27.8 / 104.5 / 224.5 / 367.5 |
 | Qwen4-35B-A3B Q8 | MLX-VLM, memory-limited | — | — | — |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 

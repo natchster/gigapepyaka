@@ -1876,18 +1876,18 @@ if (thread_index_in_threadgroup == 0) {
     }
 }
 
-fn gather_rhs_enabled(tokens: i32) -> bool {
+fn gather_rhs_enabled(tokens: i32, warm_prefill: bool) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q8_GATHER").as_deref() {
         Ok("rhs") => Some(true),
         Ok("stock") => Some(false),
         _ => None,
     });
-    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024))
+    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024) || (warm_prefill && tokens == 2048))
 }
 
-fn prefer_stock_rhs(tokens: i32) -> bool {
-    matches!(tokens, 512 | 1024)
+fn prefer_stock_rhs(tokens: i32, warm_prefill: bool) -> bool {
+    matches!(tokens, 512 | 1024) || (warm_prefill && tokens == 2048)
 }
 
 fn live_q8_enabled() -> bool {
@@ -1923,7 +1923,7 @@ fn offset_all_enabled() -> bool {
 }
 
 fn stock_offset_all_enabled(tokens: i32, warm_prefill: bool) -> bool {
-    offset_all_enabled() || (warm_prefill && matches!(tokens, 512 | 1024))
+    offset_all_enabled() || (warm_prefill && matches!(tokens, 512 | 1024 | 2048))
 }
 
 fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
@@ -2117,7 +2117,7 @@ impl GroupedExperts {
             x,
             ids,
             sorted,
-            gather_rhs_enabled(x.shape()[0]),
+            gather_rhs_enabled(x.shape()[0], warm_prefill),
             warm_prefill,
         )
     }
@@ -2132,7 +2132,7 @@ impl GroupedExperts {
     ) -> Result<(Array, Option<Array>)> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
-        let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens);
+        let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens, warm_prefill);
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
         let token_indices = Array::arange::<_, u32>(None, tokens, None)?;
@@ -3927,11 +3927,15 @@ mod tests {
                 "tokens={tokens}"
             );
             assert_eq!(
-                gather_rhs_enabled(tokens),
+                gather_rhs_enabled(tokens, false),
                 tokens == 128 || tokens == 512,
                 "tokens={tokens}"
             );
-            assert_eq!(prefer_stock_rhs(tokens), tokens == 512, "tokens={tokens}");
+            assert_eq!(
+                prefer_stock_rhs(tokens, false),
+                tokens == 512,
+                "tokens={tokens}"
+            );
             assert_eq!(
                 large_tiled_eligible(rows, 192),
                 tokens >= 192,
@@ -3945,12 +3949,12 @@ mod tests {
         }
         for tokens in [128, 511, 512, 513, 1023, 1024, 1025, 2048] {
             assert_eq!(
-                gather_rhs_enabled(tokens),
+                gather_rhs_enabled(tokens, false),
                 matches!(tokens, 128 | 512 | 1024),
                 "tokens={tokens}"
             );
             assert_eq!(
-                prefer_stock_rhs(tokens),
+                prefer_stock_rhs(tokens, false),
                 matches!(tokens, 512 | 1024),
                 "tokens={tokens}"
             );
@@ -3980,7 +3984,12 @@ mod tests {
         assert!(stock_offset_all_enabled(512, true));
         assert!(stock_offset_all_enabled(1024, true));
         assert!(!stock_offset_all_enabled(1024, false));
-        assert!(!stock_offset_all_enabled(2048, true));
+        assert!(!stock_offset_all_enabled(2048, false));
+        assert!(stock_offset_all_enabled(2048, true));
+        assert!(!gather_rhs_enabled(2048, false));
+        assert!(gather_rhs_enabled(2048, true));
+        assert!(!prefer_stock_rhs(2048, false));
+        assert!(prefer_stock_rhs(2048, true));
     }
 
     #[test]
