@@ -680,11 +680,11 @@ fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize, warm_prefill:
     static AUTOMATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *MAPPED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("mapped"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_CONV").is_none());
-    forced || (automatic && mapped_cold_short_default(tokens, prompt_tokens, warm_prefill))
+    forced || (automatic && mapped_cold_default(tokens, prompt_tokens, warm_prefill))
 }
 
-fn mapped_cold_short_default(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
-    !warm_prefill && tokens == 19 && prompt_tokens == 19
+fn mapped_cold_default(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
+    !warm_prefill && tokens == prompt_tokens && matches!(tokens, 19 | 512)
 }
 
 fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool {
@@ -2337,21 +2337,21 @@ mod tests {
     }
 
     #[test]
-    fn mapped_convolution_default_is_cold_single_chunk_19_only() {
-        assert!(mapped_cold_short_default(19, 19, false));
+    fn mapped_convolution_default_is_cold_single_chunk_19_or_512_only() {
+        assert!(mapped_cold_default(19, 19, false));
+        assert!(mapped_cold_default(512, 512, false));
         for (tokens, prompt_tokens, warm_prefill) in [
             (19, 19, true),
+            (512, 512, true),
             (18, 18, false),
             (20, 20, false),
+            (511, 511, false),
+            (513, 513, false),
             (19, 38, false),
-            (19, 1024, false),
+            (512, 1024, false),
             (128, 128, false),
         ] {
-            assert!(!mapped_cold_short_default(
-                tokens,
-                prompt_tokens,
-                warm_prefill
-            ));
+            assert!(!mapped_cold_default(tokens, prompt_tokens, warm_prefill));
         }
     }
 
