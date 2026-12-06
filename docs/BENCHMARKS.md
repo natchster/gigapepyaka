@@ -1507,6 +1507,8 @@ The final opt-in probe sets `GIGA_BATCH_SACRIFICIAL_DECODE=on` only for the obse
 
 Whole-process `/usr/bin/time -l` checks include model loading and are separated from those results. They record 638/1,319 total page faults for Gigapepyaka/applerum, so Gigapepyaka does not have more total faults, but it has 145,722/111,895 involuntary context switches. These whole-process counts do not isolate inference and are not causal proof.
 
+A temporary `GIGA_PREFETCH_WEIGHTS=on` experiment sequentially read one byte per mmap page before loading MLX arrays. Control/prefetch model load is **8.35/40.69 s**, TTFT is **2.60/9.09 s**, and load-plus-TTFT is **10.95/49.78 s**. Generation faults rise from 156,511 to 161,376 rather than falling, with 35 page-ins in both arms and exact output hashes. Prefetch is therefore decisively rejected; it neither reduces total startup nor establishes a useful first-touch remedy. Raw reports are `target/prefetch-weights-83dd64f/`.
+
 Combining `GIGA_PROFILE_RESOURCES=1` with `GIGA_PROFILE_PREFILL=1` adds per-phase counters. One cold 19-token run assigns 86,666 faults to attention, 40,825 to input norms, 6,026 to feedforward, and 1,335 to the remaining residual/norm phases. Attention faults are distributed across GDN layers, typically 2,741–2,742 per layer after layer 0; feedforward typically has 60 after layer 0. Thus the later-layer MoE slowdown is not accompanied by a corresponding fault increase, and most first-generation faults occur outside MoE. The counts are consistent with first use of projection-weight storage but do not prove the OS/GPU mapping mechanism. Raw logs are `target/cold-resource-profile-62cb098/giga-all-phase-resources.log`.
 
 ## Cohort recheck at `0d4544e`
