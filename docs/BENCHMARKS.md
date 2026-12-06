@@ -868,6 +868,10 @@ A working-tree opt-in, `GIGA_MOE_Q8_PACKED=prefill`, ported applerum's output-ax
 
 The fresh offset-path ABBA round used seven warmups and five retained samples per process. Separate-projection means were 700.5/667.5 tok/s and packed means were 647.7/632.6 tok/s, pooling to **684.0 versus 640.2 tok/s**. Packed samples ranged from 482.7–675.5 tok/s and controls from 624.1–707.2 tok/s. One-screen stock-packed gate/up with stock down reached 668.0 tok/s (547.4–706.3), while packed stock gate/up with offset down reached 671.2 tok/s (664.7–679.6). Neither qualifies over offset-all or applerum's 704.0 tok/s baseline. Every run retained the required 2048 hash. All candidate code was reverted; raw reports are `target/applerum-parity/packed2048-*.json`.
 
+### Wide offset-BM16 rejection
+
+A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler with BN=64/BK=64 and 128 threads per threadgroup. It preserved each output's reduction order and matched stock MLX bitwise at row/expert boundaries and both GigaChat projection shapes. After two warmups, two 2048 samples reached 648.0/530.1 tok/s (**589.0 mean**), well below the existing path. All warmups/samples retained the required hash. The clear regression did not justify an ABBA campaign; the candidate was reverted. Raw output is `target/applerum-parity/wide2048-smoke.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
