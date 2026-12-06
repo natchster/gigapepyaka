@@ -522,16 +522,20 @@ impl GatedDeltaNet {
         };
         phase = profile_gdn_phase(detail, "recurrence", &[&recurrent_state, &out], phase)?;
 
-        let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
-        let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
-        let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
-        let z = z
-            .reshape(&[tokens, self.shape.num_value_heads, self.shape.head_dim])?
-            .as_dtype(Dtype::Float32)?;
-        let gated = (out * 2.0)
-            .multiply(nn::sigmoid(z)?)?
-            .as_dtype(Dtype::Bfloat16)?
-            .reshape(&[tokens, self.shape.value_size()])?;
+        let gated = if metal_output_norm_enabled() {
+            metal_gated_output_norm(&out, &z, &self.weights.norm_weight, &self.shape)?
+        } else {
+            let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
+            let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
+            let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
+            let z = z
+                .reshape(&[tokens, self.shape.num_value_heads, self.shape.head_dim])?
+                .as_dtype(Dtype::Float32)?;
+            (out * 2.0)
+                .multiply(nn::sigmoid(z)?)?
+                .as_dtype(Dtype::Bfloat16)?
+                .reshape(&[tokens, self.shape.value_size()])?
+        };
         phase = profile_gdn_phase(detail, "output_norm", &[&gated], phase)?;
         let output = self.weights.out_proj.forward(&gated)?;
         profile_gdn_phase(detail, "output_projection", &[&output], phase)?;
@@ -541,6 +545,81 @@ impl GatedDeltaNet {
         self.prefill_warm.set(true);
         Ok(output)
     }
+}
+
+fn metal_gated_output_norm(
+    out: &Array,
+    z: &Array,
+    norm_weight: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<Array> {
+    let tokens = out.shape()[0];
+    assert_eq!(out.shape(), [tokens, shape.num_value_heads, shape.head_dim]);
+    assert_eq!(out.dtype(), Dtype::Float32);
+    assert_eq!(z.dtype(), Dtype::Bfloat16);
+    assert_eq!(norm_weight.dtype(), Dtype::Bfloat16);
+    assert_eq!(norm_weight.shape(), [shape.head_dim]);
+    let out = out.contiguous()?;
+    let rows = tokens * shape.num_value_heads;
+    let kernel = MetalKernel::new(
+        "giga_gdn_output_norm_gate",
+        &["out_in", "z", "weight"],
+        &["gated"],
+        r#"
+#pragma METAL fp math_mode(safe)
+const uint lane = thread_position_in_threadgroup.x;
+const uint row = threadgroup_position_in_grid.x;
+const int token = row / HV;
+const int head = row % HV;
+const int base = row * D + lane * 4;
+float values[4];
+float acc = 0.0f;
+for (int i = 0; i < 4; ++i) {
+    values[i] = float(bfloat(out_in[base + i]));
+    acc += values[i] * values[i];
+}
+acc = simd_sum(acc);
+const float inv_mean = metal::precise::rsqrt(acc / D + 1e-6f);
+const int key_head = head / R;
+for (int i = 0; i < 4; ++i) {
+    const int dim = lane * 4 + i;
+    const float normalized = float(weight[dim]) * (values[i] * inv_mean);
+    const int z_index = token * z_strides[0] + key_head * z_strides[1] +
+        (head % R) * D + dim;
+    const float z_value = float(z[z_index]);
+    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(z_value)));
+    const float sigmoid = z_value < 0 ? y : 1.0f - y;
+    const float scaled = normalized * 2.0f;
+    gated[base + i] = bfloat(scaled * sigmoid);
+}
+"#,
+        MetalKernelOptions {
+            ensure_row_contiguous: false,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: each 32-lane group owns one token/head row and writes four disjoint BF16 values
+        // per lane. Z uses its actual strides, and all input/output indices stay in their shapes.
+        kernel.apply(
+            &[&out, z, norm_weight],
+            &[MetalKernelOutput {
+                shape: vec![tokens, shape.value_size()],
+                dtype: Dtype::Bfloat16,
+            }],
+            (rows * 32, 1, 1),
+            (32, 1, 1),
+            fast::MetalKernelApplyOptions {
+                template_args: vec![
+                    ("D".into(), TemplateArg::Int(shape.head_dim)),
+                    ("R".into(), TemplateArg::Int(shape.head_repeat())),
+                    ("HV".into(), TemplateArg::Int(shape.num_value_heads)),
+                ],
+                ..Default::default()
+            },
+        )?
+    };
+    Ok(outputs.remove(0))
 }
 
 fn profile_gdn_phase(
@@ -575,6 +654,11 @@ fn assert_linear_shape(name: &str, linear: &Linear, outputs: i32, inputs: i32) {
         }
     };
     assert_eq!(actual, [outputs, inputs], "invalid shape for {name}");
+}
+
+fn metal_output_norm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_GDN_OUTNORM").as_deref() == Ok("metal"))
 }
 
 fn legacy_convolution_enabled() -> bool {
@@ -2438,6 +2522,59 @@ mod tests {
                 state.to_vec_cast::<f32>().unwrap(),
                 expected_history.to_vec_cast::<f32>().unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn metal_gated_output_norm_matches_original_bitwise() {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        for tokens in [1, 2, 19, 128] {
+            let out = bf16_array(
+                &diverse_values(
+                    tokens as usize * shape.value_size() as usize,
+                    tokens as u64 + 1,
+                ),
+                &[tokens, shape.num_value_heads, shape.head_dim],
+            )
+            .as_dtype(Dtype::Float32)
+            .unwrap();
+            let qkvz = bf16_array(
+                &diverse_values(
+                    tokens as usize * (shape.num_key_heads * 6 * shape.head_dim) as usize,
+                    tokens as u64 + 101,
+                ),
+                &[tokens, shape.num_key_heads, 6 * shape.head_dim],
+            );
+            let z = qkvz.try_index((.., .., 4 * shape.head_dim..)).unwrap();
+            let norm = bf16_array(
+                &diverse_values(shape.head_dim as usize, 99),
+                &[shape.head_dim],
+            );
+            let original = out
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap()
+                .as_dtype(Dtype::Float32)
+                .unwrap();
+            let norm_fp = norm.as_dtype(Dtype::Float32).unwrap();
+            let normalized = fast::rms_norm(&original, Some(&norm_fp), RMS_EPSILON).unwrap();
+            let z_fp = z
+                .reshape(&[tokens, shape.num_value_heads, shape.head_dim])
+                .unwrap()
+                .as_dtype(Dtype::Float32)
+                .unwrap();
+            let expected = (normalized * 2.0)
+                .multiply(nn::sigmoid(z_fp).unwrap())
+                .unwrap()
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap()
+                .reshape(&[tokens, shape.value_size()])
+                .unwrap();
+            let actual = metal_gated_output_norm(&out, &z, &norm, &shape).unwrap();
+            let actual = actual.to_vec_exact::<bf16>().unwrap();
+            let expected = expected.to_vec_exact::<bf16>().unwrap();
+            for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(actual, expected, "tokens={tokens}, element={index}");
+            }
         }
     }
 

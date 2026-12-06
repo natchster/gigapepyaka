@@ -531,6 +531,24 @@ Round 0 favors the candidate and exceeds applerum, but later rounds reverse and 
 
 A temporary `GIGA_GDN_OUTNORM=compiled` prototype placed the existing BF16→FP32 cast, RMS norm, FP32 sigmoid, multiplication order, and BF16 output cast into a compiled prefill graph. Initial shapeless/fixed-shape versions failed in wrapper reshapes. Moving all reshapes outside the compiled region allowed execution, but the real-width 19-token output failed the graph's bitwise equality check. Compilation therefore does not preserve the required numerics; no real-model benchmark was run and all source changes were removed. No performance claim or default change follows.
 
+### Metal GDN output-norm diagnostic
+
+`GIGA_GDN_OUTNORM=metal` implements a custom 32-lane/four-value-per-lane RMS reduction matching the pinned MLX kernel, including the recurrent-output BF16 round trip, FP32 weights/statistics, precise FP32 sigmoid, and final BF16 cast. Z uses its actual noncontiguous strides. Focused real-width checks at 1/2/19/128 tokens are bitwise; using non-precise `metal::exp` caused a one-ULP mismatch and was corrected to `metal::precise::exp`. Real fixed64 and 2048 hashes match.
+
+Three seven-warmup/five-sample ABBA rounds give:
+
+| 2048 warm metric | Existing graph | Custom Metal |
+|---|---:|---:|
+| Round-0 process means, tok/s | 651.6 / 591.3 | 668.9 / 682.7 |
+| Round-1 process means, tok/s | 699.9 / 692.4 | 622.9 / 694.3 |
+| Round-2 process means, tok/s | 624.1 / 687.7 | 658.1 / 682.5 |
+| Pooled mean/median, tok/s | 657.8 / 690.6 | 668.2 / 680.2 |
+| Mean TTFT, s | 3.22 | 3.10 |
+| Throughput range, tok/s | 313.7–708.7 | 382.1–697.4 |
+| Peak MLX memory, GiB | 39.62 | 39.64 |
+
+All outliers are retained. The 1.6% mean gain comes with a 1.5% median regression and mixed paired directions, so the path remains opt-in and core tables/defaults are unchanged. Raw reports are `target/gdn-outnorm-ab7ae3b/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
