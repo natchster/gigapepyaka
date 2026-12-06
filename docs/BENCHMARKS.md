@@ -217,6 +217,8 @@ Synthetic routed output passes the established `1 + 5%|expected|` tolerance. Dir
 
 A separate cold fixed64 ABBA campaign at `0790478` isolates forced sorted RHS without offset scheduling on the 19-token fixture. The golden hash matches throughout. Generic-layout/RHS pooled TTFT is 2.79/2.81 s, decode is 46.0/45.9 tok/s, and round-trip output is **15.4/15.3 tok/s**, with mixed round directions. Sorted RHS alone is therefore not promoted below 96 tokens. Raw reports are `target/cold19-small-rhs-0790478/`.
 
+A later `GIGA_MOE_PREFILL=unsorted` campaign at `fa675f5` is also neutral-to-slower, pooling to **14.2/13.9 control/unsorted round-trip tok/s** with exact hashes. Both arms retain late cold outliers, including 11.8/11.5 tok/s closing samples, so the result does not establish an outlier remedy. Raw reports are `target/cold19-unsorted-fa675f5/`.
+
 A forced-evaluation applerum profile at 128 attributed about 263.74 ms to MoE, 81.87 ms to GDN, 86.46 ms to GatedNorm, and 33.72 ms to MLA in a 460.24 ms instrumented run. This is phase attribution rather than a production budget. It motivated the routed-projection change instead of treating applerum's newer MLX backend as a sufficient explanation.
 
 The first candidate screen reached 445.7 tok/s, but the initial two-warmup ABBA campaign had first-measurement tails in both arms and failed outlier-inclusive promotion. A fresh quiet-machine campaign with seven warmups was then clean in every process:
