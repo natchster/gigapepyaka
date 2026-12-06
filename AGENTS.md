@@ -16,7 +16,8 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/model.rs`: local package configuration and validation.
 - `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
 - `src/ops.rs`: dense/Q8 linear, GatedNorm, 512-row residual/norm fusion, clipped SwiGLU, soft cap, YaRN.
-- `src/gdn.rs`: DeltaNet decode/prefill, recurrent state, default T=1 prefill-kernel decode and serial prefill kernel, opt-in fused prefill prologue, shape-gated non-NAX C=8 chunked prefill at 512+ tokens, cold single-chunk 19/512 mapped convolution, cold 19-token Metal output norm, and opt-in recurrent/detailed phase profiling.
+- `src/gdn.rs`: DeltaNet Rust bindings, decode/prefill, recurrent state, default T=1 prefill-kernel decode and serial prefill kernel, opt-in fused prefill prologue, shape-gated non-NAX C=8 chunked prefill at 512+ tokens, cold single-chunk 19/512 mapped convolution, cold 19-token Metal output norm, and opt-in recurrent/detailed phase profiling.
+- `src/gdn/metal.rs`: GDN Metal shader sources only; kernel names, tensor bindings, launch geometry, and dispatch remain in `src/gdn.rs`.
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories, and the numerically rejected opt-in split-BF16 prefill `kv_b_proj` diagnostic.
 - `src/moe.rs`: legacy and grouped-Q8 routing/expert execution, including promoted 128-token custom sorted-RHS, 512/1024-token stock sorted-RHS, and cold/warm 512/1024 and warm 2048 offset-all expert execution, opt-in small-M/live-inner diagnostics, and optional batched grouped-weight evaluation.
 - `src/engine.rs`: full 32-layer model, independent state, single/packed prefill, cold-only ordinary prefill→decode pipelining, single/compacted greedy generation, and opt-in per-phase prefill/first-two-step decode profiling.
