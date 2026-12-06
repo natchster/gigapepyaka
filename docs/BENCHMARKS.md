@@ -504,7 +504,9 @@ The initial five-warmup/five-sample screen reached **701.3 tok/s** versus a same
 
 Every warmup/sample hash matches. The favorable pooled median and lower memory do not hide the second-round mean regression or either arm's severe tails; the mapped pooled mean also remained below the then-current 667.9 core result. The path remains an opt-in diagnostic, and defaults/core tables are unchanged. Raw reports are `target/mapped-convolution-73dda5f/{control,mapped-correct,fixed64}.json` and `abba-*.json`.
 
-A later cold-512 qualification used two ABBA rounds with four fresh processes per arm, no warmup, and one sample. Control/mapped round means are 178.9/176.0 then 145.5/151.3 tok/s; pooled throughput is 162.2/163.6 tok/s and TTFT is 3.21/3.15 s. Every hash matches, but the first-round regression and 0.9% pooled difference do not justify cold-only promotion. Raw reports are `target/mapped-cold512-55c1e2b/*.json`.
+A later cold-512 qualification used two ABBA rounds with four fresh processes per arm, no warmup, and one sample. Control/mapped round means are 178.9/176.0 then 145.5/151.3 tok/s; pooled throughput is 162.2/163.6 tok/s and TTFT is 3.21/3.15 s. Every hash matches, but the first-round regression and 0.9% pooled difference do not justify cold-512 promotion. Raw reports are `target/mapped-cold512-55c1e2b/*.json`.
+
+The separate cold 19-token fixed64 fixture does qualify. Two ABBA rounds favor mapped in both rounds: control/mapped pooled TTFT is **2.95/2.82 s**, decode is 45.4/45.8 tok/s, and round-trip output is **14.8/15.3 tok/s**. Every output retains the golden hash. Two subsequent unforced defaults reproduce **45.9 decode / 15.7 round-trip tok/s** with 2.70 s TTFT. Mapped convolution is therefore automatic only for a cold, single-chunk 19-token prompt; explicit `mapped` still forces other shapes, while warm and other cold defaults are unchanged. Raw reports are `target/cold19-mapped-conv-f78ac60/`.
 
 ### Shared-expert asynchronous diagnostic
 
@@ -1503,7 +1505,7 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 
-Refreshed cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/6.75–6.76 s, and Gigapepyaka ranges are 3.23–3.37/3.48–4.18/4.20–4.27/5.39–5.44 s. MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Applerum cold prefill ranges are 31.2–32.1/181.0–183.5/146.7–187.0/302.9–303.4 tok/s; Gigapepyaka ranges are 37.9–39.7/122.5–147.0/239.9–243.7/376.3–380.0 tok/s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 1024 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Current GigaChat raw reports are under `target/full-gigachat-55a032d/`; Qwen reports are under `target/comparison-cold/`.
+Refreshed cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/6.75–6.76 s, and Gigapepyaka ranges are 3.23–3.37/2.98–3.22/4.20–4.27/5.39–5.44 s. MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Applerum cold prefill ranges are 31.2–32.1/181.0–183.5/146.7–187.0/302.9–303.4 tok/s; Gigapepyaka ranges are 37.9–39.7/158.8–170.2/239.9–243.7/376.3–380.0 tok/s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 1024 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Current GigaChat raw reports are under `target/full-gigachat-55a032d/`, with cold 512 updated in `target/cold512-offset-all-141393f/`; Qwen reports are under `target/comparison-cold/`.
 
 ### Cold fixed64 decode and round trip
 
@@ -1513,11 +1515,11 @@ All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with 
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | 16.1 |
-| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 46.0 | 15.5 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 45.9 | 15.7 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
-Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 46.0–46.0 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/15.3–15.7/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current cold defaults are `target/pipeline-decode-0541906/default-cold-*.json`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
+Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 45.7–46.0 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/15.6–15.8/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current cold defaults are `target/cold19-mapped-conv-f78ac60/default-confirm-*.json`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
 
 ## Qwen target comparison
 
