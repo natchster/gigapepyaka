@@ -96,6 +96,8 @@ Preserve materialization/FMA order, accumulation dtype, and BF16 rounding points
 
 Replace the token-slice/stack loop with one depthwise causal-convolution kernel over `[tokens,channels]`. Each output reads at most three history values and three earlier in-chunk values. A small epilogue writes the final three history rows. This removes the 64 MiB logical window tensor at 1K per GDN layer.
 
+An exact `as_strided` window view was also tested, avoiding per-token host slices and the stack while retaining the legacy multiply/sum. It is bitwise on focused and real 2048 checks but regresses to 677.8 tok/s from 707.3, with no memory reduction. Host slice construction is therefore not the dominant legacy convolution cost; the variant was removed.
+
 Applerum instead calls stock MLX `nn.Conv1d`. A pinned `ops::conv1d` probe with equivalent depthwise shapes is numerically rejected: at real-width length 1, channel 0, it produces 29.25 versus the required 29.375 after SiLU, with many other BF16 differences. No real-model timing was run. Stock convolution cannot replace the current BF16 per-tap accumulation under the exact-output contract.
 
 Exact token-blocked direct kernels were also tested at T=2/4/8, reusing four convolution weights across tokens without constructing windows. All real hashes match and 2048 peak memory falls to 38.86 GiB, but mean throughput is 665.0/640.2/643.5 tok/s versus a 707.1 legacy control. T=4 has a favorable 720.3 median but severe retained outliers and a 640.2 mean. Weight reuse and fewer launches do not make this direct design competitive; all variants were removed.

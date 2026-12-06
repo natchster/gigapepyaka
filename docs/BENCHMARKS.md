@@ -435,6 +435,12 @@ The follow-up corrected the ordering to global Q heads, global K heads, global V
 
 The opening control retains severe 411.2 tok/s and 4.98 s outliers; mixed-direct retains 398.5 tok/s and 5.14 s outliers. The clean closing control is faster than both candidates, so neither merits an ABBA campaign. Retaining original and reordered weights also raises mixed-only peak memory. Correctness no longer blocks the corrected layout, but performance does; all repack source changes were removed. Raw reports are `target/mixed-global-442a766/*.json`.
 
+### Strided-window convolution rejection
+
+A temporary `GIGA_GDN_CONV=strided` path replaced per-token slicing/stacking with one overlapping `as_strided` view of `[tokens,4,channels]`, retaining the legacy BF16 multiply/sum/SiLU and history operations. Real-width diverse-value tests at 1/2/3/4/7/8/9/17 tokens match the legacy output and next history bitwise, and every real 2048 hash matches.
+
+Five warmups/five samples produce **677.8/681.5 mean/median tok/s** and 3.02 s mean TTFT, versus **707.3/708.2 tok/s** and 2.90 s for the stacked control. Peak memory is 39.62 GiB in both arms. Host slice elimination does not compensate for slower strided reduction; no ABBA campaign or promotion follows, and the source change was removed. Raw reports are `target/strided-convolution-dfa897a/`.
+
 ### Stock MLX depthwise-convolution numerical rejection
 
 Applerum calls MLX `nn.Conv1d` directly, whereas the current long-prompt fallback explicitly stacks four-row windows, multiplies, and sums with BF16 accumulation. A temporary `GIGA_GDN_CONV=mlx` path used the pinned Rust `ops::conv1d` with `[1,tokens+3,channels]` input, `[channels,4,1]` weights, unit stride/dilation, zero padding, and `groups=channels`, followed by the existing stabilized SiLU and history view.
