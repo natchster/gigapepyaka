@@ -613,6 +613,8 @@ Every output retains the golden hash. Two final fresh default processes reproduc
 
 A later two-round cold fixed64 ABBA campaign tested `GIGA_GDN_CONV=legacy` on the actual 19-token fixture rather than inferring short-prefill behavior from 128-token runs. Direct/legacy TTFT means are **2.79/3.02 s**, round-trip output means are **15.3/14.6 tok/s**, and decode means are 45.7/45.9 tok/s. Both rounds regress in TTFT and round trip; every output retains the golden hash. The legacy window graph therefore does not reduce cold first-use cost, and direct prefill convolution remains the default. Raw reports are `target/cold19-legacy-conv-91f137b/`.
 
+After the mapped-convolution promotion, two further cold fixed64 ABBA rounds tested `GIGA_GDN_PREPARE=fused`. Separate/fused pooled TTFT is 2.77/2.77 s and round-trip output is **15.4/15.4 tok/s** at displayed precision, with opposite paired directions and exact golden hashes. This is a neutral result, not another cold-default promotion. Raw reports are `target/cold19-fused-prepare-9eed35c/`.
+
 ### Shifted-convolution cold-512 rejection and first-use profile
 
 Two fresh-process cold ABBA rounds at 512 tokens reject shifted convolution. Control/shifted round means are 152.7/150.5 and 159.0/151.4 tok/s, pooling to **155.8/150.9 tok/s**, with TTFT means of 3.31/3.39 s. Every hash matches; no cold-only promotion follows. Raw reports are `target/shifted-cold512-564abf0/`.

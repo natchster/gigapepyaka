@@ -110,6 +110,8 @@ Cold short-prefill behavior was also measured directly on the 19-token fixed64 f
 
 Forced residual/GatedNorm fusion likewise does not transfer its cold-512 gain to cold fixed64. Two ABBA rounds have mixed paired directions and regress pooled round-trip output from 15.1 to 14.8 tok/s, with TTFT rising from 2.88 to 2.94 s and exact hashes. It remains default only at 512-row prefill; neither graph fusion nor legacy convolution currently closes the cold short-text gap.
 
+On the later mapped-convolution baseline, forced GDN preparation is also neutral in two cold fixed64 ABBA rounds: pooled TTFT is 2.77 s in both arms and round-trip output is 15.4 tok/s at displayed precision, with opposite paired directions. It remains shape-gated to its existing validated ranges rather than being added to the cold 19-token path.
+
 ### QKVZ row layout
 
 The existing custom dense BM=64 kernel was also isolated to QKVZ at M=2048, a cell missing from the earlier 128–1024-row campaign. It preserves the real hash and 39.62 GiB peak but reaches only 657.8 mean tok/s versus 705.6 for stock MLX. The smaller-shape rejection therefore extends to 2048 QKVZ; the source change was removed.
