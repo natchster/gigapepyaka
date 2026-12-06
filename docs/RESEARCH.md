@@ -106,6 +106,8 @@ Exact token-blocked direct kernels were also tested at T=2/4/8, reusing four con
 
 A distinct 16-token register-ring variant then removed the remaining overlapping activation rereads while preserving bitwise BF16 output/state and both real hashes. It also lowers 2048 peak memory to 38.86 GiB, but a clean five-sample screen regresses from 708.7 to 684.7 mean tok/s, with disjoint 700.4–715.2 control and 675.0–697.6 candidate ranges. Reuse within this scalar per-channel organization is therefore exhausted as a performance direction; lowering memory or nominal loads is insufficient without addressing execution efficiency. The variant was removed after the screen. Full measurements are in `docs/BENCHMARKS.md`.
 
+Cold short-prefill behavior was also measured directly on the 19-token fixed64 fixture. Two ABBA rounds reject legacy convolution: TTFT rises from 2.79 to 3.02 s and round-trip output throughput falls from 15.3 to 14.6 tok/s, with unchanged golden hashes. This rules out the legacy window graph as a cold round-trip remedy and avoids extrapolating the longer-prompt direct/legacy tradeoff to cold text generation.
+
 ### QKVZ row layout
 
 The existing custom dense BM=64 kernel was also isolated to QKVZ at M=2048, a cell missing from the earlier 128–1024-row campaign. It preserves the real hash and 39.62 GiB peak but reaches only 657.8 mean tok/s versus 705.6 for stock MLX. The smaller-shape rejection therefore extends to 2048 QKVZ; the source change was removed.

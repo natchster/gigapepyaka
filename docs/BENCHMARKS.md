@@ -609,6 +609,8 @@ Two cold fixed64 ABBA rounds with no warmup produce:
 
 Every output retains the golden hash. Two final fresh default processes reproduce **46.0 decode / 15.5 round-trip tok/s**, exceeding applerum's 45.1 decode but not its 16.1 round trip. Warm forcing is not promoted: three warm ABBA rounds improve decode from 45.3 to 45.9 tok/s, but round-trip means are 42.8/42.9 candidate/control at displayed precision, with a slight unrounded candidate regression. Warm defaults therefore remain unchanged. Raw reports are `target/pipeline-decode-0541906/`.
 
+A later two-round cold fixed64 ABBA campaign tested `GIGA_GDN_CONV=legacy` on the actual 19-token fixture rather than inferring short-prefill behavior from 128-token runs. Direct/legacy TTFT means are **2.79/3.02 s**, round-trip output means are **15.3/14.6 tok/s**, and decode means are 45.7/45.9 tok/s. Both rounds regress in TTFT and round trip; every output retains the golden hash. The legacy window graph therefore does not reduce cold first-use cost, and direct prefill convolution remains the default. Raw reports are `target/cold19-legacy-conv-91f137b/`.
+
 ### Shifted-convolution cold-512 rejection and first-use profile
 
 Two fresh-process cold ABBA rounds at 512 tokens reject shifted convolution. Control/shifted round means are 152.7/150.5 and 159.0/151.4 tok/s, pooling to **155.8/150.9 tok/s**, with TTFT means of 3.31/3.39 s. Every hash matches; no cold-only promotion follows. Raw reports are `target/shifted-cold512-564abf0/`.
