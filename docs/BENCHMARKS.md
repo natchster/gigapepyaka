@@ -285,7 +285,9 @@ Warm TTFT means are 0.73/1.47/3.14 s, versus 0.79/1.55/3.35 s. All hashes match.
 
 `GIGA_MLA_KV_B=bf16` implements applerum's prefill projection layout: affine Q8 weights are dequantized once at load, reshaped by head, and split into key/value matrices without requantization. Decode and its cache representation are unchanged. A focused five-row synthetic test checks key/value shapes and values against the original composed dense projection within 0.03125 absolute tolerance.
 
-Real seven-token Russian acceptance remains `[9375,10383,2356,3712,783,21900,16]`, but fixed64 SHA-256 changes from `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` to `e983295dec9e5efa84336717df93596b829c06646a3efcb6069f971b984129d7`. This is a numerical rejection, not a no-gain result. No warm/cold timing or promotion claim is made. Raw output is `target/applerum-parity/split-kv-fixed64.json`.
+Real seven-token Russian acceptance remains `[9375,10383,2356,3712,783,21900,16]`, but fixed64 SHA-256 changes from `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` to `e983295dec9e5efa84336717df93596b829c06646a3efcb6069f971b984129d7`. This is a numerical rejection, not a no-gain result. Raw output is `target/applerum-parity/split-kv-fixed64.json`.
+
+A later 2048-specific smoke preserves hash `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`, so one fresh ABBA round measured the path without excusing the fixed64 divergence. Q8 process means are 694.8/611.2 tok/s and BF16 means are 655.6/671.0 tok/s. Pooled means are 653.0 Q8 versus 663.3 BF16 tok/s, but the outlier-heavy control has a 390.7 tok/s sample and pooled medians regress from **690.5 to 663.5 tok/s**. Ranges are 390.7–703.5 versus 651.6–675.0 tok/s, and BF16 peak memory rises from 39.62 to 39.72 GiB. No BF16 sample reaches applerum's 704.0 tok/s, the paired directions conflict, and the median regresses. There is no 2048 promotion or shape-gated exception. Raw reports are `target/applerum-parity/split-kv-2048-*.json`.
 
 ## Expert-offset small-M isolated probe
 
