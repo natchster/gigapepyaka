@@ -1655,6 +1655,8 @@ Warm 2048 blocks promotion. Two ABBA rounds pool to **699.0/697.8 mean/median to
 
 A separate `async` prototype scheduled each stack asynchronously in construction order before the final drain. Its cold 19-token screen improves TTFT from 2.21 to 2.02 s, but warm 2048 regresses from 704.7 to 663.6 tok/s with exact hashes. It is less effective than all-at-once batching on the cold path and was removed rather than retained as another mode.
 
+An `ordered` variant also reversed the combined output list to restore forward layer-allocation order. It regresses cold 19-token TTFT from 2.23 to 2.53 s and warm 2048 from 707.1 to 669.9 tok/s, with exact hashes. Evaluation order is therefore not a sufficient explanation for the batched warm regression; this variant was removed too.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
