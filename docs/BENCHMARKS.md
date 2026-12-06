@@ -882,6 +882,10 @@ A local-only native prototype added `MTLDispatchThreadgroupsIndirectArguments` s
 
 The initial three-sample screen averaged 605.1 tok/s, including one 707.8 tok/s sample and later 608.8/498.6 samples. A separate seven-warmup process averaged 678.1 tok/s. The subsequent fresh ABBA round gave indirect means of 658.5/679.3 tok/s and fixed-grid means of 575.1/553.2 tok/s; the controls retained severe 378.3/371.5 tok/s and other outliers. Indirect avoids those control tails in this round but still does not reach applerum's 704.0 tok/s baseline or establish an improvement over the established 667.9 tok/s current result. No native dependency or source change was promoted. Stock MLX was rebuilt after reversion. Ignored patches are `target/applerum-parity/indirect-{native,rust}.patch`; raw reports are `indirect-2048-*.json` and `indirect2048-abba-*.json` in the same directory.
 
+### Single-chunk 2048 inverse-scatter rejection
+
+The current single-chunk path was also screened with `GIGA_MOE_INVERSE=scatter`, rather than extending the old two-chunk rejection unchanged. The three-warmup screen reached **708.6 tok/s** over three stable samples, but the required full ABBA round did not reproduce it. Argsort process means were 685.1/693.9 tok/s and scatter means were 668.2/614.4 tok/s, pooling to **689.5 versus 641.3 tok/s**. Scatter retained 423.9/583.7 tok/s outliers and ranged from 423.9–693.0 tok/s; controls ranged from 672.9–699.6 tok/s. Every output retained the required hash. No second campaign or promotion is justified. Raw reports are `target/applerum-parity/scatter-2048-current.json` and `scatter2048-abba-r0-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
