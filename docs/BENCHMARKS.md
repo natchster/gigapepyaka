@@ -876,6 +876,12 @@ A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler
 
 A separate `GIGA_MOE_Q8_OFFSET_LIVE=on` candidate skipped the second 8-row MMA fragment whenever a tile had at most eight live rows. Focused boundary and GigaChat-shape tests matched stock MLX bitwise. Three warm 2048 samples after three warmups reached 663.4/663.5/660.8 tok/s (**662.6 mean**) with the required hash throughout. This stable but slower result does not support promotion or an ABBA campaign; all source changes were reverted. Raw output is `target/applerum-parity/offset-live-2048-smoke.json`.
 
+### Offset gate/up/SwiGLU fusion rejection
+
+A temporary `GIGA_MOE_Q8_OFFSET_FUSED=on` kernel combined occupied BM16 gate/up projections, shared activation tiles, retained independent FP32 accumulators, and applied clipped SwiGLU in the epilogue. Down projection stayed unchanged. The focused fused/separate comparison passed within the established two-BF16-ULP epilogue bound. Its three-warmup screen reached **719.7 tok/s** with the required 2048 hash.
+
+The full seven-warmup ABBA round did not reproduce that screen: separate means were 679.4/690.1 tok/s and fused means were 667.9/684.3 tok/s, pooling to **684.8 versus 676.1 tok/s**. Fused ranged from 662.2–687.3 tok/s and controls from 667.3–692.6 tok/s, with both paired directions regressing. Every output hash matched. No second campaign or promotion is justified; all candidate code was reverted. Raw reports are `target/applerum-parity/offset-fused-2048-smoke.json` and `offset-fused2048-abba-r0-*.json`.
+
 ### Genuine indirect occupied-tile rejection
 
 A local-only native prototype added `MTLDispatchThreadgroupsIndirectArguments` support to the pinned MLX 0.32.2 command encoder. One GPU thread generated packed BM16 descriptors and the three grid counts; only custom kernels explicitly suffixed `_indirect` dispatched through the final grid buffer. Lazy evaluation and existing buffer dependency tracking remained intact. Both focused offset suites matched stock MLX bitwise at small boundaries and GigaChat shapes, and every real 2048 output retained the required hash.
