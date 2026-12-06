@@ -98,6 +98,8 @@ Replace the token-slice/stack loop with one depthwise causal-convolution kernel 
 
 Applerum instead calls stock MLX `nn.Conv1d`. A pinned `ops::conv1d` probe with equivalent depthwise shapes is numerically rejected: at real-width length 1, channel 0, it produces 29.25 versus the required 29.375 after SiLU, with many other BF16 differences. No real-model timing was run. Stock convolution cannot replace the current BF16 per-tap accumulation under the exact-output contract.
 
+Exact token-blocked direct kernels were also tested at T=2/4/8, reusing four convolution weights across tokens without constructing windows. All real hashes match and 2048 peak memory falls to 38.86 GiB, but mean throughput is 665.0/640.2/643.5 tok/s versus a 707.1 legacy control. T=4 has a favorable 720.3 median but severe retained outliers and a 640.2 mean. Weight reuse and fewer launches do not make this direct design competitive; all variants were removed.
+
 ### QKVZ row layout
 
 A load-time `in_proj_qkvz` row permutation was first tested with an incorrect per-head-Q/K/V layout, which changed the real hash; the synthetic fixture initially shared that wrong assumption. Correcting it to global Q heads, global K heads, global V heads, then Z, with `D*R`-wide V heads, makes synthetic mixed/Z/BA outputs bitwise and restores every real 2048 hash. Performance still fails: corrected mixed and mixed+direct average 620.9/616.2 tok/s against a clean closing control of 685.0 tok/s, and mixed-only peak memory rises from 39.62 to 40.36 GiB because original and reordered weights coexist. Both variants were removed. Do not cite the earlier hash change as an inherent row-reordering limitation; the controlling rejection is now measured performance. Raw evidence is in `docs/BENCHMARKS.md`.

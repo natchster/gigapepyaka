@@ -429,6 +429,21 @@ Applerum calls MLX `nn.Conv1d` directly, whereas the current long-prompt fallbac
 
 The real-width diverse-BF16 probe rejects it before any real-model timing: at length 1, channel 0, stock convolution/SiLU produces **29.25** versus the required direct/legacy result **29.375**, with many other BF16 differences. This is an accumulation/rounding incompatibility, not a performance rejection. No hash-changing real run or ABBA campaign was attempted, and all candidate source changes were removed. Applerum's use of stock convolution therefore does not provide an exact-output default for this engine.
 
+### Token-blocked direct-convolution rejection
+
+Temporary `GIGA_GDN_CONV=blocked2|blocked4|blocked` variants processed 2/4/8 tokens per channel thread, loaded the four BF16 convolution weights once per block, and preserved per-token product/addition and SiLU order. Real-width diverse-value tests at lengths 1/2/3/4/7/8/9/17/32 match direct convolution output and next history bitwise for every block size, including ragged tails. Every real 2048 warmup/sample retains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
+
+Five-warmup/five-sample fresh-process screens give:
+
+| 2048 arm | Mean/median tok/s | Throughput range, tok/s | Mean TTFT, s | Peak GiB |
+|---|---:|---:|---:|---:|
+| Legacy control | **707.1 / 707.4** | 700.6–711.2 | **2.90** | 39.62 |
+| T=2 | 665.0 / 663.1 | 661.7–672.5 | 3.08 | 38.86 |
+| T=4 | 640.2 / 720.3 | 378.0–738.1 | 3.41 | 38.86 |
+| T=8 | 643.5 / 672.4 | 509.1–687.7 | 3.22 | 38.86 |
+
+All outliers are retained. T=4's favorable median and samples above applerum do not satisfy the mean/no-regression gate. Every candidate mean trails the control, so no ABBA campaign is justified and all source changes were removed. Lower peak memory alone is not a performance promotion. Raw reports are `target/blocked-convolution-4477e30/*.json`.
+
 ### Mapped-QKVZ direct convolution diagnostic
 
 `GIGA_GDN_CONV=mapped` retains the original QKVZ projection and Z view, but a custom Metal kernel reads global-Q/global-K/global-V channels directly from each token's per-head QKVZ storage. This avoids materializing the mixed Q/K/V concatenation. V channels use the wider value-head width, not the Q/K head width. The focused test covers lengths 1/2/3/4/5/7/8/9/17 at the real 8192-channel shape with diverse BF16 inputs and nonzero history; output and next history match the existing direct kernel bitwise. The real 2048 run retains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`, and a cold fixed64 correctness run retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
