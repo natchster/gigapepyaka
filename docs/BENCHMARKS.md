@@ -900,6 +900,10 @@ The current single-chunk path was also screened with `GIGA_MOE_INVERSE=scatter`,
 
 Four fresh unchanged-current processes used applerum's exact two warmups and five samples. The first two means were 706.8/708.2 tok/s, above its 704.0 baseline, but the next two declined to 686.2/675.9 tok/s. The pooled mean is **694.3 tok/s**, median 700.6, and range 666.5–715.2 tok/s; TTFT averages 2.95 s. Every hash matched. Thus isolated processes can exceed the baseline, but the lead does not persist through the four-process campaign and the completion criterion is not met. The machine remained on AC power with `powermode=2` and no recorded thermal/performance warning; this does not establish the decline's hardware cause. Core values remain unchanged. Raw reports are `target/applerum-parity/current2048-applerum-protocol-*.json`.
 
+### Process-local wired-residency rejection
+
+A temporary `GIGA_WIRED_GIB=40` setting called MLX's process-local `set_wired_limit` before model loading, without changing global `sysctl`. Its three-sample screen reached 722.4 tok/s with exact hashes. Full ABBA default process means were 656.2/697.2 tok/s and wired means were 668.1/689.4 tok/s, pooling to **676.7 versus 678.8 tok/s**. One pair improved and the other regressed, and the candidate remained below applerum's 704.0 tok/s. This is a neutral result, not evidence that wired residency fixes mid-run episodes. The opt-in and all source changes were reverted. Raw reports are `target/applerum-parity/wired40-2048-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
