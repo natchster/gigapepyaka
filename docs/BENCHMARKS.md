@@ -1121,7 +1121,7 @@ The README's current prefill table uses the following sources:
 1. Previous lesa80 Python implementation: 27.0/23.3/7.4 warm tok/s at 128/512/1K; no 2K row.
 2. Current mainstream implementation: applerum revision `1df9ea5fca6b180fb105f1680c5765d7579ec6e4`, with its merged GigaChat4 backport, MLX 0.32.5, and MLX-LM 0.31.3.
 3. This version: the current Rust/MLX/Metal engine.
-4. Qwen4-35B-A3B: local MLX-VLM oQ4e at `1818a053e7a73515b84be7661dd628c4db7e375f`, with ordinary greedy decoding and MTP off.
+4. Qwen4-35B-A3B Q8 at `b53e4e4ca4baad8b669c019e3d84f5235bbc3f91`: MLX-VLM is memory-limited on this 64 GB host; Splash 1.7.6 uses the same local checkpoint through bounded streaming HTTP.
 
 Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, greedy generation, 1024-token prefill chunks, and no tokenizer/server overhead. Two fresh processes per workload, each with two warmups and five samples, produce:
 
@@ -1131,11 +1131,14 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 | Applerum warm prefill tok/s | 422.6 | 675.1 | 676.9 | 704.0 |
 | This version warm prefill tok/s | 450.7 | 646.0 | 656.9 | 624.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
-| Qwen4 local prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
+| Qwen4 Q8 MLX-VLM prefill tok/s | — | — | — | — |
+| Qwen4 Q8 Splash prefill tok/s | 352.8 | 656.6 | 769.6 | 1011.9 |
 
-Applerum deterministic output IDs match this version at every measured size. Local Qwen4 runs use the same raw IDs, MLX 0.32.5, MLX-VLM 0.8.3, 1024-token prefill chunks, and ordinary greedy decoding without MTP. Its warm TTFT means are 0.36/0.81/1.77/3.63 s. The public oMLX session remains a separate oQ4e+MTP cross-check, not the source of the local table.
+Applerum deterministic output IDs match this version at every measured size. Qwen4 Q8 uses 12 shards totaling 59.88 GB. MLX-VLM 0.8.3 reaches about 60.7 GB active MLX memory on this 64 GB host; its partial 128-token run took 70.30–123.65 s under memory pressure and was stopped, so no MLX-VLM Q8 performance result is published. Splash runs text-only with a 40 GB total cap, 24 GB expert budget, 4096-token context, no SSD/persistent cache, GPU prefill, and the pinned local DFlash2 draft at `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`.
 
-For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 45.5/43.1 for this version and 25.4/— for warm previous Python. Local Qwen4 measures **42.4 decode tok/s** and **39.7 round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its fixed64 SHA-256 is `19a4586aa23cacd48fafc48274399fb5fb29ad3d234c2ab376c19466deb888a8`. An earlier 41.5/36.8 result used generated 19-token input and is superseded by the explicit-ID harness. The public oQ4e+MTP session's 37.0 decode tok/s remains a separate cross-check. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py` and `target/qwen_raw_bench.py`.
+Splash warm prefill uses two warmups and five globally unique prompts per size, rejecting every cache hit. Warm TTFT means are 0.36/0.78/1.33/2.02 s and throughput means are 352.8/656.6/769.6/1011.9 tok/s. Cold values pool two fresh servers per size. The earlier local oQ4e results remain historical and are not the current Q8 table. Raw reports are `target/splash-q8-prefill-unique.json` and `target/comparison-cold/splash-*.json`.
+
+For the raw Russian fixed64 fixture, two fresh applerum processes measure **45.2 decode tok/s** and **41.8 round-trip output tok/s**, versus 45.5/43.1 for this version and 25.4/— for warm previous Python. Splash Q8 measures **133.8 warm decode tok/s** and **116.3 warm round-trip output tok/s** on the same explicit 19-ID/64-output fixture, with 64 outputs and `finish_reason=length` in every sample and zero cached tokens. The HTTP harness records output text rather than token IDs, so it does not claim an output-ID hash comparison. The older oQ4e 42.4/39.7 result used the same explicit IDs but is superseded by the Q8 table. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Raw local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py`, `target/qwen_raw_bench.py`, and `target/splash_http_bench.py`. Splash fixed64 reports are `target/splash-q8-fixed64.json` and `target/comparison-cold/splash-fixed64-*.json`.
 
 ### Cross-runtime TTFT and cold prefill
 
@@ -1146,9 +1149,10 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.30 / 0.76 / 1.51 / 2.91 | 2.37 / 3.97 / 5.25 / 5.73 | 54.0 / 138.3 / 195.1 / 357.2 |
 | GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.79 / 1.56 / 3.28 | 4.61 / 4.90 / 4.56 / 5.57 | 27.8 / 104.5 / 224.5 / 367.5 |
-| Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
+| Qwen4-35B-A3B Q8 | MLX-VLM, memory-limited | — | — | — |
+| Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 
-Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; Qwen4 ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Qwen4's first-token hash is `c9ef9bd66be720a334bfda5cb425f28b35f20c5c82cf95c86a41995bdaab34c9` at each size. Raw reports are under `target/comparison-cold/`.
+Cold TTFT ranges for applerum are 2.32–2.43/2.94–4.99/5.22–5.28/5.71–5.75 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Splash cold prefill ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 512 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Raw reports are under `target/comparison-cold/`.
 
 ### Cold fixed64 decode and round trip
 
@@ -1157,11 +1161,12 @@ All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with 
 | Model | Implementation | Cold decode tok/s | Cold round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
-| GigaChat4-37B Q8 | applerum MLX-LM | **44.5** | 16.9 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 44.5 | 16.9 |
 | GigaChat4-37B Q8 | Gigapepyaka, speculation off | 30.6 | 12.9 |
-| Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | **20.7** |
+| Qwen4-35B-A3B Q8 | MLX-VLM, memory-limited | — | — |
+| Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
-Cold decode ranges are 12.4–24.9 Python, 44.3–44.8 applerum, 28.4–31.9 Gigapepyaka, and 38.2–39.2 Qwen4 tok/s. Cold round-trip ranges are 7.2–16.9/16.8–17.1/12.0–13.4/20.3–21.1 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Qwen4's is `19a4586aa23cacd48fafc48274399fb5fb29ad3d234c2ab376c19466deb888a8`; Gigapepyaka retains its golden. Raw reports are `target/comparison-cold/{python,applerum,qwen4}-fixed64-*.json`.
+Cold decode ranges are 12.4–24.9 Python, 44.3–44.8 applerum, 28.4–31.9 Gigapepyaka, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/16.8–17.1/12.0–13.4/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Raw reports are `target/comparison-cold/{python,applerum,qwen4,splash}-fixed64-*.json`.
 
 ## Qwen target comparison
 
