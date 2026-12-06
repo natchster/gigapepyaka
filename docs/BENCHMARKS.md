@@ -838,6 +838,14 @@ The follow-up 15-sample ABBA rounds retain complete slowdown episodes and favor 
 
 Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not. **2048 parity is therefore not claimed.** The core value remains the qualified 667.9 tok/s long-campaign mean. Raw final reports are `target/applerum-parity/best-single-final-*.json`.
 
+### Fixed-grid descriptor scheduling rejection
+
+A working-tree candidate retained the exact offset-BM16 arithmetic but replaced each threadgroup's repeated expert-search loop with GPU-generated `(expert, first row, live rows)` descriptors. This was fixed-grid scheduling, not Splash's indirect occupied-tile dispatch. After correcting a small-shape constant/device address-space error, focused tests at row/expert boundaries and both GigaChat projection shapes matched stock MLX bitwise in original and descriptor modes.
+
+One fresh 2048 ABBA round used seven warmups and five retained samples per process. Control process means were 676.2/661.5 tok/s and descriptor means were 614.0/595.9 tok/s; pooled means were **668.9 versus 605.0 tok/s**. Descriptor samples ranged from 436.9–677.3 tok/s and controls from 591.4–697.6 tok/s. Every warmup/sample retained hash `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. The clear round-level regression did not justify a second campaign, and all candidate source changes were reverted. Raw reports are `target/applerum-parity/tiles-abba-r0-*.json`.
+
+A separate Metal System Trace launch left the benchmark suspended before model loading for over ten minutes and was stopped. It produced no timing or attribution evidence and is not included in any performance result.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
