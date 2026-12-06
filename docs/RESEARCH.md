@@ -112,6 +112,8 @@ Forced residual/GatedNorm fusion likewise does not transfer its cold-512 gain to
 
 On the later mapped-convolution baseline, forced GDN preparation is also neutral in two cold fixed64 ABBA rounds: pooled TTFT is 2.77 s in both arms and round-trip output is 15.4 tok/s at displayed precision, with opposite paired directions. It remains shape-gated to its existing validated ranges rather than being added to the cold 19-token path.
 
+Packed QKVZ+BA projection likewise fails cold fixed64 qualification despite reducing launches. Two ABBA rounds reverse both TTFT and round-trip directions; pooled values are 3.03/2.96 s and 14.6/14.7 tok/s for separate/packed, with exact hashes. This small pooled difference is process variability, not evidence for a new default.
+
 ### QKVZ row layout
 
 The existing custom dense BM=64 kernel was also isolated to QKVZ at M=2048, a cell missing from the earlier 128–1024-row campaign. It preserves the real hash and 39.62 GiB peak but reaches only 657.8 mean tok/s versus 705.6 for stock MLX. The smaller-shape rejection therefore extends to 2048 QKVZ; the source change was removed.

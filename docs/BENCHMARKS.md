@@ -617,6 +617,8 @@ A later two-round cold fixed64 ABBA campaign tested `GIGA_GDN_CONV=legacy` on th
 
 After the mapped-convolution promotion, two further cold fixed64 ABBA rounds tested `GIGA_GDN_PREPARE=fused`. Separate/fused pooled TTFT is 2.77/2.77 s and round-trip output is **15.4/15.4 tok/s** at displayed precision, with opposite paired directions and exact golden hashes. This is a neutral result, not another cold-default promotion. Raw reports are `target/cold19-fused-prepare-9eed35c/`.
 
+A separate two-round campaign tested `GIGA_GDN_PROJECTION=packed` on the same mapped baseline. Separate/packed pooled TTFT is **3.03/2.96 s** and round-trip output is **14.6/14.7 tok/s**, but both metrics reverse direction between rounds. The exact golden hash is retained, and the pooled difference does not satisfy repeatable paired improvement. Packed input projection remains opt-in. Raw reports are `target/cold19-packed-projection-89ef0cc/`.
+
 ### Shifted-convolution cold-512 rejection and first-use profile
 
 Two fresh-process cold ABBA rounds at 512 tokens reject shifted convolution. Control/shifted round means are 152.7/150.5 and 159.0/151.4 tok/s, pooling to **155.8/150.9 tok/s**, with TTFT means of 3.31/3.39 s. Every hash matches; no cold-only promotion follows. Raw reports are `target/shifted-cold512-564abf0/`.
