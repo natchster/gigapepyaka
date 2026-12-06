@@ -172,6 +172,8 @@ The implementation is available behind `GIGA_PREFILL_ASYNC=on`; unset, `off`, an
 
 Forced async/sync comparisons at 512/1024 chunks on a real 2K prompt match logits and every state array bitwise and retain the single-chunk greedy token; a ragged 2049-token partition also matches sparse selections/state, and a second-chunk invalid-token failure preserves the evaluated 1K prefix. Nevertheless, warm 2K improves only from 518.5 to 520.1 tok/s, cold 2K regresses from 307.2 to 293.0 tok/s, and peak memory is unchanged at 39.01 GiB warm and 38.68 GiB cold. The single-chunk 128/512/1K controls confirm run variability rather than a general gain. It therefore remains unpromoted. Full cold/warm, round-trip, memory, hash, and failure-handling evidence is in `docs/BENCHMARKS.md`.
 
+A separate `GIGA_MOE_SHARED_ASYNC=on` experiment overlaps the independent shared-expert MLP with routed work on another GPU stream. It passes a bitwise synthetic check and all real 2048 hashes. Two ABBA rounds pool to 667.4 async versus 652.2 sequential tok/s with neutral medians, but paired directions reverse and both retain severe tails. The mapped-convolution combination also trails a clean control, 682.1 versus 693.9 tok/s. It remains an opt-in diagnostic, not a parity remedy. Full evidence is in `docs/BENCHMARKS.md`.
+
 ## 9. Fused SDPA after cache storage is fixed
 
 Evaluate [MLX fused scaled-dot-product attention](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.fast.scaled_dot_product_attention.html) for dense M=1 decode, dense causal prefill, and selected sparse K/V sets. Probe QK width 192 and V width 128 explicitly and verify lower-right causal alignment with nonzero prefixes.

@@ -475,6 +475,23 @@ Every warmup/sample hash matches. The favorable pooled median and lower memory d
 
 A later cold-512 qualification used two ABBA rounds with four fresh processes per arm, no warmup, and one sample. Control/mapped round means are 178.9/176.0 then 145.5/151.3 tok/s; pooled throughput is 162.2/163.6 tok/s and TTFT is 3.21/3.15 s. Every hash matches, but the first-round regression and 0.9% pooled difference do not justify cold-only promotion. Raw reports are `target/mapped-cold512-55c1e2b/*.json`.
 
+### Shared-expert asynchronous diagnostic
+
+`GIGA_MOE_SHARED_ASYNC=on` constructs the independent shared-expert MLP on a separate GPU stream and schedules it with `async_eval` before routing/routed-expert construction. The final addition preserves the routed/shared dependency and operation order. A focused MoE test matches sequential output bitwise, and every real 2048 warmup/sample retains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
+
+The initial screen reached **682.3 tok/s** versus an outlier-heavy 596.2 control. Two seven-warmup/five-sample ABBA rounds then give:
+
+| 2048 warm metric | Sequential | Shared async |
+|---|---:|---:|
+| Round-0 process means, tok/s | 600.5 / 688.6 | 668.1 / 692.8 |
+| Round-1 process means, tok/s | 706.8 / 612.9 | 691.3 / 617.5 |
+| Pooled mean/median, tok/s | 652.2 / 687.9 | 667.4 / 688.1 |
+| Mean TTFT, s | 3.24 | 3.08 |
+| Throughput range, tok/s | 376.0–713.9 | 534.7–706.2 |
+| Peak MLX memory, GiB | 39.62 | 39.75 |
+
+The pooled mean improves 2.3% and median is neutral, but paired directions reverse and both arms retain severe tails. This fails the repeatable paired-improvement rule. A composed shared-async + mapped-convolution screen reaches 682.1 tok/s versus a clean 693.9 control, with 38.95/39.62 GiB peak; it also regresses and receives no ABBA campaign. The path remains opt-in and defaults/core tables are unchanged. Raw reports are `target/shared-async-c3e7a84/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.

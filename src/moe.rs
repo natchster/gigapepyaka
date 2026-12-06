@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 
 use mlx_rs::{
-    Array, Dtype,
+    Array, Device, Dtype, Stream,
     error::{Exception, Result},
     fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
     nn,
@@ -9,7 +9,7 @@ use mlx_rs::{
         self, GatherQmmOptions, QuantizationMode, QuantizedMatmulOptions,
         indexing::{NewAxis, TryIndexOp},
     },
-    transforms,
+    transforms, with_stream,
 };
 
 use crate::ops::{Linear, Mlp, clipped_swiglu, clipped_swiglu_graph, q8_mlp_graph};
@@ -2549,6 +2549,11 @@ fn packed_moe_decode_enabled() -> bool {
     *PACKED.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() == Ok("packed"))
 }
 
+fn shared_expert_async_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_SHARED_ASYNC").as_deref() == Ok("on"))
+}
+
 fn router_moe_decode_enabled() -> bool {
     static ROUTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ROUTER.get_or_init(|| match std::env::var("GIGA_MOE_DECODE") {
@@ -2683,6 +2688,18 @@ impl Moe {
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
     pub fn forward_chunk(&self, x: &Array) -> Result<Array> {
+        self.forward_chunk_with_shared_async(x, shared_expert_async_enabled())
+    }
+
+    fn forward_chunk_with_shared_async(&self, x: &Array, async_shared: bool) -> Result<Array> {
+        let (shared, _shared_stream) = if async_shared {
+            let stream = Stream::new_with_device(&Device::gpu());
+            let shared = with_stream(&stream, || self.shared_expert.forward(x))?;
+            transforms::async_eval([&shared])?;
+            (Some(shared), Some(stream))
+        } else {
+            (None, None)
+        };
         let warm_prefill = self.prefill_warm.get();
         let routing = if compiled_prefill_router_enabled() {
             self.router.route_chunk_compiled(x)?
@@ -2721,7 +2738,11 @@ impl Moe {
                 .sum_axis(1, false)?
                 .as_dtype(Dtype::Bfloat16)?,
         };
-        let output = routed.add(self.shared_expert.forward(x)?)?;
+        let shared = match shared {
+            Some(shared) => shared,
+            None => self.shared_expert.forward(x)?,
+        };
+        let output = routed.add(shared)?;
         self.prefill_warm.set(true);
         Ok(output)
     }
@@ -4137,6 +4158,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_expert_async_matches_sequential_bitwise() {
+        let sequential = output_fixture();
+        let concurrent = output_fixture();
+        let input = bf16_array(&[0.5, -1.0, 2.0, 0.25], &[2, 2]);
+        let expected = sequential
+            .forward_chunk_with_shared_async(&input, false)
+            .unwrap();
+        let actual = concurrent
+            .forward_chunk_with_shared_async(&input, true)
+            .unwrap();
+        assert_same_output(&actual, &expected);
     }
 
     #[test]
