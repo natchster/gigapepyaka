@@ -297,6 +297,8 @@ A temporary `GIGA_MOE_Q8_OFFSET_PAIR=on` variant co-scheduled gate/up as two pro
 
 A later two-round cold-512 ABBA campaign at `141393f` tested the previously unqualified combined cold scheduler. Control/candidate round means are 160.8/165.2 and 160.1/165.3 tok/s, pooling to **160.5/165.3 tok/s**; mean TTFT is 3.19/3.10 s and peak memory is 37.59/37.60 GiB. Every output retains `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe`. This distinct result does not contradict the cold offset-down-only rejection: gate/up plus down improves both rounds. Offset-all is therefore automatic at 512 tokens in both cold and warm execution, and in warm 1024/2048 chunks; other cold sizes retain their previous paths. `GIGA_MOE_Q8_OFFSETS=all` forces the kernel and `stock` forces stock scheduling. Raw reports are `target/cold512-offset-all-141393f/`.
 
+A later two-round cold-2048 campaign at `6f9322c` explicitly combines `GIGA_MOE_Q8_GATHER=rhs` with `GIGA_MOE_Q8_OFFSETS=all`, since cold 2048 otherwise retains generic/custom execution. Control/candidate pooled throughput is **407.0/395.0 tok/s**, with 5.03/5.19 s TTFT and 39.26/39.25 GiB peak. Every hash matches, but cold throughput regresses, so warm 2048's offset-all path is not extended to cold execution. Raw reports are `target/cold2048-offset-all-6f9322c/`.
+
 ## Split-BF16 `kv_b_proj` numerical rejection
 
 `GIGA_MLA_KV_B=bf16` implements applerum's prefill projection layout: affine Q8 weights are dequantized once at load, reshaped by head, and split into key/value matrices without requantization. Decode and its cache representation are unchanged. A focused five-row synthetic test checks key/value shapes and values against the original composed dense projection within 0.03125 absolute tolerance.
