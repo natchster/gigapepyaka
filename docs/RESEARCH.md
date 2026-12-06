@@ -178,6 +178,8 @@ The official dense-prefill/K-only-indexer handoff skips query-side DSA work thro
 
 GDN projection/prologue/layout fusion and factored GatedNorm are plausible secondary experiments, but official evidence is CUDA/H800 and mostly larger shapes. One reported 128-row prologue microkernel gain produced only 0.364% end-to-end improvement at 1K on a different model. A C=64 WY recurrence would change reduction order and requires a separate opt-in; it is not a default candidate. Preserve `gdn_round_beta_to_input_dtype=True`, recurrent state, BF16 convolution products, FP32 statistics, and all reduction/cast boundaries. NVIDIA FlashInfer, DeepGEMM, FP8-KV, TP/EP scheduling, and warp-tile settings are not portable recommendations.
 
+The open [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), refreshed 2026-12-06, targets NAX C=16 with masked Neumann/residual inversion, WS reassociation, fewer K loads, and less scaling. Its reported M5 gains do not transfer directly to M4 Pro. I tested only the C=8-compatible WS reassociation, `K·S` before `Tinv·(K·S)`: tests and real hashes passed, but full ABBA candidate means were 666.4/680.1 tok/s and the pooled median regressed, so it was reverted. The remaining NAX inversion and load/scaling changes have not been ported and require their own exact-output experiments.
+
 ### Model and backend pins
 
 The Q8 repository remains at `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`; BF16 methodology remains at `42273b290500138935910b4dd5f388d48cfd3412`. No newer weights, `generate.py`, benchmark scripts, or DFlash artifacts exist to adopt. DFlash hashes still match the pinned artifact.

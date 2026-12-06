@@ -392,6 +392,12 @@ A temporary `GIGA_GDN_C8_TG` candidate changed only the number of C=8 simdgroups
 
 A temporary `GIGA_GDN_C8_LOOP=rolling` specialization disabled full unrolling only for the outer token-chunk loop, leaving WY arithmetic and all inner loops unchanged. The focused ragged-tail test passed in both modes. A three-warmup screen reached **710.3 tok/s** with the required hash, but full ABBA produced unrolled means of 672.4/690.7 tok/s and rolling means of 664.5/677.1 tok/s, pooling to **681.5 versus 670.8 tok/s**. Both paired directions regressed. Every output hash matched; the candidate was reverted without a second campaign. Raw reports are `target/applerum-parity/rolling-gdn-2048-smoke.json` and `rolling-gdn2048-abba-r0-*.json`.
 
+### Reassociated C=8 WS rejection
+
+Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
+
+Full ABBA original means were 606.1/693.6 tok/s and reassociated means were 666.4/680.1 tok/s. The original arm retained a 384.7 tok/s outlier; pooled means were 649.9 versus **673.2 tok/s**, but pooled medians regressed from 677.3 to 674.0 tok/s and the candidate stayed below applerum's 704.0 baseline. No promotion or second campaign is justified. All source changes were reverted. Raw reports are `target/applerum-parity/reassociated-ws-2048-smoke.json` and `reassociated-ws2048-abba-r0-*.json`.
+
 ## Direct GDN convolution experiment
 
 A working tree based on clean, pushed `aee2310` adds `GIGA_GDN_CONV=direct`. Decode uses one Metal kernel for the implicit history append, four BF16 products with per-tap BF16 accumulation, stabilized BF16 SiLU, and the next `[3,channels]` history. Prefill uses one depthwise causal-convolution kernel over `[tokens,channels]`, reading history and earlier in-chunk values directly and writing the final three history rows in its epilogue. It does not construct the token-slice/window stack. Unset, `legacy`, or any other value retains the exact original convolution path. QKVZ projection rows and recurrent/attention state layouts are unchanged.
