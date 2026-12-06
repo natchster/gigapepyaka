@@ -1503,7 +1503,7 @@ The final opt-in probe sets `GIGA_BATCH_SACRIFICIAL_DECODE=on` only for the obse
 
 ## Evaluator BFS-width rejection
 
-The pinned evaluator reads `MLX_BFS_MAX_WIDTH`, default 20, while constructing its bounded BFS tape. Five-warmup/five-sample warm-2048 screens give **706.9/707.9 mean/median tok/s** at 20, **668.5/664.4** at 8, and **668.1/667.7** at 40. Mean TTFT is 2.90/3.06/3.07 s, and every hash matches. Peak memory is 39.62/39.59/39.74 GiB. Both alternatives regress, so no environment setting or default changes. Raw reports are `target/bfs-width-2048-6422f65/`.
+The pinned evaluator reads `MLX_BFS_MAX_WIDTH`, default 20, while constructing its bounded BFS tape. Five-warmup/five-sample warm-2048 screens give **706.9/707.9 mean/median tok/s** at 20, **668.5/664.4** at 8, and **668.1/667.7** at 40. Mean TTFT is 2.90/3.06/3.07 s, and every hash matches. Peak memory is 39.62/39.59/39.74 GiB. Both alternatives regress. A finer follow-up measures 12/16/24 at **702.7/641.1/647.3 tok/s**, with 2.91/3.20/3.16 s mean TTFT and exact hashes. None exceeds the default 20, so no environment setting or default changes. Raw reports are `target/bfs-width-2048-6422f65/`.
 
 ## Per-generation resource profiling
 
