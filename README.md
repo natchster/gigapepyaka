@@ -135,8 +135,8 @@ Cold values are means of two fresh fixed64 processes.
 
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | **45.1** | **16.1** |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | 26.2 | 11.0 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | **16.1** |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.0** | 15.5 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
@@ -174,6 +174,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. In the refreshed matched campaign it leads warm 128/512/1024 prefill and warm fixed64 decode/round trip, but warm 2048 retains severe outliers and trails. Cold prefill/TTFT favors Gigapepyaka at 128/1024/2048 and applerum at 512; applerum retains the cold fixed64 lead. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw public Qwen parity remains a stretch goal. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished.
+Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. In the refreshed matched campaign it leads warm 128/512/1024 prefill and warm fixed64 decode/round trip, but warm 2048 retains severe outliers and trails. Cold prefill/TTFT favors Gigapepyaka at 128/1024/2048 and applerum at 512; cold fixed64 decode now favors Gigapepyaka, while applerum retains the round-trip lead. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw public Qwen parity remains a stretch goal. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.

@@ -698,7 +698,14 @@ impl GigaChat4 {
                 prompt_ids.len(),
                 draft_state.is_none() && final_moe_row_pruning_enabled(),
             )?;
-            evaluate_prefill_boundary(&hidden, state)?;
+            if pipelined_prefill_decode_enabled(self.prefill_warm.get())
+                && draft_state.is_none()
+                && prompt_ids.len() <= chunk_size
+            {
+                PrefillBoundary::new(&hidden, state).async_evaluate()?;
+            } else {
+                evaluate_prefill_boundary(&hidden, state)?;
+            }
             match draft_state.as_deref_mut() {
                 Some(DraftState::NextN(draft_state)) => {
                     for (offset, &token) in prompt_ids[range.clone()].iter().enumerate() {
@@ -1010,6 +1017,7 @@ impl GigaChat4 {
         speculation: SpeculationMode,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<GenerationResult> {
+        let warm_prefill = self.prefill_warm.get();
         let mut state = self.initial_state()?;
         let mut draft_state = match speculation {
             SpeculationMode::Off => None,
@@ -1029,8 +1037,21 @@ impl GigaChat4 {
             draft_state.as_mut(),
         )?;
         let mut candidate = greedy_candidate(&logits, false)?;
-        candidate.evaluate()?;
-        let prefill_elapsed = prefill_start.elapsed();
+        let pipeline = speculation == SpeculationMode::Off
+            && pipelined_prefill_decode_enabled(warm_prefill)
+            && prompt_ids.len() <= prefill_chunk_size
+            && max_tokens > 1;
+        let mut pipelined_following = None;
+        if pipeline {
+            transforms::async_eval([&candidate.valid, &candidate.token])?;
+            let logits = self.forward_token_for_greedy(&candidate.token, &mut state)?;
+            let following = greedy_candidate(&logits, true)?;
+            transforms::async_eval([&following.valid, &following.token])?;
+            pipelined_following = Some(following);
+        } else {
+            candidate.evaluate()?;
+        }
+        let mut prefill_elapsed = None;
 
         let decode_start = Instant::now();
         let (output_ids, stopped_on_eos, telemetry) = match speculation {
@@ -1038,15 +1059,20 @@ impl GigaChat4 {
                 let mut output_ids = Vec::with_capacity(max_tokens);
                 let mut stopped_on_eos = false;
                 while output_ids.len() < max_tokens {
-                    let following = if output_ids.len() + 1 < max_tokens {
+                    let following = if output_ids.len() + 1 >= max_tokens {
+                        None
+                    } else if let Some(following) = pipelined_following.take() {
+                        Some(following)
+                    } else {
                         let logits = self.forward_token_for_greedy(&candidate.token, &mut state)?;
                         let following = greedy_candidate(&logits, true)?;
                         transforms::async_eval([&following.valid, &following.token])?;
                         Some(following)
-                    } else {
-                        None
                     };
                     let next = candidate.read()?;
+                    if prefill_elapsed.is_none() {
+                        prefill_elapsed = Some(prefill_start.elapsed());
+                    }
                     if next == eos_token_id {
                         stopped_on_eos = true;
                         break;
@@ -1146,6 +1172,7 @@ impl GigaChat4 {
                 )
             }
         };
+        let prefill_elapsed = prefill_elapsed.unwrap_or_else(|| prefill_start.elapsed());
         let decode_elapsed = decode_start.elapsed();
         let output_len = output_ids.len();
         Ok(GenerationResult {
@@ -1294,6 +1321,16 @@ fn evaluate_batch_prefill_boundary(hidden: &Array, states: &[&mut GenerationStat
     }
     transforms::eval(arrays)?;
     Ok(())
+}
+
+fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *MODE.get_or_init(|| match std::env::var("GIGA_PIPELINE_DECODE").as_deref() {
+        Ok("on") => Some(true),
+        Ok("off") => Some(false),
+        _ => None,
+    });
+    forced.unwrap_or(!warm_prefill)
 }
 
 fn async_prefill_enabled() -> bool {
@@ -1753,6 +1790,12 @@ mod tests {
             greedy(&expected_logits).unwrap()
         );
         compare_generation_states(&actual_state, &expected_state);
+    }
+
+    #[test]
+    fn decode_pipeline_defaults_to_cold_only() {
+        assert!(pipelined_prefill_decode_enabled(false));
+        assert!(!pipelined_prefill_decode_enabled(true));
     }
 
     #[test]

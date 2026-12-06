@@ -584,6 +584,23 @@ A separate four-row-per-threadgroup variant with shared FP32 RMS weights was tes
 
 Cold fixed64 screens for default, legacy recurrence, eager router, and both produce 35.1/33.3/37.0/33.6 decode tok/s and 14.7/13.9/14.9/14.6 round-trip output tok/s; all hashes match. Two eager-router ABBA rounds then pool to **36.0 decode / 14.7 round-trip tok/s**, versus **36.9/15.1** for the default, with mixed paired directions. No first-decode fallback or cold promotion follows. Raw controls are `target/decode-cold-controls-0541906/`.
 
+### Cold-only prefill→decode pipeline promotion
+
+The ordinary single-chunk path now schedules the final prefill boundary, initial greedy candidate, and first following candidate asynchronously before the first token readback. The decode loop reuses that following candidate instead of issuing a duplicate model call. TTFT is recorded when the initial candidate is actually read; round trip remains end-to-end. The default is cold-only, based on model-level prefill state. `GIGA_PIPELINE_DECODE=off` restores the previous path, while `on` forces warm execution for diagnostics. Multi-chunk, batch, NextN, and DFlash remain outside the new path.
+
+Two cold fixed64 ABBA rounds with no warmup produce:
+
+| Cold fixed64 metric | Previous path | Pipelined |
+|---|---:|---:|
+| Decode process rates, tok/s | 36.6 / 37.5 / 36.3 / 38.1 | 46.1 / 45.4 / 46.0 / 46.0 |
+| Mean decode, tok/s | 37.1 | **45.9** |
+| Mean round-trip output, tok/s | 15.5 | 15.6 |
+| Mean TTFT, s | 2.77 | 2.73 |
+| Mean round trip, s | 4.14 | 4.11 |
+| Peak MLX memory, GiB | 37.38 | 37.38 |
+
+Every output retains the golden hash. Two final fresh default processes reproduce **46.0 decode / 15.5 round-trip tok/s**, exceeding applerum's 45.1 decode but not its 16.1 round trip. Warm forcing is not promoted: three warm ABBA rounds improve decode from 45.3 to 45.9 tok/s, but round-trip means are 42.8/42.9 candidate/control at displayed precision, with a slight unrounded candidate regression. Warm defaults therefore remain unchanged. Raw reports are `target/pipeline-decode-0541906/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
@@ -1478,11 +1495,11 @@ All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with 
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | 16.1 |
-| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 26.2 | 11.0 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 46.0 | 15.5 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
-Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 25.3–27.2 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/10.7–11.3/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current GigaChat fixed64 reports are `target/full-gigachat-55a032d/{warm,cold}-fixed64-*.json`; Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
+Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 46.0–46.0 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/15.3–15.7/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current cold defaults are `target/pipeline-decode-0541906/default-cold-*.json`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
 
 ## Qwen target comparison
 
