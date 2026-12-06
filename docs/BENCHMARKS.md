@@ -872,6 +872,10 @@ The fresh offset-path ABBA round used seven warmups and five retained samples pe
 
 A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler with BN=64/BK=64 and 128 threads per threadgroup. It preserved each output's reduction order and matched stock MLX bitwise at row/expert boundaries and both GigaChat projection shapes. After two warmups, two 2048 samples reached 648.0/530.1 tok/s (**589.0 mean**), well below the existing path. All warmups/samples retained the required hash. The clear regression did not justify an ABBA campaign; the candidate was reverted. Raw output is `target/applerum-parity/wide2048-smoke.json`.
 
+### Live-fragment offset-BM16 rejection
+
+A separate `GIGA_MOE_Q8_OFFSET_LIVE=on` candidate skipped the second 8-row MMA fragment whenever a tile had at most eight live rows. Focused boundary and GigaChat-shape tests matched stock MLX bitwise. Three warm 2048 samples after three warmups reached 663.4/663.5/660.8 tok/s (**662.6 mean**) with the required hash throughout. This stable but slower result does not support promotion or an ABBA campaign; all source changes were reverted. Raw output is `target/applerum-parity/offset-live-2048-smoke.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.
