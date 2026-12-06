@@ -30,6 +30,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/tokenizer.rs`: local tokenizer and Jinja chat template.
 - `src/serve.rs`: local HTTP API, bounded queue, serial default and opt-in static cohorts, dedicated generation worker, and per-request streaming/cancellation.
 - `src/serve/parser.rs`: incremental reasoning/content separation, UTF-8-safe marker buffering, GCML tool-call parsing, typed arguments, and malformed-markup fallback; it performs no networking or model execution.
+- `src/serve/request.rs`: chat-request deserialization, model/token/sampling validation, message-content normalization, and reasoning controls; HTTP errors use the parent server's `ApiError`.
 - `src/speculation.rs`: transactional greedy verification, accepted replay, EOS/limit semantics, and speculation telemetry.
 - `src/dflash.rs`: pinned single-file DFlash2 draft loading, five-layer proposals, target-feature context, and candidate selection.
 - `src/main.rs`: CLI and server entry points.
