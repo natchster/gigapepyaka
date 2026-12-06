@@ -104,6 +104,8 @@ Applerum instead calls stock MLX `nn.Conv1d`. A pinned `ops::conv1d` probe with 
 
 Exact token-blocked direct kernels were also tested at T=2/4/8, reusing four convolution weights across tokens without constructing windows. All real hashes match and 2048 peak memory falls to 38.86 GiB, but mean throughput is 665.0/640.2/643.5 tok/s versus a 707.1 legacy control. T=4 has a favorable 720.3 median but severe retained outliers and a 640.2 mean. Weight reuse and fewer launches do not make this direct design competitive; all variants were removed.
 
+A distinct 16-token register-ring variant then removed the remaining overlapping activation rereads while preserving bitwise BF16 output/state and both real hashes. It also lowers 2048 peak memory to 38.86 GiB, but a clean five-sample screen regresses from 708.7 to 684.7 mean tok/s, with disjoint 700.4–715.2 control and 675.0–697.6 candidate ranges. Reuse within this scalar per-channel organization is therefore exhausted as a performance direction; lowering memory or nominal loads is insufficient without addressing execution efficiency. The variant was removed after the screen. Full measurements are in `docs/BENCHMARKS.md`.
+
 ### QKVZ row layout
 
 The existing custom dense BM=64 kernel was also isolated to QKVZ at M=2048, a cell missing from the earlier 128–1024-row campaign. It preserves the real hash and 39.62 GiB peak but reaches only 657.8 mean tok/s versus 705.6 for stock MLX. The smaller-shape rejection therefore extends to 2048 QKVZ; the source change was removed.

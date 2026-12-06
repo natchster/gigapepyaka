@@ -479,6 +479,12 @@ Five-warmup/five-sample fresh-process screens give:
 
 All outliers are retained. T=4's favorable median and samples above applerum do not satisfy the mean/no-regression gate. Every candidate mean trails the control, so no ABBA campaign is justified and all source changes were removed. Lower peak memory alone is not a performance promotion. Raw reports are `target/blocked-convolution-4477e30/*.json`.
 
+### Register-ring direct-convolution rejection
+
+A temporary `GIGA_GDN_CONV=ring` kernel processed 16 tokens per channel thread and kept the four overlapping BF16 inputs in a register ring. Unlike token-blocked direct convolution, it loaded each activation once per block while retaining the four weights and exact per-tap BF16 product/addition, stabilized SiLU, and history semantics. Real-width diverse-value output and next-history tests at 1/2/3/4/7/8/15/16/17/32 tokens match direct convolution bitwise, including block boundaries and ragged tails. Real 2048 and Russian fixed64 hashes match `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` and `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
+
+Five-warmup/five-sample fresh-process 2048 screens give **708.7/710.0 mean/median tok/s** for the control and **684.7/684.5 tok/s** for ring, with ranges of 700.4–715.2 and 675.0–697.6 tok/s. Mean TTFT is 2.89/2.99 s and peak memory is 39.62/38.86 GiB. Every ring sample is slower than every control sample, so reduced activation traffic and lower memory do not overcome the kernel's execution cost. No ABBA campaign or promotion follows, and the source change was removed. Raw reports are `target/ring-convolution/screen-{control,ring}.json`; correctness reports are in the same directory.
+
 ### Mapped-QKVZ direct convolution diagnostic
 
 `GIGA_GDN_CONV=mapped` retains the original QKVZ projection and Z view, but a custom Metal kernel reads global-Q/global-K/global-V channels directly from each token's per-head QKVZ storage. This avoids materializing the mixed Q/K/V concatenation. V channels use the wider value-head width, not the Q/K head width. The focused test covers lengths 1/2/3/4/5/7/8/9/17 at the real 8192-channel shape with diverse BF16 inputs and nonzero history; output and next history match the existing direct kernel bitwise. The real 2048 run retains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`, and a cold fixed64 correctness run retains `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`.
