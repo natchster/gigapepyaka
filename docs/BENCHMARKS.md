@@ -1661,6 +1661,8 @@ A separate `async` prototype scheduled each stack asynchronously in construction
 
 An `ordered` variant also reversed the combined output list to restore forward layer-allocation order. It regresses cold 19-token TTFT from 2.23 to 2.53 s and warm 2048 from 707.1 to 669.9 tok/s, with exact hashes. Evaluation order is therefore not a sufficient explanation for the batched warm regression; this variant was removed too.
 
+A current-code recheck at `874f1f6` reverses the earlier cold benefit. Two fresh-process cold fixed64 ABBA rounds give control/batched means of **7.56/6.78 s model load**, **4.47/5.02 s TTFT**, **44.8/41.7 decode tok/s**, and **10.9/9.8 round-trip output tok/s**. Both candidate processes regress TTFT and round trip despite faster average loading; every hash matches the golden. This rejects cold-only promotion and leaves the flag opt-in. The slower controls retain the transient first-use state rather than replacing the established core values. Raw reports are `target/cold-weight-eval-874f1f6/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
