@@ -296,7 +296,7 @@ A 2026-12-05 probe evaluated the expert-offset scheduler from [MLX PR #4572](htt
 | Gate/up | 3.67 / 3.65 | 3.63 / 3.61 | 3.56–3.81 / 3.52–3.78 |
 | Down | 3.02 / 3.00 | 2.46 / 2.43 | 2.89–3.28 / 2.35–2.72 |
 
-The combined two-gate/up-plus-down time falls 6.1%, primarily from down. This is exact isolated evidence that justifies a down-only scheduler port, not a whole-backend upgrade or an end-to-end performance claim. The 0.32.4 full-model numerical rejection remains controlling. Raw JSONL is under `target/research-qwen4-scheduling/`.
+The combined two-gate/up-plus-down time falls 6.1%, primarily from down. This is exact isolated evidence that justifies a down-only scheduler port, not a whole-backend upgrade or an end-to-end performance claim. The 0.32.4 full-model numerical rejection remains controlling. A later real fixed64 control with `GIGA_GDN_CONV=legacy` still produces `76f05b7dd459224bc72f1b56dcc11c5903e81191ea81dbe9d7c6643b8f9b9fb6`, so direct convolution is not the sole backend incompatibility and no backend timing campaign is justified. Raw output is `target/mlx-backend-3c17f50/fixed64-legacy.json`. Raw JSONL is under `target/research-qwen4-scheduling/`.
 
 ## Down-only expert-offset scheduler experiment
 
@@ -463,7 +463,9 @@ The initial five-warmup/five-sample screen reached **701.3 tok/s** versus a same
 | Throughput range, tok/s | 389.2–710.9 | 408.4–735.1 |
 | Peak MLX memory, GiB | 39.62 | 38.86 |
 
-Every warmup/sample hash matches. The favorable pooled median and lower memory do not hide the second-round mean regression or either arm's severe tails; the mapped pooled mean also remains below the established 667.9 core result. No cold performance campaign or promotion is justified. The path remains an opt-in diagnostic, and defaults/core tables are unchanged. Raw reports are `target/mapped-convolution-73dda5f/{control,mapped-correct,fixed64}.json` and `abba-*.json`.
+Every warmup/sample hash matches. The favorable pooled median and lower memory do not hide the second-round mean regression or either arm's severe tails; the mapped pooled mean also remained below the then-current 667.9 core result. The path remains an opt-in diagnostic, and defaults/core tables are unchanged. Raw reports are `target/mapped-convolution-73dda5f/{control,mapped-correct,fixed64}.json` and `abba-*.json`.
+
+A later cold-512 qualification used two ABBA rounds with four fresh processes per arm, no warmup, and one sample. Control/mapped round means are 178.9/176.0 then 145.5/151.3 tok/s; pooled throughput is 162.2/163.6 tok/s and TTFT is 3.21/3.15 s. Every hash matches, but the first-round regression and 0.9% pooled difference do not justify cold-only promotion. Raw reports are `target/mapped-cold512-55c1e2b/*.json`.
 
 ### Reassociated C=8 WS rejection
 
