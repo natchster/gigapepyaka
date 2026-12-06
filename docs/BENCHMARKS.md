@@ -406,6 +406,8 @@ Two opt-in probes now separate recurrent execution and detailed GDN phases. `GIG
 
 `GIGA_PROFILE_GDN_DETAIL=1` separately evaluates input projection, convolution, preparation, recurrence, output norm, and output projection. Its measured 2048 run assigns **0.537 s** to input projection, 0.235 s to convolution, 0.016 s to preparation, 0.180 s to recurrence, 0.062 s to output norm, and 0.189 s to output projection. The instrumented prefill takes 3.62 s with the required hash. Forced synchronization makes this attribution rather than a production budget. The dominant targets are therefore Q8 input projection and convolution; a C=16 recurrence cannot close the whole applerum gap by itself. Raw files are `target/applerum-parity/gdn-{kernel,detail}-profile-2048.{json,log}`.
 
+The existing packed-input and direct-convolution candidates were then rescreened separately and together on the current single-chunk fused path. Control averaged 691.1 tok/s; direct averaged 584.8 tok/s with a retained 337.9 tok/s outlier, packed averaged 661.4 tok/s, and both averaged 601.6 tok/s. Every hash matched. Neither mechanism nor their combination merits an ABBA campaign, so this profiling does not promote the obvious existing alternatives. Raw reports are `target/applerum-parity/gdn-current-2048-*.json`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
