@@ -345,6 +345,8 @@ A real 128-token test originally bounded pruned final-hidden drift to 0.0625 abs
 
 A later two-round cold fixed64 campaign tested pruning on the mapped-convolution/Metal-output-norm baseline. Full/pruned pooled round-trip output is **15.4/15.4 tok/s** at displayed precision, with a small unrounded candidate gain, but TTFT is 2.78/2.77 s with opposite round directions. Every golden hash matches. The inconsistent TTFT result and tiny round-trip difference do not justify promotion; pruning remains opt-in. Raw reports are `target/cold19-final-row-e35cfbd/`.
 
+A recovered-host requalification at `fe8cbfb` confirms rejection rather than reviving the marginal result: full/pruned means are **15.6/15.5 round-trip tok/s**, with 2.73/2.75 s TTFT and 46.1/45.9 decode tok/s. Every hash matches. Raw reports are `target/cold19-final-row-recheck-fe8cbfb/`.
+
 Warm timing used two fresh-process ABBA rounds at 128 seed-zero tokens, one output token, EOS disabled, two warmups, five samples, and 20 measured samples per arm. All outliers are retained. Throughput means are arithmetic means of per-sample rates. Peak MLX memory is 37.52 GiB in both arms at displayed precision.
 
 | Arm | TTFT mean/median/range, s | Prefill mean/median/range, tok/s |

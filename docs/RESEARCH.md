@@ -299,7 +299,7 @@ The combined two-gate/up-plus-down time falls 6.1%. This is a kernel-only result
 
 1. The down-only expert-offset BM16 port has bitwise stock and real-hash checks. It was inconsistent alone but passes in the exact 128-token prepare/scatter combination and is now shape-gated default behavior at 96–176 tokens after the follow-up range campaign. Do not extend this promotion to live-row or other fusion changes.
 2. The fixed-grid M32/live-inner candidate is implemented and rejected after fixed64 drift and a 265.9 tok/s warm 128 screen. A future retry needs genuine indirect occupied-tile dispatch and a new numerical qualification; keep the <=2-row column path separate because of reduction order.
-3. Final-row pruning remains `GIGA_FINAL_MOE=last-row` for diagnosis only; severe warm tails and mean regressions block promotion despite exact tested output/state. A later cold fixed64 campaign is also neutral at 15.4 tok/s displayed round-trip throughput, with opposite TTFT directions and exact hashes, so it is not a cold-text remedy.
+3. Final-row pruning remains `GIGA_FINAL_MOE=last-row` for diagnosis only; severe warm tails and mean regressions block promotion despite exact tested output/state. A later cold fixed64 campaign is also neutral at 15.4 tok/s displayed round-trip throughput, with opposite TTFT directions and exact hashes, so it is not a cold-text remedy. A recovered-host requalification regresses from 15.6 to 15.5 tok/s, confirming that pruning should remain off.
 4. Broader GDN projection/prologue fusion and causal-convolution prefetch are later, independent experiments. Preserve GigaChat's BF16 beta, FP32 Q/K/decay/state, and exact fallback.
 
 ## 12. Opt-in inventory and combined 128-token promotion
