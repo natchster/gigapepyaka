@@ -494,6 +494,23 @@ The pooled mean improves 2.3% and median is neutral, but paired directions rever
 
 Cold-512 ABBA also rejects the candidate: control/async round means are 159.2/144.3 and 160.2/159.9 tok/s, pooling to **159.7/152.1 tok/s**, with TTFT means of 3.21/3.38 s. Every hash matches, but cold throughput regresses. A thread-local persistent-stream revision was then tested to remove per-layer stream construction. Its warm 2048 mean/median is **629.0/691.6 tok/s**, versus a clean 705.3/705.8 control, with a retained 363.3 tok/s outlier. That revision was reverted; the original opt-in remains unchanged. Raw reports are `target/shared-async-cold512-e731676/` and `target/shared-stream-e731676/`.
 
+### Command-buffer accounting rejection
+
+[MLX PR #4957](https://github.com/ml-explore/mlx/pull/4957) counts new output/temporary allocations rather than input weights when deciding Metal command-buffer commits. A temporary runtime-switchable adaptation preserved the old policy when unset and the candidate policy under `GIGA_CMD_ACCOUNTING=1`. The candidate retained both real fixed64 and 2048 hashes and initially reached a stable 679.6 tok/s.
+
+Two seven-warmup/five-sample ABBA rounds reject it:
+
+| 2048 warm metric | Existing accounting | Output/temp accounting |
+|---|---:|---:|
+| Round-0 process means, tok/s | 645.0 / 676.9 | 515.4 / 660.8 |
+| Round-1 process means, tok/s | 685.7 / 611.2 | 598.0 / 674.5 |
+| Pooled mean/median, tok/s | 654.7 / 674.8 | 612.2 / 661.8 |
+| Mean TTFT, s | 3.17 | 3.50 |
+| Throughput range, tok/s | 403.8–696.9 | 343.3–681.6 |
+| Peak MLX memory, GiB | 39.62 | 39.62 |
+
+All outliers are retained. Candidate tails occur in both rounds and pooled mean/median regress; this is not an outlier remedy. No second campaign or default change follows. The native changes were removed and stock MLX rebuilt. Raw reports are `target/cmd-accounting-e731676/`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.
