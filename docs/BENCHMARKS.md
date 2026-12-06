@@ -207,6 +207,8 @@ A later compiled-router screen on the C=8 plus stock-RHS default measures 627.1/
 
 Raw reports are under `target/applerum-parity/`.
 
+A later two-round cold fixed64 ABBA campaign at `735285a` finds compiled routing neutral: eager/compiled means are **15.9/15.9 round-trip tok/s**, with 2.64/2.65 s TTFT and exact golden hashes. The four eager controls recover to **45.9 decode / 15.9 round-trip tok/s**, with ranges of 45.7–46.0 and 15.9–16.1 respectively, replacing the lower transient default confirmations without hiding the earlier slowdown. Raw reports are `target/cold19-compiled-router-735285a/`.
+
 ## Sorted-RHS applerum parity step
 
 Applerum's `SwitchGLU` gathers sorted activations before quantized expert projections. Gigapepyaka previously supplied `lhs_indices` to gate/up, selecting a different generic gathered-QMM kernel. The new sorted-RHS path gathers activations once and then uses the exact-tested expert-offset BM16 scheduler for gate/up and down. It was initially enabled by default only at 128 tokens; `GIGA_MOE_Q8_GATHER=rhs` forces the layout elsewhere and `stock` restores the prior path. The next section records the independent 512-token stock-RHS promotion.
@@ -1547,17 +1549,17 @@ Refreshed cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/
 
 ### Cold fixed64 decode and round trip
 
-All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with no warmup and two fresh processes per implementation. Python runs the original `old/benchmark.py` ordinary decoder; its first-touch JIT varies sharply between the two processes, so the pooled mean is retained rather than selecting the faster second run.
+All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with no warmup and fresh processes per implementation; the current Gigapepyaka row pools four recovered controls. Python runs the original `old/benchmark.py` ordinary decoder; its first-touch JIT varies sharply between the two processes, so the pooled mean is retained rather than selecting the faster second run.
 
 | Model | Implementation | Cold decode tok/s | Cold round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | 16.1 |
-| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 45.7 | 15.5 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 45.9 | 15.9 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
-Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 45.3–46.1 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/15.4–15.6/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current cold defaults are `target/cold19-metal-outnorm-1475fe4/default-confirm-*.json`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
+Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 45.7–46.0 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/15.9–16.1/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current cold defaults are the four control reports in `target/cold19-compiled-router-735285a/`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
 
 ## Qwen target comparison
 

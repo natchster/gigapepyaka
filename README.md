@@ -131,12 +131,12 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 
 ### Cold decode and round trip
 
-Cold values are means of two fresh fixed64 processes.
+Cold values are means of fresh fixed64 processes.
 
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | **16.1** |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **45.7** | 15.5 |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **45.9** | 15.9 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
