@@ -498,6 +498,8 @@ The strongest caveat is its matched control: optimized fusion averages 599.72 µ
 
 Actionable order for a future native experiment is therefore: first port and measure operand layout/projection tiling under exact arithmetic, then persistent task scheduling, and only then layer fusion. Do not assume the published 6.6–7.2% complete-layer improvements transfer to M4 Pro or Q8. Any production path that bypasses mlx-rs must identify the unsupported operation and reason in a separate `docs/NATIVE.md`, preserve the MLX fallback, and require exact outputs plus repeated end-to-end gains; a claimed 10% kernel improvement alone is not sufficient without that qualification.
 
+An immediate native fusion probe combined mapped convolution, history, Q/K normalization, decay, and beta into one dispatch with exact bitwise output/state and both real hashes. It reduced warm 2048 peak memory to 38.86 GiB but regressed mean/median throughput from 704.5/705.6 to 699.4/698.9 tok/s and was neutral on cold fixed64. The source was removed. This supports Lithos's matched-control warning: fusion itself is not a substitute for faster projection geometry or better execution efficiency.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.

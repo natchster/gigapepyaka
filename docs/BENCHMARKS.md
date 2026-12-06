@@ -606,6 +606,12 @@ A separate four-row-per-threadgroup variant with shared FP32 RMS weights was tes
 
 Cold fixed64 is a separate qualified regime. On the mapped-convolution baseline, two ABBA rounds favor Metal output norm in both rounds: stock/Metal pooled TTFT is **2.82/2.75 s**, decode is 46.0/46.1 tok/s, and round-trip output is **15.3/15.5 tok/s**. Every hash matches. Two unforced defaults then average **45.7 decode / 15.5 round-trip tok/s** with 2.76 s TTFT; their ranges are 45.3–46.1 and 15.4–15.6 tok/s. Metal output norm is therefore automatic only for cold single-chunk 19-token prefill, while warm and other shapes retain the existing graph. Raw reports are `target/cold19-metal-outnorm-1475fe4/`.
 
+### Fused convolution plus GDN prologue rejection
+
+A temporary `GIGA_GDN_CONV_PREPARE=on` native kernel combined mapped QKVZ convolution, history updates, Q/K normalization/repetition, decay, and beta preparation in one dispatch. It writes the full convolution output for a like-for-like fallback comparison. Real-width tests match the existing mapped convolution and fused prologue bitwise at 1/2/19/128/512 tokens in both decay modes, including output and next history. Fixed64 and 2048 real hashes match.
+
+Five-warmup/five-sample warm 2048 screens give **704.5/705.6 mean/median tok/s** for separate kernels and **699.4/698.9 tok/s** for fusion, with ranges of 695.0–711.3 and 683.4–720.7 tok/s. Mean TTFT is 2.91/2.93 s, while peak memory falls from 39.62 to 38.86 GiB. The candidate's favorable peak sample does not overcome mean/median regressions. Two cold fixed64 ABBA rounds are neutral at 4.66/4.65 s TTFT and **10.6/10.6 round-trip tok/s**, with exact hashes. No cold or warm promotion follows, and the source change was removed. Raw reports are `target/fused-conv-prologue-f1e0ebb/`.
+
 ### Cold decode first-use profile and fallback controls
 
 `GIGA_PROFILE_DECODE=1` evaluates and logs every decoder layer for only the first two decode steps. This is synchronized attribution, not production timing. A cold fixed64 run retains golden `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` and assigns **0.547 s** to first-step layer evaluations versus **0.030 s** for the second. GDN layers account for 0.468/0.023 s and MLA for 0.078/0.007 s. The largest first-step layer entry is 0.148 s at layer 13, but no single layer explains the total. Raw logs are `target/decode-profile-0541906/`.
