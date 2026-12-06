@@ -384,6 +384,12 @@ Temporary per-layer evaluation instrumentation measured the third 2048 prefill a
 
 A separate `GIGA_MLA_SDPA=blocked` candidate partitioned dense queries into eight-row calls to reach MLX's vector kernel rather than its full-prefill fallback. Synthetic dense, lower-right causal, nonzero-prefix, and cross-block outputs matched within the existing `2e-6` tolerance, and the real 2048 hash matched. However, one measured prefill after one warmup took **73.58 s (27.8 tok/s)** and peaked at 40.85 GiB. Hundreds of small calls per MLA layer are decisively nonviable. No ABBA campaign was warranted, and all candidate source changes were reverted. The raw report is `target/applerum-parity/blocked-sdpa-2048-smoke.json`.
 
+### Factorized full MLA SDPA rejection
+
+A temporary `GIGA_MLA_SDPA=factorized` path targeted only no-prefix single-chunk dense 2048 execution. It preserved the Q8 `kv_b_proj`, computed scaled FP32 RoPE scores separately, applied causal `-inf` masking, and called full 128×128 SDPA with FP32 non-RoPE Q/K/V and additive RoPE scores. The synthetic GigaChat-width causal test passed within `2e-5`, and every real 2048 hash matched. Its screen averaged 699.6 tok/s with a 39.67 GiB peak.
+
+Full ABBA legacy means were 688.4/646.2 tok/s and factorized means were 632.3/665.1 tok/s, pooling to **667.3 versus 648.7 tok/s**. Both arms retained severe outliers, and the factorized pooled median regressed from 693.3 to 662.2 tok/s. No second campaign or promotion is justified; all candidate source changes were reverted. Raw reports are `target/applerum-parity/factorized-2048-smoke.json` and `factorized2048-abba-r0-*.json`.
+
 ### C=8 threadgroup occupancy screen
 
 A temporary `GIGA_GDN_C8_TG` candidate changed only the number of C=8 simdgroups per threadgroup, with identical arithmetic and an enlarged threadgroup decay array for the eight-group case. Each fresh process used three warmups and three retained samples at 2048. TG=1/2/8 means were 603.5/584.9/663.2 tok/s; the initial default TG=4 control reached 701.2 tok/s and the closing control averaged 573.8 tok/s with a retained 354.2 tok/s outlier. Every output retained the required 2048 hash. No variant improves on the initial control or approaches a repeatable applerum lead, so the candidate was reverted without an ABBA campaign. Raw reports are `target/applerum-parity/gdn-tg2048-*.json`.
