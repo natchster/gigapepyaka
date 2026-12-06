@@ -408,6 +408,12 @@ Two opt-in probes now separate recurrent execution and detailed GDN phases. `GIG
 
 The existing packed-input and direct-convolution candidates were then rescreened separately and together on the current single-chunk fused path. Control averaged 691.1 tok/s; direct averaged 584.8 tok/s with a retained 337.9 tok/s outlier, packed averaged 661.4 tok/s, and both averaged 601.6 tok/s. Every hash matched. Neither mechanism nor their combination merits an ABBA campaign, so this profiling does not promote the obvious existing alternatives. Raw reports are `target/applerum-parity/gdn-current-2048-*.json`.
 
+### Mixed QKVZ row-layout rejection
+
+A temporary `GIGA_GDN_PROJECTION=mixed` prototype reordered each Q8 QKVZ weight, scale, and bias row once at load into convolution-ready `[Q/K/V,Z]`, leaving BA separate. This removed the prefill Q/K/V split and concatenation without changing the projection's M/N/K. A small synthetic Q8 probe matched the original split/concatenate result bitwise at every mixed/Z/BA element. The real 2048 run did not: its first warmup hash was `01b4f6bd5d6a06a7b74a8565ceb4f845afe0ae96a0ac05cf5e86066bf7b538ec`, and later warmups/samples retained `dbf1fa5d51a141c0e99e142d24701cbdbece83fbb03df42417f5d7c69755e365` instead of the required `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. Small-shape bitwise evidence therefore does not certify this real-shape reordering.
+
+The same-binary five-warmup/five-sample screen also regressed: control mean/median throughput was **677.8/707.1 tok/s**, versus **621.6/657.7 tok/s** for mixed layout. Control TTFT averaged 3.04 s with a retained 3.58 s maximum; mixed averaged 3.35 s with a retained 4.32 s maximum. Mixed peak memory was 40.36 GiB versus 39.62 GiB, and model active memory increased because both original and reordered weights remained resident. Numerical rejection and the performance regression independently block promotion; no ABBA campaign was run and all source changes were removed. Raw reports are `target/mixed-projection-ba21925/{control,mixed}.json`.
+
 ### Reassociated C=8 WS rejection
 
 Inspired by [MLX PR #5074](https://github.com/ml-explore/mlx/pull/5074), a temporary `GIGA_GDN_WS=reassociated` path computed `K·S` before `Tinv·(K·S)`, replacing the original `Tinv·K` followed by `W·S`. This is mathematically equivalent but changes floating-point reduction order. The focused ragged-tail recurrence test passed in both modes, and all real 2048 hashes matched. Its screen averaged 704.9 tok/s.

@@ -86,19 +86,19 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 422.6 | **675.1** | **676.9** | **704.0** |
+| GigaChat4-37B Q8 | applerum MLX-LM | 422.6 | 675.1 | 676.9 | **704.0** |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **450.7** | **701.7** | **698.4** | 667.9 |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
-| Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 352.8 | 656.6 | **769.6** | **1011.9** |
+| Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **352.8** | **656.6** | **769.6** | **1011.9** |
 
 ### Warm TTFT, s
 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | **0.76** | **1.51** | **2.91** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | 1.47 | 3.08 |
-| Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 | 0.81 | 1.77 | 3.63 |
-| Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 | 0.78 | **1.33** | **2.02** |
+| GigaChat4-37B Q8 | applerum MLX-LM | 0.30 | 0.76 | 1.51 | **2.91** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | **1.47** | 3.08 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM | **0.36** | 0.81 | 1.77 | 3.63 |
+| Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **0.36** | **0.78** | **1.33** | **2.02** |
 
 ### Warm decode and round trip
 
@@ -107,7 +107,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.2 | 41.8 |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | 45.5 | 43.1 |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **45.5** | **43.1** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 42.4 | 39.6 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **133.8** | **116.3** |
 
@@ -115,8 +115,8 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 54.0 | 138.3 | 195.1 | 357.2 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | 27.8 | 104.5 | 224.5 | 367.5 |
+| GigaChat4-37B Q8 | applerum MLX-LM | **54.0** | **138.3** | 195.1 | 357.2 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 27.8 | 104.5 | **224.5** | **367.5** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 79.5 | 202.6 | 307.5 | 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **135.3** | **342.0** | **515.3** | **1002.6** |
 
@@ -124,8 +124,8 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 2.37 | 3.97 | 5.25 | 5.73 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | 4.61 | 4.90 | 4.56 | 5.57 |
+| GigaChat4-37B Q8 | applerum MLX-LM | **2.37** | **3.97** | 5.25 | 5.73 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | 4.61 | 4.90 | **4.56** | **5.57** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 1.70 | 2.53 | 3.33 | 5.00 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **0.95** | **1.50** | **1.99** | **2.04** |
 
@@ -135,7 +135,7 @@ Cold values are means of two fresh fixed64 processes.
 
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 44.5 | 16.9 |
+| GigaChat4-37B Q8 | applerum MLX-LM | **44.5** | **16.9** |
 | GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | 30.6 | 12.9 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
