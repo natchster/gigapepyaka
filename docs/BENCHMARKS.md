@@ -1501,6 +1501,10 @@ The global GPU performance-state table is usable independently of the missing pr
 
 The final opt-in probe sets `GIGA_BATCH_SACRIFICIAL_DECODE=on` only for the observed local batch path. After prefill, it clones eligible states, performs and reads one full sacrificial decode, discards it, and then executes the unchanged real step. Across three measured cohorts, the sacrificial pass takes 0.57/0.56/0.59 s; real step-0 totals fall to 0.10/0.10/0.10 s and evaluation to 0.09/0.09/0.10 s, matching ordinary later steps. All real IDs/hashes still match. This shows that a first-use runtime/residency transition can be absorbed by equivalent prior work, rather than the real step's token position or graph destruction being inherently slow. It does not distinguish allocator warming from lower-level MLX/Metal runtime initialization. The sacrificial work is included in wall time and gives no net speedup, so it is not promoted. Later clustered stalls and host pressure remain separate from this repeatable transition.
 
+## Evaluator BFS-width rejection
+
+The pinned evaluator reads `MLX_BFS_MAX_WIDTH`, default 20, while constructing its bounded BFS tape. Five-warmup/five-sample warm-2048 screens give **706.9/707.9 mean/median tok/s** at 20, **668.5/664.4** at 8, and **668.1/667.7** at 40. Mean TTFT is 2.90/3.06/3.07 s, and every hash matches. Peak memory is 39.62/39.59/39.74 GiB. Both alternatives regress, so no environment setting or default changes. Raw reports are `target/bfs-width-2048-6422f65/`.
+
 ## Per-generation resource profiling
 
 `GIGA_PROFILE_RESOURCES=1` uses macOS `proc_pidinfo` around generation only. At 19 tokens, the first/second generations record 156,525/23 page faults, 35/1 page-ins, and 9,970/571 context switches. At 2048, the first/second record 163,603/939 faults, 10/4 page-ins, and 18,028/6,531 switches. Low page-ins alongside large fault counts indicate newly touched memory rather than establishing disk paging. In a longer two-warmup/ten-sample 2048 run, measured page faults are 15 or fewer and TTFT stays 2.89–3.10 s, with no severe outlier to attribute. Raw logs are `target/cold-resource-profile-62cb098/`.
