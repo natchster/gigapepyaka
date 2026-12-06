@@ -384,6 +384,10 @@ Temporary per-layer evaluation instrumentation measured the third 2048 prefill a
 
 A separate `GIGA_MLA_SDPA=blocked` candidate partitioned dense queries into eight-row calls to reach MLX's vector kernel rather than its full-prefill fallback. Synthetic dense, lower-right causal, nonzero-prefix, and cross-block outputs matched within the existing `2e-6` tolerance, and the real 2048 hash matched. However, one measured prefill after one warmup took **73.58 s (27.8 tok/s)** and peaked at 40.85 GiB. Hundreds of small calls per MLA layer are decisively nonviable. No ABBA campaign was warranted, and all candidate source changes were reverted. The raw report is `target/applerum-parity/blocked-sdpa-2048-smoke.json`.
 
+### C=8 threadgroup occupancy screen
+
+A temporary `GIGA_GDN_C8_TG` candidate changed only the number of C=8 simdgroups per threadgroup, with identical arithmetic and an enlarged threadgroup decay array for the eight-group case. Each fresh process used three warmups and three retained samples at 2048. TG=1/2/8 means were 603.5/584.9/663.2 tok/s; the initial default TG=4 control reached 701.2 tok/s and the closing control averaged 573.8 tok/s with a retained 354.2 tok/s outlier. Every output retained the required 2048 hash. No variant improves on the initial control or approaches a repeatable applerum lead, so the candidate was reverted without an ABBA campaign. Raw reports are `target/applerum-parity/gdn-tg2048-*.json`.
+
 ## Direct GDN convolution experiment
 
 A working tree based on clean, pushed `aee2310` adds `GIGA_GDN_CONV=direct`. Decode uses one Metal kernel for the implicit history append, four BF16 products with per-tap BF16 accumulation, stabilized BF16 SiLU, and the next `[3,channels]` history. Prefill uses one depthwise causal-convolution kernel over `[tokens,channels]`, reading history and earlier in-chunk values directly and writing the final three history rows in its epilogue. It does not construct the token-slice/window stack. Unset, `legacy`, or any other value retains the exact original convolution path. QKVZ projection rows and recurrent/attention state layouts are unchanged.
