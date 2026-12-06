@@ -918,6 +918,10 @@ A temporary `GIGA_WIRED_GIB=40` setting called MLX's process-local `set_wired_li
 
 A temporary `GIGA_ROUTER_PRECAST=on` path converted each MoE router's BF16 weights and correction bias to FP32 once per layer instead of rebuilding those conversions in warm routing calls. The 192-expert extreme-routing test passed, and every real 2048 hash matched. The initial screen averaged 606.6 tok/s with a retained 483.3 tok/s sample; a separate seven-warmup process averaged **660.7 tok/s** over five samples. There is no repeatable gain or basis for an ABBA campaign, so the source change was reverted. Raw reports are `target/applerum-parity/router-precast-2048-*.json`.
 
+### Counting-sort route scheduling rejection
+
+A temporary `GIGA_MOE_COUNTING=on` kernel replaced both route argsorts and inverse construction with one 256-thread counting sort over 192 experts, emitting sorted IDs, gathered token indices, and inverse restore positions. Synthetic checks covered every route/LHS/inverse mapping, empty experts, and single-expert inputs; every real 2048 hash matched. Its screen averaged 711.2 tok/s, but full ABBA argsort means were 613.0/686.9 tok/s and counting means were 656.4/667.5 tok/s. Pooled counting throughput was **661.9 tok/s**, below applerum, with a slight median regression and no repeatable lead. No second campaign or promotion is justified; the source was reverted. Raw reports are `target/applerum-parity/counting-2048-smoke.json` and `counting2048-abba-r0-*.json`.
+
 ## Rejected preallocated MLA/DSA cache candidate
 
 A working-tree candidate based on clean, pushed `6bd85bb` replaced per-token and per-chunk full-history concatenation with logical lengths and zero-initialized capacity allocated in 256-position increments. Full initial chunks donated their newly produced K/V/index arrays. Later appends used MLX slice updates, and attention/DSA received only the logical prefix. Cloned states retained shared immutable storage until MLX copy-on-write separated an updated branch.

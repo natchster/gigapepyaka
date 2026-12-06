@@ -442,6 +442,14 @@ Splash's GDN prefill scan stages 16 tokens in threadgroup memory and prefetches 
 
 Its INT8 activation passes and reduced-precision state/cache options are not exact-output candidates. Expert streaming is why the Q8 target fits this host, not a speed optimization for the resident GigaChat model. The local occupied-tile result does not establish a GigaChat benefit, and Splash's Qwen throughput does not transfer directly to GigaChat.
 
+## 21. Next distinct candidate: factorized full MLA SDPA
+
+The route-scheduling probes do not close 2048. A counting-sort kernel replacing both argsorts and inverse construction preserved all mappings/hashes but reached only 661.9 tok/s in its pooled ABBA candidate result and was reverted.
+
+The highest-value remaining untested mechanism is applerum's factorized MLA attention. Current code concatenates Q/K to width 192 and uses separate FP32 QK, mask, softmax, and PV operations in `src/mla.rs`. Existing `fast_causal_attention` still presents 192/128, which source inspection shows falls outside the pinned backend's multi-row fused predicate. Applerum instead computes a separate 64-wide RoPE score and invokes SDPA on 128-wide non-RoPE Q/K with 128-wide V in `target/applerum-main/applerum/engine/backports/gigachat4.py:575-592`.
+
+An opt-in dense-2048 experiment should keep the existing Q8 `kv_b_proj`, compute FP32 RoPE scores separately, and pass them as an additive array mask to one full-prefill 128×128 SDPA. Preserve FP32 output and current causal `-inf` semantics, including lower-right alignment for nonzero prefixes. Splitting the dot and fusing softmax/PV change rounding order, so the exact 2048 hash, unchanged state, finite outputs, and unchanged other fixtures are hard gates. The Rust profile's 0.53 s MLA phase provides enough headroom that an 8% MLA improvement could cover roughly the remaining 40 ms gap, but this is an estimate, not evidence. Fused dispatch is source-derived until confirmed by a suitable kernel log or trace.
+
 ## Memory-residency guidance
 
 - Expose active/cache/peak memory and wired/cache limits in profiling before changing allocation policy.
