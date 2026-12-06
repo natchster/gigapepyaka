@@ -22,7 +22,7 @@ Current implementation uses vectorized BK=64, per-expert static 32/48/64-row gro
 | 128 | 0.28 | 453.3 | 0.28 | 3.30 | 38.8 | 3.30 |
 | 512 | 0.73 | 700.3 | 0.73 | 2.81 | 182.4 | 2.81 |
 | 1024 | 1.48 | 692.8 | 1.48 | 4.24 | 241.8 | 4.24 |
-| 2048 | 3.50 | 602.5 | 3.50 | 5.42 | 378.2 | 5.42 |
+| 2048 | 3.19 | 653.2 | 3.19 | 5.42 | 378.2 | 5.42 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -35,7 +35,9 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.44–1.52 s at 1K, and 2.90–4.87 s at 2K. Median TTFT is 0.28/0.73/1.48/3.27 s. Cold TTFT ranges are 3.23–3.37/2.80–2.81/4.20–4.27/5.39–5.44 s; the 512 range comes from the later mapped-convolution default confirmations. Warm 2048 retains severe tails: its per-sample throughput range is 420.3–705.7 tok/s, versus a tight 673.6–699.5 tok/s applerum range. These tails are included in the 602.5 mean and prevent any sustained-parity claim. The earlier non-recurrence rounds remain historical and do not describe this refreshed distribution. All output hashes match across both engines and all warmups/samples.
+Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.44–1.52 s at 1K, and 2.87–4.68 s at 2K. Median TTFT is 0.28/0.73/1.48/2.97 s. Cold TTFT ranges are 3.23–3.37/2.80–2.81/4.20–4.27/5.39–5.44 s; the 512 range comes from the later mapped-convolution default confirmations. Warm 2048 retains severe tails: its per-sample throughput range is 437.4–714.1 tok/s, versus 641.1–698.5 tok/s for applerum. These tails are included in the 653.2 mean and prevent any sustained-parity claim. All output hashes match across both engines and all warmups/samples.
+
+The current 2048 values come from a new matched campaign at `079c8c8`, with two ABBA rounds and five warmups/five samples per fresh process. Gigapepyaka process-mean throughput is 710.0/595.5/618.4/688.8 tok/s, versus 658.1/669.1/687.0/687.4 for applerum. Pooled mean/median TTFT is 3.19/2.97 s for Gigapepyaka and 3.03/3.05 s for applerum; pooled mean throughput is 653.2/675.4 tok/s. Warm round-trip means are 3.19/3.03 s and peak memory is 39.62/38.78 GiB. Every sample and outlier is retained. Raw reports are `target/matched-2048-079c8c8/`.
 
 ## December 2026 128-token research controls
 
@@ -1496,9 +1498,9 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 
 | Metric | 128 | 512 | 1024 | 2048 |
 |---|---:|---:|---:|---:|
-| Applerum warm TTFT, s | 0.31 | 0.76 | 1.51 | 2.98 |
-| Applerum warm prefill tok/s | 419.1 | 671.0 | 678.0 | 686.7 |
-| This version warm prefill tok/s | 453.3 | 700.3 | 692.8 | 602.5 |
+| Applerum warm TTFT, s | 0.31 | 0.76 | 1.51 | 3.03 |
+| Applerum warm prefill tok/s | 419.1 | 671.0 | 678.0 | 675.4 |
+| This version warm prefill tok/s | 453.3 | 700.3 | 692.8 | 653.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 oQ4e MLX-VLM prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 | Qwen4 Q8 Splash prefill tok/s | 352.8 | 656.6 | 769.6 | 1011.9 |
@@ -1518,8 +1520,8 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 | Model | Implementation | Warm TTFT 128/512/1024/2048, s | Cold TTFT 128/512/1024/2048, s | Cold prefill 128/512/1024/2048, tok/s |
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
-| GigaChat4-37B Q8 | applerum MLX-LM | 0.31 / 0.76 / 1.51 / 2.98 | 4.05 / 2.81 / 6.23 / 6.76 | 31.6 / 182.2 / 166.8 / 303.1 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.48 / 3.50 | 3.30 / 2.81 / 4.24 / 5.42 | 38.8 / 182.4 / 241.8 / 378.2 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 0.31 / 0.76 / 1.51 / 3.03 | 4.05 / 2.81 / 6.23 / 6.76 | 31.6 / 182.2 / 166.8 / 303.1 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.48 / 3.19 | 3.30 / 2.81 / 4.24 / 5.42 | 38.8 / 182.4 / 241.8 / 378.2 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 

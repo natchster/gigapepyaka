@@ -48,7 +48,7 @@ Port requirements:
 
 Chunking changes reduction order and must not be assumed bitwise-identical.
 
-The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination reached 701.7/698.4/667.9 in that campaign; the matched `55a032d` refresh now reports 700.3/692.8/602.5, retaining severe 2048 tails. Adding stock sorted-RHS experts at single-chunk 1024 reached 656.9 tok/s in its earlier campaign with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
+The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination reached 701.7/698.4/667.9 in that campaign; the matched campaigns now report 700.3/692.8/653.2, with the later `079c8c8` recheck retaining severe 2048 tails. Adding stock sorted-RHS experts at single-chunk 1024 reached 656.9 tok/s in its earlier campaign with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
 
 The C=8 prologue can also reuse the existing fused Q/K/decay/beta Metal kernel by returning log-decay before exponentiation. Focused inputs and recurrent state/output match bitwise. Repeated warm and cold qualification promotes it only for a single 512-token prompt, reaching **633.8 warm tok/s** with neutral cold behavior. The 1024 campaign gains only 0.3% and has a round-level regression; 2048 regresses in screening, so both retain separate preparation.
 
@@ -378,9 +378,9 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 | 128 | 27.0 | 419.1 | 453.3 |
 | 512 | 23.3 | 671.0 | 700.3 |
 | 1024 | 7.4 | 678.0 | 692.8 |
-| 2048 | — | 686.7 | 602.5 |
+| 2048 | — | 675.4 | 653.2 |
 
-The refreshed matched campaign uses two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Applerum warm TTFT means are 0.31/0.76/1.51/2.98 s, with 2.93–3.04 s at 2048. Gigapepyaka instead retains a 2.90–4.87 s warm 2048 range, so its 602.5 tok/s mean does not support parity. The shorter-prompt means remain ahead of applerum, and every deterministic hash matches.
+The refreshed matched campaigns use two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Applerum warm TTFT means are 0.31/0.76/1.51/3.03 s, with 2.93–3.19 s in the later 2048 recheck. Gigapepyaka retains a 2.87–4.68 s warm 2048 range, so its 653.2 tok/s mean does not support parity. The shorter-prompt means remain ahead of applerum, and every deterministic hash matches.
 
 For raw Russian acceptance IDs with 64 greedy outputs, the refreshed campaign measures **45.0 applerum decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current Gigapepyaka **45.1/1.49/42.7**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
 
