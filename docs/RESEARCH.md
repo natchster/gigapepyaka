@@ -108,6 +108,8 @@ A distinct 16-token register-ring variant then removed the remaining overlapping
 
 Cold short-prefill behavior was also measured directly on the 19-token fixed64 fixture. Two ABBA rounds reject legacy convolution: TTFT rises from 2.79 to 3.02 s and round-trip output throughput falls from 15.3 to 14.6 tok/s, with unchanged golden hashes. This rules out the legacy window graph as a cold round-trip remedy and avoids extrapolating the longer-prompt direct/legacy tradeoff to cold text generation.
 
+Forced residual/GatedNorm fusion likewise does not transfer its cold-512 gain to cold fixed64. Two ABBA rounds have mixed paired directions and regress pooled round-trip output from 15.1 to 14.8 tok/s, with TTFT rising from 2.88 to 2.94 s and exact hashes. It remains default only at 512-row prefill; neither graph fusion nor legacy convolution currently closes the cold short-text gap.
+
 ### QKVZ row layout
 
 The existing custom dense BM=64 kernel was also isolated to QKVZ at M=2048, a cell missing from the earlier 128–1024-row campaign. It preserves the real hash and 39.62 GiB peak but reaches only 657.8 mean tok/s versus 705.6 for stock MLX. The smaller-shape rejection therefore extends to 2048 QKVZ; the source change was removed.
