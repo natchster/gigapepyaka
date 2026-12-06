@@ -594,6 +594,8 @@ All outliers are retained. The 1.6% mean gain comes with a 1.5% median regressio
 
 A separate four-row-per-threadgroup variant with shared FP32 RMS weights was tested as `metal4`. After correcting grid/group dimensions, focused real-width outputs are bitwise and the real 2048 hash matches. Its five-warmup/five-sample screen averages **676.5/672.8 mean/median tok/s**, versus a clean 707.5/707.4 control; peak memory is 39.64/39.62 GiB. No ABBA campaign is justified. The variant was reverted, and only the original one-row diagnostic remains. Raw reports are `target/gdn-outnorm4-1f45145/`.
 
+Cold fixed64 is a separate qualified regime. On the mapped-convolution baseline, two ABBA rounds favor Metal output norm in both rounds: stock/Metal pooled TTFT is **2.82/2.75 s**, decode is 46.0/46.1 tok/s, and round-trip output is **15.3/15.5 tok/s**. Every hash matches. Two unforced defaults then average **45.7 decode / 15.5 round-trip tok/s** with 2.76 s TTFT; their ranges are 45.3–46.1 and 15.4–15.6 tok/s. Metal output norm is therefore automatic only for cold single-chunk 19-token prefill, while warm and other shapes retain the existing graph. Raw reports are `target/cold19-metal-outnorm-1475fe4/`.
+
 ### Cold decode first-use profile and fallback controls
 
 `GIGA_PROFILE_DECODE=1` evaluates and logs every decoder layer for only the first two decode steps. This is synchronized attribution, not production timing. A cold fixed64 run retains golden `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` and assigns **0.547 s** to first-step layer evaluations versus **0.030 s** for the second. GDN layers account for 0.468/0.023 s and MLA for 0.078/0.007 s. The largest first-step layer entry is 0.148 s at layer 13, but no single layer explains the total. Raw logs are `target/decode-profile-0541906/`.
@@ -1525,11 +1527,11 @@ All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with 
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.1 | 16.1 |
-| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 45.9 | 15.7 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 45.7 | 15.5 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
-Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 45.7–46.0 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/15.6–15.8/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current cold defaults are `target/cold19-mapped-conv-f78ac60/default-confirm-*.json`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
+Cold decode ranges are 12.4–24.9 Python, 45.1–45.1 applerum, 45.3–46.1 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/15.7–16.4/15.4–15.6/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current cold defaults are `target/cold19-metal-outnorm-1475fe4/default-confirm-*.json`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
 
 ## Qwen target comparison
 
