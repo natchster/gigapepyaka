@@ -642,6 +642,8 @@ Five-warmup/five-sample warm 2048 screens give **704.5/705.6 mean/median tok/s**
 
 Cold fixed64 screens for default, legacy recurrence, eager router, and both produce 35.1/33.3/37.0/33.6 decode tok/s and 14.7/13.9/14.9/14.6 round-trip output tok/s; all hashes match. Two eager-router ABBA rounds then pool to **36.0 decode / 14.7 round-trip tok/s**, versus **36.9/15.1** for the default, with mixed paired directions. No first-decode fallback or cold promotion follows. Raw controls are `target/decode-cold-controls-0541906/`.
 
+The existing custom dense-Q8 kernel was also exposed below 128 rows as `GIGA_DENSE_Q8=tiled-small`. The real-shape numerical suite now includes M=19, and the candidate retains the golden fixed64 hash. Two fresh cold ABBA pairs give control/candidate means of **8.33/8.32 s model load**, **4.06/4.09 s TTFT**, **45.9/46.0 decode tok/s**, and **11.8/11.7 round-trip output tok/s**. This is neutral to slightly slower and does not qualify for cold-only promotion. Raw reports are `target/cold19-tiled-small-b1a1dd0/`.
+
 ### Cold-only prefill→decode pipeline promotion
 
 The ordinary single-chunk path now schedules the final prefill boundary, initial greedy candidate, and first following candidate asynchronously before the first token readback. The decode loop reuses that following candidate instead of issuing a duplicate model call. TTFT is recorded when the initial candidate is actually read; round trip remains end-to-end. The default is cold-only, based on model-level prefill state. `GIGA_PIPELINE_DECODE=off` restores the previous path, while `on` forces warm execution for diagnostics. Multi-chunk, batch, NextN, and DFlash remain outside the new path.

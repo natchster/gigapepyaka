@@ -85,9 +85,12 @@ impl Linear {
     fn uses_tiled_prefill(&self, x: &Array) -> bool {
         match self {
             Self::Dense { .. } => false,
-            Self::AffineQ8 { weight, .. } => {
-                x.ndim() == 2 && x.shape()[0] >= 128 && dense_q8_tiled_enabled(weight)
-            }
+            Self::AffineQ8 { weight, .. } if x.ndim() == 2 => match dense_q8_tiled_mode(weight) {
+                1 => x.shape()[0] >= 128,
+                2 => true,
+                _ => false,
+            },
+            Self::AffineQ8 { .. } => false,
         }
     }
 
@@ -126,10 +129,14 @@ impl Linear {
     }
 }
 
-fn dense_q8_tiled_enabled(weight: &Array) -> bool {
-    static POLICY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *POLICY.get_or_init(|| std::env::var("GIGA_DENSE_Q8").as_deref() == Ok("tiled"))
-        && weight.ndim() == 2
+fn dense_q8_tiled_mode(weight: &Array) -> u8 {
+    static POLICY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *POLICY.get_or_init(|| match std::env::var("GIGA_DENSE_Q8").as_deref() {
+        Ok("tiled") => 1,
+        Ok("tiled-small") => 2,
+        _ => 0,
+    });
+    if weight.ndim() == 2 { mode } else { 0 }
 }
 
 /// RMS normalization followed by GigaChat's low-rank multiplicative gate.
@@ -592,7 +599,7 @@ mod tests {
                 .map(|index| (index % 7) as f32 * 0.0000625 - 0.0001875)
                 .collect::<Vec<_>>();
             let linear = q8_linear(pack_q8(&quantized), &scales, &biases, rows as i32);
-            for tokens in [128, 512, 1024] {
+            for tokens in [19, 128, 512, 1024] {
                 let x = (0..tokens * inputs)
                     .map(|index| bf16::from_f32((index % 29) as f32 * 0.03125 - 0.4375))
                     .collect::<Vec<_>>();
