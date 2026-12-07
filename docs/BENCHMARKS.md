@@ -1203,9 +1203,7 @@ A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler
 
 `GIGA_MOE_Q8_ORDERED=on` lets the existing warm-2048 offset gate/up kernels read original token rows through `order[row] / 8`, avoiding the 80 MiB sorted-activation temporary per MoE layer. Direct comparisons match the pre-gathered offset path bitwise for skewed routes, empty/all-one experts, BM16 boundaries, and both real projection shapes. Every real 2048 hash matches.
 
-Fresh ABBA processes give control/candidate means of 603.5/637.2 and 593.5/667.8 tok/s. Pooled mean throughput improves from **598.5 to 652.5 tok/s**, but median throughput regresses from **683.1 to 665.5 tok/s**. Mean TTFT improves from 3.59 to 3.16 s, while peak memory is 39.62 GiB in both arms. The mean remains below applerum's 675.4 tok/s core baseline, so the path remains opt-in and no default changes. Raw reports are `target/ordered-offset-8e67282/`.
-
-Order-indexed inputs were also combined with forced Metal output norm. Fresh ABBA control/candidate process means are 647.0/684.0 and 589.8/650.0 tok/s, pooling to **618.4/667.0 tok/s** with medians of **672.6/670.2 tok/s**. Mean TTFT improves from 3.46 to 3.08 s, and peak memory is 39.62/39.64 GiB. The candidate's mean remains below applerum's 675.4 tok/s and its median slightly regresses, so this composition is not promoted. All hashes match. Raw reports are `target/ordered-outnorm-d0fb455/`.
+The original ordered-input campaigns did not explicitly rebuild the non-test executable and are discarded. A rebuilt same-binary ABBA comparison gives control/candidate process means of **687.0/686.5** and **688.2/657.8 tok/s**, pooling to **687.6/672.1 tok/s**. Median throughput is **690.9/689.2 tok/s**, mean TTFT is **2.98/3.06 s**, and peak memory is 39.62/39.69 GiB. Every hash matches. Both mean and median regress, so the path remains opt-in and no default changes. Raw reports are `target/rebuilt-ordered-offset-7fd614c/`. Earlier ordered-input/output-norm combination claims are also discarded under the corrected protocol.
 
 ### Offset-BM32 mixed result
 
