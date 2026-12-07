@@ -492,7 +492,7 @@ The real-width diverse-BF16 probe rejects it before any real-model timing: at le
 
 ### Vectorized direct-convolution rejection
 
-`GIGA_GDN_CONV=vec4` processes four adjacent channels per thread with vector activation loads and products, scalar per-channel tap gathers, and the original scalar SiLU operations. Boundary and ragged tests match the legacy output/history bitwise; real fixed64 and 2048 hashes match. Fresh warm-2048 ABBA processes give control/candidate means of **672.7/666.7 tok/s**, medians of **690.3/666.2 tok/s**, and mean TTFT of 3.07/3.07 s. Peak memory is 39.62 GiB in both arms. Both candidate means trail their controls, so no second campaign or promotion follows. Raw reports are `target/gdn-vec4-ff9de85/`.
+`GIGA_GDN_CONV=vec4` processes four adjacent channels per thread with vector activation loads and products, scalar per-channel tap gathers, and the original scalar SiLU operations. Boundary and ragged tests match the legacy output/history bitwise; real fixed64 and 2048 hashes match. Fresh warm-2048 ABBA processes give control/candidate means of **672.7/666.7 tok/s**, medians of **690.3/666.2 tok/s**, and mean TTFT of 3.07/3.07 s. Peak memory is 39.62 GiB in both arms. Both candidate means trail their controls. A separate cold fixed64 ABBA campaign also regresses: control/candidate TTFT is **3.28/3.51 s** and round-trip output is **13.8/13.1 tok/s**, with exact golden hashes. No warm or cold promotion follows. Raw reports are `target/gdn-vec4-ff9de85/` and `target/gdn-vec4-cold19-4eb3f5e/`.
 
 ### Token-blocked direct-convolution rejection
 
