@@ -479,6 +479,16 @@ impl GigaChat4 {
                 package.weights().tensor_count()
             );
         }
+        if eager_non_moe_weights_enabled() {
+            // Preserve grouped-expert construction and avoid retaining a second raw routed graph
+            // while matching applerum's eager non-MoE parameter loading.
+            let eager = arrays
+                .iter()
+                .filter(|(name, _)| !name.contains(".mlp.experts."))
+                .map(|(_, array)| array)
+                .collect::<Vec<_>>();
+            transforms::eval(eager)?;
+        }
         let mut weights = WeightMap { arrays };
         let embeddings = weights.array("model.embed_tokens.weight")?;
         let final_norm = weights.gated_norm("model.norm")?;
@@ -1484,6 +1494,11 @@ fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
 
 fn async_prefill_enabled() -> bool {
     std::env::var("GIGA_PREFILL_ASYNC").is_ok_and(|value| value.trim().eq_ignore_ascii_case("on"))
+}
+
+fn eager_non_moe_weights_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_EAGER_WEIGHTS").as_deref() == Ok("on"))
 }
 
 fn final_moe_row_pruning_enabled() -> bool {
