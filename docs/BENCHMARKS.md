@@ -671,6 +671,10 @@ After the mapped-convolution promotion, two further cold fixed64 ABBA rounds tes
 
 A separate two-round campaign tested `GIGA_GDN_PROJECTION=packed` on the same mapped baseline. Separate/packed pooled TTFT is **3.03/2.96 s** and round-trip output is **14.6/14.7 tok/s**, but both metrics reverse direction between rounds. The exact golden hash is retained, and the pooled difference does not satisfy repeatable paired improvement. Packed input projection remains opt-in. Raw reports are `target/cold19-packed-projection-89ef0cc/`.
 
+`GIGA_LAYER_PIPELINE=on` tests bounded one-layer-ahead evaluation for cold single-chunk 19-token prefill. Each nonfinal layer snapshots only its hidden output and updated recurrent/attention state; the previous layer drains after the next graph is constructed, with at most one outstanding boundary. Draft, batch, pruning, profiling, and final prefill→decode paths are unchanged. The seven-token acceptance IDs and fixed64 golden hash match.
+
+Fresh ABBA plus independent BAAB campaigns give control/candidate means of **8.38/8.40 s model load**, **3.35/3.26 s TTFT**, **46.0/45.9 decode tok/s**, and **13.6/13.8 round-trip output tok/s**. One BAAB pair regresses round trip from 13.8 to 13.3 tok/s, so the small pooled gain is not repeatable per pair. No cold-only promotion follows; the flag remains a diagnostic. Raw reports are `target/cold19-layer-pipeline-3a5522e/`.
+
 ### Shifted-convolution cold-512 rejection and first-use profile
 
 Two fresh-process cold ABBA rounds at 512 tokens reject shifted convolution. Control/shifted round means are 152.7/150.5 and 159.0/151.4 tok/s, pooling to **155.8/150.9 tok/s**, with TTFT means of 3.31/3.39 s. Every hash matches; no cold-only promotion follows. Raw reports are `target/shifted-cold512-564abf0/`.

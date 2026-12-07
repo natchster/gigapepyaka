@@ -657,19 +657,52 @@ impl GigaChat4 {
         let final_chunk = state.position + tokens.len() == prompt_tokens;
         let profile_run = std::env::var_os("GIGA_PROFILE_PREFILL")
             .map(|_| PREFILL_PROFILE_RUN.fetch_add(1, Ordering::Relaxed));
+        let layer_pipeline = layer_prefill_pipeline_enabled(
+            self.prefill_warm.get(),
+            tokens.len(),
+            prompt_tokens,
+            capture_features,
+            allow_final_moe_row_pruning,
+            profile_run.is_some(),
+        );
+        let mut pending: Option<PrefillBoundary> = None;
         for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
             let prune =
                 allow_final_moe_row_pruning && final_chunk && index + 1 == self.layers.len();
-            x = if prune {
-                layer.forward_chunk_impl(&x, layer_state, prompt_tokens, true)?
+            let next = if prune {
+                layer.forward_chunk_impl(&x, layer_state, prompt_tokens, true)
             } else if let Some(run) = profile_run {
-                layer.forward_chunk_profiled(&x, layer_state, prompt_tokens, index, run)?
+                layer.forward_chunk_profiled(&x, layer_state, prompt_tokens, index, run)
             } else {
-                layer.forward_chunk(&x, layer_state, prompt_tokens)?
+                layer.forward_chunk(&x, layer_state, prompt_tokens)
+            };
+            x = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    if let Some(pending) = pending.take() {
+                        if let Err(cleanup) = pending.evaluate() {
+                            return Err(cleanup.context(format!(
+                                "layer pipeline cleanup failed after layer construction failed: {error:#}"
+                            )));
+                        }
+                    }
+                    return Err(error);
+                }
             };
             if capture_features && DFLASH_TARGET_LAYERS.contains(&index) {
                 features.push(x.clone());
             }
+            if layer_pipeline && index + 1 < self.layers.len() {
+                let boundary = PrefillBoundary::for_layer(&x, layer_state);
+                if let Some(previous) = pending.take() {
+                    previous.evaluate()?;
+                }
+                boundary.async_evaluate()?;
+                pending = Some(boundary);
+            }
+        }
+        if let Some(pending) = pending.take() {
+            pending.evaluate()?;
         }
         state.position = state
             .position
@@ -1327,6 +1360,25 @@ impl PrefillBoundary {
         Self { arrays }
     }
 
+    fn for_layer(hidden: &Array, layer: &LayerState) -> Self {
+        let mut arrays = vec![hidden.clone()];
+        match layer {
+            LayerState::GatedDeltaNet(state) => {
+                arrays.push(state.convolution_history.clone());
+                arrays.push(state.recurrent_state.clone());
+            }
+            LayerState::Mla(state) => {
+                arrays.push(state.keys.clone());
+                arrays.push(state.values.clone());
+                arrays.push(state.index_keys.clone());
+                if let Some(indices) = &state.last_selected_indices {
+                    arrays.push(indices.clone());
+                }
+            }
+        }
+        Self { arrays }
+    }
+
     fn evaluate(&self) -> Result<()> {
         transforms::eval(self.arrays.iter())?;
         Ok(())
@@ -1382,6 +1434,42 @@ fn evaluate_batch_prefill_boundary(hidden: &Array, states: &[&mut GenerationStat
     }
     transforms::eval(arrays)?;
     Ok(())
+}
+
+fn layer_prefill_pipeline_enabled(
+    warm_prefill: bool,
+    chunk_tokens: usize,
+    prompt_tokens: usize,
+    capture_features: bool,
+    allow_final_moe_row_pruning: bool,
+    profiled: bool,
+) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_LAYER_PIPELINE").as_deref() == Ok("on"))
+        && layer_prefill_pipeline_allowed(
+            warm_prefill,
+            chunk_tokens,
+            prompt_tokens,
+            capture_features,
+            allow_final_moe_row_pruning,
+            profiled,
+        )
+}
+
+fn layer_prefill_pipeline_allowed(
+    warm_prefill: bool,
+    chunk_tokens: usize,
+    prompt_tokens: usize,
+    capture_features: bool,
+    allow_final_moe_row_pruning: bool,
+    profiled: bool,
+) -> bool {
+    !warm_prefill
+        && prompt_tokens == 19
+        && chunk_tokens == prompt_tokens
+        && !capture_features
+        && !allow_final_moe_row_pruning
+        && !profiled
 }
 
 fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
@@ -1857,6 +1945,25 @@ mod tests {
     fn decode_pipeline_defaults_to_cold_only() {
         assert!(pipelined_prefill_decode_enabled(false));
         assert!(!pipelined_prefill_decode_enabled(true));
+    }
+
+    #[test]
+    fn layer_pipeline_is_limited_to_unprofiled_cold_single_chunk_19() {
+        assert!(layer_prefill_pipeline_allowed(
+            false, 19, 19, false, false, false
+        ));
+        for args in [
+            (true, 19, 19, false, false, false),
+            (false, 18, 19, false, false, false),
+            (false, 20, 20, false, false, false),
+            (false, 19, 19, true, false, false),
+            (false, 19, 19, false, true, false),
+            (false, 19, 19, false, false, true),
+        ] {
+            assert!(!layer_prefill_pipeline_allowed(
+                args.0, args.1, args.2, args.3, args.4, args.5
+            ));
+        }
     }
 
     #[test]
