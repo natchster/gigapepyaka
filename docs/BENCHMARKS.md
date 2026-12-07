@@ -1215,11 +1215,9 @@ Fresh ABBA plus independent BAAB campaigns give control/candidate process means 
 
 ### Offset BM24 plus Metal output-norm rejection
 
-BM=24 passes the same stock-bitwise boundary and GigaChat-shape comparisons as BM=16/32. Alone, its fresh ABBA screen improves mean warm 2048 throughput from **602.1 to 660.6 tok/s**, but median throughput regresses from **681.7 to 663.7 tok/s**. Both controls retain severe outliers; this is not a promotion. Raw reports are `target/offset-bm24-7fe545c/`.
+BM=24 passes the same stock-bitwise boundary and GigaChat-shape comparisons as BM=16/32. The original campaigns used a non-test executable that was not explicitly rebuilt after each source edit, so those performance claims and the attempted default confirmation are discarded rather than retained as evidence.
 
-Combining BM=24 with forced Metal output norm initially qualifies: the ABBA screen gives **704.2/719.5 control/candidate tok/s**, and an independent BAAB campaign gives candidate wins in both pairs. Across those 20 samples per arm, control/candidate means are **659.6/694.0 tok/s**, medians are **689.9/715.6 tok/s**, and mean TTFT is **3.17/2.99 s**. Every hash matches. This candidate exceeds applerum's 675.4 tok/s core mean in that campaign, but it is not a current default claim.
-
-Final validation reverses the result. Two unforced default processes measure **636.9/414.5 tok/s**, and a later default/forced dispatch check pools to **650.4/635.4 tok/s**, with exact hashes throughout. Peak memory is 39.62/39.64 GiB for default/forced in that check. The automatic promotion was reverted; BM=24 and forced Metal output norm remain opt-in, and the core table is unchanged. Raw reports are `target/offset-bm24-outnorm-7fe545c/`, `target/promoted-2048-bm24-outnorm/`, and `target/promoted-2048-dispatch-check/`.
+A rebuilt same-binary BM24 + Metal-output-norm ABBA screen gives control/candidate process means of **634.7/685.5** and **596.7/623.2 tok/s**. Pooled mean throughput is **615.7/654.3 tok/s**, median throughput is **688.7/686.6 tok/s**, and mean TTFT is **3.53/3.25 s**. Peak memory is 39.62/39.64 GiB and every hash matches. The candidate remains below applerum's 675.4 tok/s core mean and slightly regresses the median, so no promotion follows. Raw reports are `target/rebuilt-bm24-outnorm-c8ee21f/`.
 
 ### Live-fragment offset-BM16 rejection
 

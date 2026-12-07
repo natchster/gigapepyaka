@@ -745,7 +745,7 @@ The newer [MLX PR #5073](https://github.com/ml-explore/mlx/pull/5073) is more ta
 
 An occupied offset-BM32 variant preserves stock-bitwise arithmetic and improves pooled warm 2048 mean from 641.8 to 663.6 tok/s across independent ABBA/BAAB campaigns. Median throughput nevertheless regresses from 688.1 to 677.4 tok/s, one candidate process retains a 386.3 tok/s outlier, and the mean remains below applerum's 675.4 tok/s baseline. It remains an opt-in calibration path rather than a promotion.
 
-BM=24 alone similarly improves mean but not median. Combining it with Metal output norm initially reaches 694.0 tok/s across ABBA/BAAB campaigns, exceeding applerum with exact hashes. That result does not survive final default validation: two unforced processes reach only 636.9/414.5 tok/s, and a later default/forced check gives 650.4/635.4 tok/s. The automatic promotion was reverted. This is a recurrence of changing host/runtime tails, not a demonstrated hardware limit or a valid performance claim.
+The original BM24 campaigns were invalidated by a non-test executable that was not explicitly rebuilt after source edits. A rebuilt BM24 + Metal-output-norm ABBA control/candidate comparison gives 615.7/654.3 tok/s mean and 688.7/686.6 tok/s median, with exact hashes. The candidate remains below applerum and is not promoted. All earlier BM24 performance claims are discarded.
 
 Small-M dense Q8 is also not a cold remedy. An opt-in `tiled-small` path preserves the real-shape M=19 numerical bounds and golden fixed64 hash, but cold ABBA gives 4.06/4.09 s control/candidate TTFT and 11.8/11.7 round-trip tok/s. It remains disabled by default.
 
