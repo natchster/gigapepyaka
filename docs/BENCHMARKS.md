@@ -650,7 +650,7 @@ Five-warmup/five-sample warm 2048 screens give **704.5/705.6 mean/median tok/s**
 
 Cold fixed64 screens for default, legacy recurrence, eager router, and both produce 35.1/33.3/37.0/33.6 decode tok/s and 14.7/13.9/14.9/14.6 round-trip output tok/s; all hashes match. Two eager-router ABBA rounds then pool to **36.0 decode / 14.7 round-trip tok/s**, versus **36.9/15.1** for the default, with mixed paired directions. No first-decode fallback or cold promotion follows. Raw controls are `target/decode-cold-controls-0541906/`.
 
-The existing custom dense-Q8 kernel was also exposed below 128 rows as `GIGA_DENSE_Q8=tiled-small`. The real-shape numerical suite now includes M=19, and the candidate retains the golden fixed64 hash. Two fresh cold ABBA pairs give control/candidate means of **8.33/8.32 s model load**, **4.06/4.09 s TTFT**, **45.9/46.0 decode tok/s**, and **11.8/11.7 round-trip output tok/s**. This is neutral to slightly slower and does not qualify for cold-only promotion. Raw reports are `target/cold19-tiled-small-b1a1dd0/`.
+A temporary `GIGA_DENSE_Q8=tiled-small` path exposed the custom dense-Q8 kernel below 128 rows. Real-shape M=19 bounds passed, but the rebuilt candidate changes fixed64 to `c23f41aa22173f313bdf4c9004c9cfa29c50c18466cd97dce43a28e74b8fdb11` instead of the required golden hash. It also regresses cold control/candidate TTFT to **3.29/3.76 s** and round trip to **13.7/12.6 tok/s**. This is a numerical rejection, and the small-M source was removed. Earlier claims of golden-hash preservation came from a stale executable and were discarded. Raw reports are `target/rebuilt-tiled-small-031e823/`.
 
 ### Cold-only prefill→decode pipeline promotion
 

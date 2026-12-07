@@ -747,7 +747,7 @@ An occupied offset-BM32 variant preserves stock-bitwise arithmetic. Earlier timi
 
 The original BM24 campaigns were invalidated by a non-test executable that was not explicitly rebuilt after source edits. A rebuilt BM24 + Metal-output-norm ABBA control/candidate comparison gives 615.7/654.3 tok/s mean and 688.7/686.6 tok/s median, with exact hashes. The candidate remains below applerum and is not promoted. All earlier BM24 performance claims are discarded.
 
-Small-M dense Q8 is also not a cold remedy. An opt-in `tiled-small` path preserves the real-shape M=19 numerical bounds and golden fixed64 hash, but cold ABBA gives 4.06/4.09 s control/candidate TTFT and 11.8/11.7 round-trip tok/s. It remains disabled by default.
+Small-M dense Q8 is numerically rejected. The rebuilt `tiled-small` candidate changes the fixed64 hash to `c23f41aa22173f313bdf4c9004c9cfa29c50c18466cd97dce43a28e74b8fdb11` and regresses cold TTFT/round trip. Earlier hash-preservation claims came from a stale executable; the source was removed.
 
 A three-way BM24 + shifted-convolution + Metal-output-norm combination reaches only 650.1 tok/s versus a 645.4 control mean at warm 2048, with a 411.8 tok/s candidate outlier. Although its median is slightly higher, it remains below applerum and is not promoted. No scheduler/composition candidate currently establishes a sustained default lead.
 
