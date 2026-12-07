@@ -1167,6 +1167,22 @@ fn ordered_offset_enabled(tokens: i32, warm_prefill: bool) -> bool {
         && tokens == 2048
 }
 
+fn stock_offset_tile_rows(tokens: i32, warm_prefill: bool) -> i32 {
+    static OVERRIDE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let override_rows =
+        *OVERRIDE.get_or_init(|| match std::env::var("GIGA_MOE_Q8_OFFSET_BM").as_deref() {
+            Ok("16") => Some(16),
+            Ok("24") => Some(24),
+            Ok("32") => Some(32),
+            _ => None,
+        });
+    override_rows.unwrap_or(if warm_prefill && tokens == 2048 {
+        24
+    } else {
+        16
+    })
+}
+
 fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
     offset_down_enabled(rows) || (warm_prefill && rows == 4096)
 }
@@ -1461,7 +1477,7 @@ impl GroupedExperts {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
                         let (gate, up) =
                             if stock_rhs && stock_offset_all_enabled(tokens, warm_prefill) {
-                                let tile_rows = offset_down_tile_rows();
+                                let tile_rows = stock_offset_tile_rows(tokens, warm_prefill);
                                 (
                                     self.gate_proj.gather_offset_down_with_tile_rows(
                                         &gathered, &ids, tile_rows,
@@ -1503,7 +1519,7 @@ impl GroupedExperts {
             self.down_proj.gather_offset_down_with_tile_rows(
                 &hidden,
                 &ids,
-                offset_down_tile_rows(),
+                stock_offset_tile_rows(tokens, warm_prefill),
             )?
         } else if stock_rhs {
             self.down_proj.gather_mlx(&hidden, &ids, None, true)?
@@ -3304,6 +3320,10 @@ mod tests {
                 matches!(tokens, 512 | 1024),
                 "tokens={tokens}"
             );
+        }
+        assert_eq!(stock_offset_tile_rows(2048, true), 24);
+        for (tokens, warm_prefill) in [(2048, false), (1024, true), (2047, true)] {
+            assert_eq!(stock_offset_tile_rows(tokens, warm_prefill), 16);
         }
         for rows in [768, 1024, 1535] {
             assert!(offset_down_eligible(rows, 192), "rows={rows}");

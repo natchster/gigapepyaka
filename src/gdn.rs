@@ -365,10 +365,11 @@ impl GatedDeltaNet {
                     &self.weights.conv1d_weight,
                 )?
             } else {
-                convolution_chunk(
+                convolution_chunk_with_regime(
                     &state.convolution_history,
                     &mixed,
                     &self.weights.conv1d_weight,
+                    self.prefill_warm.get(),
                 )?
             };
             (conv, history, z)
@@ -646,7 +647,8 @@ fn metal_output_norm_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: 
 }
 
 fn metal_output_norm_default(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
-    !warm_prefill && tokens == 19 && prompt_tokens == 19
+    (!warm_prefill && tokens == 19 && prompt_tokens == 19)
+        || (warm_prefill && tokens == 2048 && prompt_tokens == 2048)
 }
 
 fn legacy_convolution_enabled() -> bool {
@@ -654,9 +656,12 @@ fn legacy_convolution_enabled() -> bool {
     *LEGACY.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("legacy"))
 }
 
-fn shifted_convolution_enabled() -> bool {
-    static SHIFTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHIFTED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("shifted"))
+fn shifted_convolution_enabled(tokens: usize, warm_prefill: bool) -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static AUTOMATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("shifted"));
+    let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_CONV").is_none());
+    forced || (automatic && warm_prefill && tokens == 2048)
 }
 
 fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
@@ -709,15 +714,25 @@ fn convolution_step(
     Ok((conv, history))
 }
 
+#[cfg(test)]
 fn convolution_chunk(
     history: &Array,
     mixed: &Array,
     conv1d_weight: &Array,
 ) -> Result<(Array, Array)> {
-    if shifted_convolution_enabled() {
+    convolution_chunk_with_regime(history, mixed, conv1d_weight, false)
+}
+
+fn convolution_chunk_with_regime(
+    history: &Array,
+    mixed: &Array,
+    conv1d_weight: &Array,
+    warm_prefill: bool,
+) -> Result<(Array, Array)> {
+    let tokens = mixed.shape()[0];
+    if shifted_convolution_enabled(tokens as usize, warm_prefill) {
         return shifted_convolution_chunk(history, mixed, conv1d_weight);
     }
-    let tokens = mixed.shape()[0];
     let mixed_size = mixed.shape()[1];
     let buffer = ops::concatenate(&[history, mixed], 0)?;
     let taps = conv1d_weight
@@ -1849,6 +1864,14 @@ mod tests {
     }
 
     #[test]
+    fn shifted_convolution_default_is_warm_single_chunk_2048_only() {
+        assert!(shifted_convolution_enabled(2048, true));
+        for (tokens, warm_prefill) in [(2048, false), (1024, true), (19, false)] {
+            assert!(!shifted_convolution_enabled(tokens, warm_prefill));
+        }
+    }
+
+    #[test]
     fn direct_convolution_dispatch_excludes_decode_long_prompts_and_legacy_fallback() {
         for legacy in [false, true] {
             assert!(!use_direct_convolution(
@@ -1929,14 +1952,18 @@ mod tests {
     }
 
     #[test]
-    fn metal_output_norm_default_is_cold_single_chunk_19_only() {
+    fn metal_output_norm_default_covers_cold_19_and_warm_single_chunk_2048() {
         assert!(metal_output_norm_default(19, 19, false));
+        assert!(metal_output_norm_default(2048, 2048, true));
         for (tokens, prompt_tokens, warm_prefill) in [
             (19, 19, true),
             (18, 18, false),
             (20, 20, false),
             (19, 38, false),
             (512, 512, false),
+            (2048, 2048, false),
+            (1024, 2048, true),
+            (1024, 1024, true),
         ] {
             assert!(!metal_output_norm_default(
                 tokens,

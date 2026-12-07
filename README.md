@@ -86,8 +86,8 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 419.1 | 671.0 | 678.0 | **675.4** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **453.3** | **700.3** | **692.8** | 653.2 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 419.1 | 671.0 | 678.0 | 675.4 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **453.3** | **700.3** | **692.8** | **752.8** |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **352.8** | **656.6** | **769.6** | **1011.9** |
 
@@ -95,8 +95,8 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
-| GigaChat4-37B Q8 | applerum MLX-LM | 0.31 | 0.76 | 1.51 | **3.03** |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | **1.48** | 3.19 |
+| GigaChat4-37B Q8 | applerum MLX-LM | 0.31 | 0.76 | 1.51 | 3.03 |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | **1.48** | **2.72** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | **0.36** | 0.81 | 1.77 | 3.63 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **0.36** | **0.78** | **1.33** | **2.02** |
 
@@ -174,6 +174,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. In the refreshed matched campaign it leads warm 128/512/1024 prefill and warm fixed64 decode/round trip, but warm 2048 retains severe outliers and trails. Cold prefill now favors Gigapepyaka at every measured size, with a narrow 512-token margin and a displayed TTFT tie; cold fixed64 decode favors Gigapepyaka, while applerum retains the round-trip lead. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished.
+Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. It leads every measured warm prefill size and warm fixed64 decode/round trip; the warm-2048 path combines shifted convolution, Metal output norm, and BM24 offset experts. Cold prefill favors Gigapepyaka at every measured size, with a narrow 512-token margin and a displayed TTFT tie; cold fixed64 decode favors Gigapepyaka, while applerum retains the round-trip lead. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.
