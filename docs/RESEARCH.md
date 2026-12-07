@@ -114,6 +114,8 @@ On the later mapped-convolution baseline, forced GDN preparation is also neutral
 
 Packed QKVZ+BA projection likewise fails cold fixed64 qualification despite reducing launches. Two ABBA rounds reverse both TTFT and round-trip directions; pooled values are 3.03/2.96 s and 14.6/14.7 tok/s for separate/packed, with exact hashes. This small pooled difference is process variability, not evidence for a new default.
 
+The remaining applerum-style MoE tail was also tested at `29e40df`: sorted RHS plus gather-based route restoration and stock MLX weighted reduction. Real-width parity and all fixed64 hashes pass, but one cold pair regresses and pooled round trip only changes from 14.5 to 14.7 tok/s while decode falls from 46.1 to 45.9 tok/s. The temporary prototype was removed; custom versus stock reduction does not explain the cold gap.
+
 ### QKVZ row layout
 
 The existing custom dense BM=64 kernel was also isolated to QKVZ at M=2048, a cell missing from the earlier 128–1024-row campaign. It preserves the real hash and 39.62 GiB peak but reaches only 657.8 mean tok/s versus 705.6 for stock MLX. The smaller-shape rejection therefore extends to 2048 QKVZ; the source change was removed.
