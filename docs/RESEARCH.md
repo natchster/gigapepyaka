@@ -759,5 +759,7 @@ Bounded one-layer-ahead cold prefill preserves acceptance IDs and the golden fix
 
 Eagerly evaluating every non-routed parameter matches applerum's `lazy=False` loading semantics and preserves the golden hash. Earlier results without an explicit non-test rebuild are discarded. The rebuilt cold ABBA candidate regresses in both pairs: TTFT rises from 2.70 to 2.87 s, load-plus-TTFT from 11.04 to 11.68 s, and round trip falls from 15.7 to 15.1 tok/s. `GIGA_EAGER_WEIGHTS=on` remains opt-in.
 
+At `aafecaf`, sequential eager non-MoE plus all-at-once grouped evaluation improves every cold pair to 17.2 round-trip tok/s but regresses warm 2048 from 721.4 to 671.8 tok/s. A one-call joint evaluation of all non-MoE and grouped tensors likewise reaches 17.2 cold tok/s but collapses warm 2048 to 601.8 tok/s versus 735.3 for controls. All hashes match, the joint prototype was removed, and neither combination is promoted. Further loader work must isolate or reverse the persistent warm allocator/layout effect rather than merely changing evaluation grouping.
+
 
 Predequantized BF16 QKVZ is not a dense-projection remedy. The rebuilt, dispatch-verified candidate preserves the real hash but raises peak memory from 39.62 to 41.02 GiB and regresses warm-2048 ABBA from 680.1 to 609.3 tok/s mean and from 697.7 to 663.9 tok/s median. The prototype was removed. Earlier stale-binary measurements were discarded rather than reported as candidate evidence.
