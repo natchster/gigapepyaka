@@ -1189,6 +1189,12 @@ The fresh offset-path ABBA round used seven warmups and five retained samples pe
 
 A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler with BN=64/BK=64 and 128 threads per threadgroup. It preserved each output's reduction order and matched stock MLX bitwise at row/expert boundaries and both GigaChat projection shapes. After two warmups, two 2048 samples reached 648.0/530.1 tok/s (**589.0 mean**), well below the existing path. All warmups/samples retained the required hash. The clear regression did not justify an ABBA campaign; the candidate was reverted. Raw output is `target/applerum-parity/wide2048-smoke.json`.
 
+### Order-indexed offset-input rejection
+
+`GIGA_MOE_Q8_ORDERED=on` lets the existing warm-2048 offset gate/up kernels read original token rows through `order[row] / 8`, avoiding the 80 MiB sorted-activation temporary per MoE layer. Direct comparisons match the pre-gathered offset path bitwise for skewed routes, empty/all-one experts, BM16 boundaries, and both real projection shapes. Every real 2048 hash matches.
+
+Fresh ABBA processes give control/candidate means of 603.5/637.2 and 593.5/667.8 tok/s. Pooled mean throughput improves from **598.5 to 652.5 tok/s**, but median throughput regresses from **683.1 to 665.5 tok/s**. Mean TTFT improves from 3.59 to 3.16 s, while peak memory is 39.62 GiB in both arms. The mean remains below applerum's 675.4 tok/s core baseline, so the path remains opt-in and no default changes. Raw reports are `target/ordered-offset-8e67282/`.
+
 ### Offset-BM32 mixed result
 
 `GIGA_MOE_Q8_OFFSET_BM=32` generalizes the occupied offset kernel from two to four row fragments, loads activation rows in 16-row strips, and halves the number of scheduled tiles. Both BM=16 and BM=32 match stock MLX bitwise at row/expert boundaries and both GigaChat projection shapes; every real 2048 warmup/sample retains the required hash.

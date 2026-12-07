@@ -517,6 +517,70 @@ impl GroupedLinear {
         Ok(outputs.remove(0))
     }
 
+    fn gather_offset_ordered(&self, x: &Array, ids: &Array, order: &Array) -> Result<Array> {
+        let rows = ids.shape()[0];
+        let tokens = x.shape().first().copied().unwrap_or(0);
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        if x.ndim() != 3
+            || x.shape()[1] != 1
+            || tokens * EXPERTS_PER_TOKEN as i32 != rows
+            || x.dtype() != Dtype::Bfloat16
+            || ids.ndim() != 1
+            || ids.dtype() != Dtype::Uint32
+            || order.shape() != [rows]
+            || order.dtype() != Dtype::Uint32
+            || self.weight.shape() != [experts, outputs, inputs / 4]
+            || self.scales.shape() != [experts, outputs, inputs / 64]
+            || self.biases.shape() != self.scales.shape()
+            || self.scales.dtype() != Dtype::Bfloat16
+            || self.biases.dtype() != Dtype::Bfloat16
+            || rows == 0
+            || inputs % 32 != 0
+            || outputs % 32 != 0
+        {
+            return Err(Exception::custom(
+                "ordered offset projection requires original BF16 token rows and a u32 route permutation",
+            ));
+        }
+        let offsets = expert_offsets(ids, experts)?;
+        let kernel = MetalKernel::new(
+            "giga_moe_offset_ordered_bm16",
+            &["x", "w", "scales", "biases", "offsets", "order"],
+            &["out"],
+            metal::OFFSET_DOWN_ORDERED_BM16,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let tiles = std::cmp::min(rows, (rows + 15) / 16 + experts - 1);
+        let mut outputs = unsafe {
+            // SAFETY: order is the route permutation, source rows are clamped before lookup, and
+            // each tile writes disjoint sorted outputs with the unchanged offset-BM16 arithmetic.
+            kernel.apply(
+                &[x, &self.weight, &self.scales, &self.biases, &offsets, order],
+                &[MetalKernelOutput {
+                    shape: vec![rows, 1, outputs],
+                    dtype: Dtype::Bfloat16,
+                }],
+                ((outputs / 32) * 64, tiles, 1),
+                (64, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("N".into(), TemplateArg::Int(outputs)),
+                        ("M".into(), TemplateArg::Int(rows)),
+                        ("E".into(), TemplateArg::Int(experts)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    }
+
     fn gather_mlx(
         &self,
         x: &Array,
@@ -1096,6 +1160,13 @@ fn offset_down_tile_rows() -> i32 {
     })
 }
 
+fn ordered_offset_enabled(tokens: i32, warm_prefill: bool) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_ORDERED").as_deref() == Ok("on"))
+        && warm_prefill
+        && tokens == 2048
+}
+
 fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
     offset_down_enabled(rows) || (warm_prefill && rows == 4096)
 }
@@ -1325,15 +1396,16 @@ impl GroupedExperts {
         let ids = ids.reshape(&[slots])?;
         let token_indices = Array::arange::<_, u32>(None, tokens, None)?;
         let token_indices = Array::repeat::<u32>(&token_indices, EXPERTS_PER_TOKEN as i32)?;
-        let (ids, lhs_indices, restore) = if sorted {
+        let (ids, lhs_indices, restore, route_order) = if sorted {
             let order = ops::argsort_axis(&ids, 0)?;
             (
                 ids.take_axis(&order, 0)?,
                 token_indices.take_axis(&order, 0)?,
                 Some(inverse_permutation(&order)?),
+                Some(order),
             )
         } else {
-            (ids, token_indices, None)
+            (ids, token_indices, None, None)
         };
         if sorted && !stock_rhs {
             if let Some(output) = self.gate_proj.gather_tiled_whole(
@@ -1373,6 +1445,18 @@ impl GroupedExperts {
                 };
                 let (gate, up) = match paired {
                     Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
+                    None if gather_rhs
+                        && sorted
+                        && stock_rhs
+                        && stock_offset_all_enabled(tokens, warm_prefill)
+                        && ordered_offset_enabled(tokens, warm_prefill) =>
+                    {
+                        let order = route_order.as_ref().expect("sorted route permutation");
+                        (
+                            self.gate_proj.gather_offset_ordered(&input, &ids, order)?,
+                            self.up_proj.gather_offset_ordered(&input, &ids, order)?,
+                        )
+                    }
                     None if gather_rhs && sorted => {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
                         let (gate, up) =
@@ -2447,6 +2531,63 @@ mod tests {
             let linear = grouped_q8_linear(192, outputs, inputs);
             assert_live_matches_custom(&linear, &ids, gather);
         }
+    }
+
+    fn assert_offset_ordered_matches_pregathered(linear: &GroupedLinear, tokens: usize) {
+        let inputs = linear.weight.shape()[2] * 4;
+        let rows = tokens * EXPERTS_PER_TOKEN;
+        let values = (0..tokens * inputs as usize)
+            .map(|index| ((index * 17 + index / inputs as usize) % 31) as f32 * 0.25 - 3.0)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[tokens as i32, 1, inputs]);
+        let original_ids = (0..rows)
+            .map(|slot| ((slot * 37 + slot / 3) % linear.weight.shape()[0] as usize) as u32)
+            .collect::<Vec<_>>();
+        let original_ids = Array::from_slice(&original_ids, &[rows as i32]);
+        let order = ops::argsort_axis(&original_ids, 0).unwrap();
+        let ids = original_ids.take_axis(&order, 0).unwrap();
+        let token_order = order
+            .to_vec_exact::<u32>()
+            .unwrap()
+            .into_iter()
+            .map(|slot| slot / EXPERTS_PER_TOKEN as u32)
+            .collect::<Vec<_>>();
+        let token_order = Array::from_slice(&token_order, &[rows as i32]);
+        let gathered = x.take_axis(&token_order, 0).unwrap();
+        let expected = linear
+            .gather_offset_down_with_tile_rows(&gathered, &ids, 16)
+            .unwrap();
+        let actual = linear.gather_offset_ordered(&x, &ids, &order).unwrap();
+        assert_same_bf16(&actual, &expected);
+    }
+
+    #[test]
+    fn expert_offset_ordered_matches_pregathered_bitwise() {
+        for tokens in [1, 2, 3, 4, 8, 17] {
+            assert_offset_ordered_matches_pregathered(&grouped_q8_linear(7, 64, 128), tokens);
+        }
+        assert_offset_ordered_matches_pregathered(&grouped_q8_linear(192, 768, 2560), 16);
+        assert_offset_ordered_matches_pregathered(&grouped_q8_linear(192, 2560, 768), 16);
+        let linear = grouped_q8_linear(7, 64, 128);
+        let tokens = 4;
+        let rows = tokens * EXPERTS_PER_TOKEN;
+        let inputs = linear.weight.shape()[2] * 4;
+        let x = bf16_array(
+            &vec![0.25; tokens * inputs as usize],
+            &[tokens as i32, 1, inputs],
+        );
+        let original_ids = Array::from_slice(&vec![3_u32; rows], &[rows as i32]);
+        let order = ops::argsort_axis(&original_ids, 0).unwrap();
+        let token_order = (0..rows)
+            .map(|slot| (slot / EXPERTS_PER_TOKEN) as u32)
+            .collect::<Vec<_>>();
+        let token_order = Array::from_slice(&token_order, &[rows as i32]);
+        let gathered = x.take_axis(&token_order, 0).unwrap();
+        let expected = linear.gather_offset_down(&gathered, &original_ids).unwrap();
+        let actual = linear
+            .gather_offset_ordered(&x, &original_ids, &order)
+            .unwrap();
+        assert_same_bf16(&actual, &expected);
     }
 
     #[test]

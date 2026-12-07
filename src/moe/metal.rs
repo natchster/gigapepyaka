@@ -142,6 +142,129 @@ for (int i = 0; i < TM; ++i) {
 }
 "#;
 
+pub(super) const OFFSET_DOWN_ORDERED_BM16: &str = r#"
+// Scheduling and affine tile structure adapted from MLX PR #4572 (MIT).
+// Copyright © 2026 Apple Inc.
+constexpr int BM = 16;
+constexpr int BN = 32;
+constexpr int BK = 32;
+constexpr int LDS = 40;
+threadgroup bfloat Xs[BM * LDS];
+threadgroup bfloat Ws[BN * LDS];
+const uint lane = thread_index_in_simdgroup;
+const uint tile = threadgroup_position_in_grid.y;
+int y_row = 0;
+int group = 0;
+short rows = 0;
+int tiles_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + lane;
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int n = (end - start + BM - 1) / BM;
+    int tiles_through = tiles_before + simd_prefix_inclusive_sum(n);
+    ushort owner = ushort(simd_sum(int(tiles_through <= int(tile))));
+    if (owner < 32) {
+        group = e + owner;
+        y_row = simd_shuffle(start, owner) +
+            (int(tile) - simd_shuffle(tiles_through - n, owner)) * BM;
+        rows = short(min(BM, simd_shuffle(end, owner) - y_row));
+        break;
+    }
+    tiles_before = simd_shuffle(tiles_through, 31);
+}
+if (rows == 0) return;
+const uint tid = thread_index_in_threadgroup;
+const int n0 = threadgroup_position_in_grid.x * BN;
+const int x_row = tid / 4;
+const int x_col = (tid % 4) * 8;
+const int w_row = tid / 2;
+const int w_pack = (tid % 2) * 4;
+const int sorted_row = min(y_row + x_row, M - 1);
+const int source_row = order[sorted_row] / 8;
+device const bfloat* x_tile = x + size_t(source_row) * K + x_col;
+device const uint8_t* w_tile = (device const uint8_t*)w +
+    (size_t(group) * N + n0 + w_row) * K + w_pack * 4;
+device const bfloat* scale_tile = scales + (size_t(group) * N + n0 + w_row) * (K / 64);
+device const bfloat* bias_tile = biases + (size_t(group) * N + n0 + w_row) * (K / 64);
+threadgroup bfloat* x_dst = Xs + x_row * LDS + x_col;
+threadgroup bfloat* w_dst = Ws + w_row * LDS + w_pack * 4;
+const uint sg = simdgroup_index_in_threadgroup;
+const short qid = short(lane) / 4;
+const short fm = (qid & 4) + ((short(lane) / 2) % 4);
+const short fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
+const short tn = 8 * short(sg);
+simdgroup_float8x8 acc[2][2];
+#pragma clang loop unroll(full)
+for (int i = 0; i < 2; ++i)
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 2; ++j)
+        acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+for (int k0 = 0; k0 < K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (x_row < rows) {
+        *(threadgroup metal::vec<bfloat, 8>*)x_dst =
+            *(device const metal::vec<bfloat, 8>*)(x_tile + k0);
+    } else {
+        *(threadgroup metal::vec<bfloat, 8>*)x_dst = metal::vec<bfloat, 8>(0);
+    }
+    float scale = float(scale_tile[(k0 / 64)]);
+    float bias = float(bias_tile[(k0 / 64)]);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; ++i) {
+        w_dst[i] = bfloat(scale * w_tile[k0 + i] + bias);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const threadgroup bfloat* a_base = Xs + fm * LDS + fn;
+    const threadgroup bfloat* b_base = Ws + fm + (tn + fn) * LDS;
+#pragma clang loop unroll(full)
+    for (int kk = 0; kk < BK; kk += 8) {
+        simdgroup_float8x8 a[2], b[2];
+        simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 2; ++i) {
+            const threadgroup bfloat* ap = a_base + i * 8 * LDS + kk;
+            reinterpret_cast<thread float2&>(a[i].thread_elements()) =
+                float2(float(ap[0]), float(ap[1]));
+        }
+        simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+        for (int j = 0; j < 2; ++j) {
+            const threadgroup bfloat* bp = b_base + j * 16 * LDS + kk;
+            reinterpret_cast<thread float2&>(b[j].thread_elements()) =
+                float2(float(bp[0]), float(bp[LDS]));
+        }
+        simdgroup_barrier(mem_flags::mem_none);
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 2; ++i) {
+#pragma clang loop unroll(full)
+            for (int jj = 0; jj < 2; ++jj) {
+                const int j = (i % 2) ? 1 - jj : jj;
+                simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+    }
+}
+#pragma clang loop unroll(full)
+for (int i = 0; i < 2; ++i) {
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 2; ++j) {
+        auto elements = acc[i][j].thread_elements();
+        int row = i * 8 + fm;
+        int column = n0 + tn + j * 16 + fn;
+        if (row >= rows) continue;
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 2; ++c) {
+            out[size_t(y_row + row) * N + column + c] = bfloat(elements[c]);
+        }
+    }
+}
+"#;
+
 pub(super) const SORTED_Q8_BN64: &str = r#"
 // Tile structure adapted from motionbricks-mlx/model-rs gemm_mma (Apache-2.0).
 // Modifications Copyright 2026 The motionbricks-mlx Authors (see its NOTICE).
