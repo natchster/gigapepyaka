@@ -77,6 +77,47 @@ if (token == tokens - 1) {
 }
 "#;
 
+pub(super) const DIRECT_CONVOLUTION_CHUNK_VEC4: &str = r#"
+#pragma METAL fp math_mode(safe)
+const uint channel = thread_position_in_grid.x * 4;
+const int token = thread_position_in_grid.y;
+const int tokens = mixed_shape[0];
+const int channels = mixed_shape[1];
+bfloat4 x = bfloat4(bfloat(0.0f));
+for (int tap = 0; tap < 4; ++tap) {
+    int source = token + tap;
+    device const bfloat4* input = source < 3
+        ? (device const bfloat4*)(history_in + source * channels + channel)
+        : (device const bfloat4*)(mixed + (source - 3) * channels + channel);
+    bfloat4 value = *input;
+    bfloat4 taps = {
+        weight[channel * 4 + tap],
+        weight[(channel + 1) * 4 + tap],
+        weight[(channel + 2) * 4 + tap],
+        weight[(channel + 3) * 4 + tap],
+    };
+    bfloat4 product = value * taps;
+    x = product + x;
+}
+bfloat4 result;
+for (int lane = 0; lane < 4; ++lane) {
+    bfloat value = x[lane];
+    bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(value)));
+    bfloat sigmoid = value < 0 ? y : bfloat(1.0f) - y;
+    result[lane] = value * sigmoid;
+}
+*(device bfloat4*)(conv + token * channels + channel) = result;
+if (token == tokens - 1) {
+    for (int row = 0; row < 3; ++row) {
+        int source = tokens + row;
+        device const bfloat4* input = source < 3
+            ? (device const bfloat4*)(history_in + source * channels + channel)
+            : (device const bfloat4*)(mixed + (source - 3) * channels + channel);
+        *(device bfloat4*)(history_out + row * channels + channel) = *input;
+    }
+}
+"#;
+
 pub(super) const DIRECT_CONVOLUTION_CHUNK_QKVZ: &str = r#"
 #pragma METAL fp math_mode(safe)
 constexpr int KEY_WIDTH = H * D;

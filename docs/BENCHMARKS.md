@@ -490,6 +490,10 @@ Applerum calls MLX `nn.Conv1d` directly, whereas the current long-prompt fallbac
 
 The real-width diverse-BF16 probe rejects it before any real-model timing: at length 1, channel 0, stock convolution/SiLU produces **29.25** versus the required direct/legacy result **29.375**, with many other BF16 differences. This is an accumulation/rounding incompatibility, not a performance rejection. No hash-changing real run or ABBA campaign was attempted, and all candidate source changes were removed. Applerum's use of stock convolution therefore does not provide an exact-output default for this engine.
 
+### Vectorized direct-convolution rejection
+
+`GIGA_GDN_CONV=vec4` processes four adjacent channels per thread with vector activation loads and products, scalar per-channel tap gathers, and the original scalar SiLU operations. Boundary and ragged tests match the legacy output/history bitwise; real fixed64 and 2048 hashes match. Fresh warm-2048 ABBA processes give control/candidate means of **672.7/666.7 tok/s**, medians of **690.3/666.2 tok/s**, and mean TTFT of 3.07/3.07 s. Peak memory is 39.62 GiB in both arms. Both candidate means trail their controls, so no second campaign or promotion follows. Raw reports are `target/gdn-vec4-ff9de85/`.
+
 ### Token-blocked direct-convolution rejection
 
 Temporary `GIGA_GDN_CONV=blocked2|blocked4|blocked` variants processed 2/4/8 tokens per channel thread, loaded the four BF16 convolution weights once per block, and preserved per-token product/addition and SiLU order. Real-width diverse-value tests at lengths 1/2/3/4/7/8/9/17/32 match direct convolution output and next history bitwise for every block size, including ragged tails. Every real 2048 warmup/sample retains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.

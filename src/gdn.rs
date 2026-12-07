@@ -673,8 +673,12 @@ fn mapped_cold_default(tokens: usize, prompt_tokens: usize, warm_prefill: bool) 
 
 fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool {
     static FORCE_ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let force_all =
-        *FORCE_ALL.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("direct-all"));
+    let force_all = *FORCE_ALL.get_or_init(|| {
+        matches!(
+            std::env::var("GIGA_GDN_CONV").as_deref(),
+            Ok("direct-all") | Ok("vec4")
+        )
+    });
     match operation {
         ConvolutionOperation::Decode => false,
         ConvolutionOperation::Prefill {
@@ -827,10 +831,29 @@ fn compiled_shifted_sum(windows: &[Array], taps: &Array) -> Result<Array> {
     })
 }
 
+fn direct_convolution_vec4_enabled() -> bool {
+    static VECTORIZED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VECTORIZED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("vec4"))
+}
+
 fn direct_convolution_chunk(
     history: &Array,
     mixed: &Array,
     conv1d_weight: &Array,
+) -> Result<(Array, Array)> {
+    direct_convolution_chunk_impl(
+        history,
+        mixed,
+        conv1d_weight,
+        direct_convolution_vec4_enabled(),
+    )
+}
+
+fn direct_convolution_chunk_impl(
+    history: &Array,
+    mixed: &Array,
+    conv1d_weight: &Array,
+    vectorized: bool,
 ) -> Result<(Array, Array)> {
     let tokens = mixed.shape()[0];
     let channels = mixed.shape()[1];
@@ -840,11 +863,21 @@ fn direct_convolution_chunk(
     assert_eq!(history.dtype(), Dtype::Bfloat16);
     assert_eq!(conv1d_weight.shape(), [channels, 1, GDN_CONV_KERNEL_SIZE]);
     assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
+    let vectorized = vectorized && channels % 4 == 0;
+    let channel_groups = if vectorized { channels / 4 } else { channels };
     let kernel = MetalKernel::new(
-        "giga_gdn_direct_convolution_chunk",
+        if vectorized {
+            "giga_gdn_direct_convolution_chunk_vec4"
+        } else {
+            "giga_gdn_direct_convolution_chunk"
+        },
         &["history_in", "mixed", "weight"],
         &["conv", "history_out"],
-        metal::DIRECT_CONVOLUTION_CHUNK,
+        if vectorized {
+            metal::DIRECT_CONVOLUTION_CHUNK_VEC4
+        } else {
+            metal::DIRECT_CONVOLUTION_CHUNK
+        },
         MetalKernelOptions {
             ensure_row_contiguous: true,
             ..Default::default()
@@ -864,8 +897,8 @@ fn direct_convolution_chunk(
                     dtype: Dtype::Bfloat16,
                 },
             ],
-            (channels, tokens, 1),
-            (channels.min(32), 1, 1),
+            (channel_groups, tokens, 1),
+            (channel_groups.min(32), 1, 1),
             Default::default(),
         )?
     };
@@ -2004,6 +2037,18 @@ mod tests {
                 actual_history.to_vec_cast::<f32>().unwrap(),
                 expected_history.to_vec_cast::<f32>().unwrap(),
                 "history for {tokens} tokens"
+            );
+            let (vectorized_conv, vectorized_history) =
+                direct_convolution_chunk_impl(&history, &mixed, &weights, true).unwrap();
+            assert_eq!(
+                vectorized_conv.to_vec_cast::<f32>().unwrap(),
+                expected_conv.to_vec_cast::<f32>().unwrap(),
+                "vectorized convolution output for {tokens} tokens"
+            );
+            assert_eq!(
+                vectorized_history.to_vec_cast::<f32>().unwrap(),
+                expected_history.to_vec_cast::<f32>().unwrap(),
+                "vectorized history for {tokens} tokens"
             );
             assert!(
                 actual_conv

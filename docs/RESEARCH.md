@@ -750,3 +750,5 @@ BM=24 alone similarly improves mean but not median. Combining it with Metal outp
 Small-M dense Q8 is also not a cold remedy. An opt-in `tiled-small` path preserves the real-shape M=19 numerical bounds and golden fixed64 hash, but cold ABBA gives 4.06/4.09 s control/candidate TTFT and 11.8/11.7 round-trip tok/s. It remains disabled by default.
 
 A three-way BM24 + shifted-convolution + Metal-output-norm combination reaches only 650.1 tok/s versus a 645.4 control mean at warm 2048, with a 411.8 tok/s candidate outlier. Although its median is slightly higher, it remains below applerum and is not promoted. No scheduler/composition candidate currently establishes a sustained default lead.
+
+A new four-channel vectorized direct-convolution kernel preserves bitwise output/history and both real hashes, but warm-2048 ABBA regresses from 672.7 to 666.7 tok/s mean and from 690.3 to 666.2 tok/s median. Vector loads/products plus scalar exact SiLU do not improve execution efficiency; `GIGA_GDN_CONV=vec4` remains diagnostic only.
