@@ -479,7 +479,15 @@ impl GigaChat4 {
                 package.weights().tensor_count()
             );
         }
-        if eager_non_moe_weights_enabled() {
+        let joint_weight_eval = joint_weight_eval_enabled();
+        let mut eager = Vec::new();
+        if joint_weight_eval {
+            eager = arrays
+                .iter()
+                .filter(|(name, _)| !name.contains(".mlp.experts."))
+                .map(|(_, array)| array.clone())
+                .collect();
+        } else if eager_non_moe_weights_enabled() {
             // Preserve grouped-expert construction and avoid retaining a second raw routed graph
             // while matching applerum's eager non-MoE parameter loading.
             let eager = arrays
@@ -511,7 +519,13 @@ impl GigaChat4 {
             None
         };
         let weight_eval_layers = crate::moe::batch_weight_eval_layers();
-        if weight_eval_layers != 0 {
+        if joint_weight_eval {
+            eager.extend(layers.iter().flat_map(|layer| match &layer.feedforward {
+                FeedForward::Dense(_) => Vec::new(),
+                FeedForward::MoE(moe) => moe.grouped_arrays(),
+            }));
+            transforms::eval(eager.iter())?;
+        } else if weight_eval_layers != 0 {
             for layer_group in layers.chunks(weight_eval_layers) {
                 let grouped = layer_group
                     .iter()
@@ -522,6 +536,9 @@ impl GigaChat4 {
                     .collect::<Vec<_>>();
                 transforms::eval(grouped.iter())?;
             }
+        }
+        if clear_cache_after_load_enabled() {
+            mlx_rs::memory::clear_cache()?;
         }
         Ok(Self {
             package,
@@ -1501,6 +1518,29 @@ fn eager_non_moe_weights_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("GIGA_EAGER_WEIGHTS").as_deref() == Ok("on"))
 }
 
+fn joint_weight_eval_value(value: Option<&str>) -> bool {
+    match value {
+        None | Some("joint") => true,
+        Some(_) => false,
+    }
+}
+
+fn joint_weight_eval_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        joint_weight_eval_value(std::env::var("GIGA_BATCH_WEIGHT_EVAL").ok().as_deref())
+    })
+}
+
+fn clear_cache_after_load_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("GIGA_CLEAR_CACHE").as_deref() {
+        Ok("load") => true,
+        Ok("off") => false,
+        _ => joint_weight_eval_enabled(),
+    })
+}
+
 fn final_moe_row_pruning_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_FINAL_MOE").as_deref() == Ok("last-row"))
@@ -1954,6 +1994,16 @@ mod tests {
             greedy(&expected_logits).unwrap()
         );
         compare_generation_states(&actual_state, &expected_state);
+    }
+
+    #[test]
+    fn joint_weight_evaluation_is_the_default_with_explicit_fallbacks() {
+        for value in [None, Some("joint")] {
+            assert!(joint_weight_eval_value(value));
+        }
+        for value in [Some("on"), Some("off"), Some("4"), Some("invalid")] {
+            assert!(!joint_weight_eval_value(value));
+        }
     }
 
     #[test]

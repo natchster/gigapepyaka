@@ -317,8 +317,10 @@ pub(crate) fn batch_weight_eval_layers() -> usize {
     static LAYERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LAYERS.get_or_init(
         || match std::env::var("GIGA_BATCH_WEIGHT_EVAL").as_deref() {
-            Ok("on") => usize::MAX,
-            Ok("off") | Err(_) => 0,
+            Ok("on" | "joint") => usize::MAX,
+            Ok("off") => 0,
+            Err(std::env::VarError::NotPresent) => usize::MAX,
+            Err(std::env::VarError::NotUnicode(_)) => 0,
             Ok(value) => value.parse().unwrap_or(0),
         },
     )

@@ -15,14 +15,14 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. All four rows were refreshed together at `55a032d` in a matched Gigapepyaka/applerum campaign: two ABBA rounds with five warmups and five samples per fresh process give ten warm measurements per engine/size, while two fresh processes per engine/size give cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports, conditions, harnesses, and exact summaries are under `target/full-gigachat-55a032d/`; cold 512/1024 were subsequently updated by the mapped-convolution and offset-all campaigns below, and the earlier campaigns remain historical evidence.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. Joint all-weight evaluation and load-time MLX cache cleanup are now default. All four rows were refreshed together after that promotion: two fresh default processes per size give ten warm measurements with five warmups and five samples each, plus two cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports are under `target/promoted-joint-clear-default/`; the earlier matched `55a032d` campaign and subsequent promotions remain historical evidence.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.28 | 453.3 | 0.28 | 3.30 | 38.8 | 3.30 |
-| 512 | 0.73 | 700.3 | 0.73 | 2.81 | 182.4 | 2.81 |
-| 1024 | 1.48 | 692.8 | 1.48 | 3.33 | 307.4 | 3.33 |
-| 2048 | 2.72 | 752.8 | 2.72 | 5.42 | 378.2 | 5.42 |
+| 128 | 0.28 | 454.2 | 0.28 | 2.03 | 63.1 | 2.03 |
+| 512 | 0.73 | 701.5 | 0.73 | 2.38 | 215.2 | 2.38 |
+| 1024 | 1.45 | 704.2 | 1.45 | 2.74 | 373.6 | 2.74 |
+| 2048 | 2.71 | 755.2 | 2.71 | 5.23 | 391.4 | 5.23 |
 
 These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -35,9 +35,9 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.44–1.52 s at 1K, and 2.64–2.85 s at 2K. Median TTFT is 0.28/0.73/1.48/2.72 s. Cold TTFT ranges are 3.23–3.37/2.80–2.81/3.26–3.40/5.39–5.44 s; the 512 range comes from the later mapped-convolution default confirmations. Final warm-2048 per-sample throughput is 719.8–776.4 tok/s, with no severe outlier in the two unforced default processes. This replaces the earlier tail-heavy 653.2 tok/s campaign. All output hashes match across both engines and all warmups/samples.
+Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.42–1.49 s at 1K, and 2.67–2.78 s at 2K. Cold TTFT ranges are 2.01–2.05/2.34–2.42/2.70–2.78/5.17–5.30 s. Final warm per-sample throughput ranges are 453.4–455.0/700.8–701.9/688.9–721.7/737.0–768.2 tok/s, with no severe outlier. All output hashes match across both engines and all warmups/samples.
 
-The current 2048 values come from the rebuilt three-way promotion. ABBA/BAAB qualification pools to **734.0/733.3 mean/median tok/s** for the candidate versus **658.1/686.6** for controls, with 2.79/3.17 s mean TTFT and candidate wins in every paired process. Two final unforced defaults then measure **770.8/734.8 tok/s**, pooling to **752.8/753.7 tok/s** with 2.72 s mean/median TTFT. Warm round trip averages 2.72 s and peak memory is 39.64 GiB. Every output retains the established hash. Raw reports are `target/rebuilt-three-way-9a6f5d3/` and `target/promoted-three-way-default/`.
+The current defaults add joint all-weight evaluation and load-time MLX cache cleanup to the rebuilt three-way warm-2048 promotion. The final refresh uses two fresh default processes per size, five warmups and five samples for warm runs, and no warmup for cold runs. Warm 2048 pools to **755.2/755.8 mean/median tok/s** with 2.71 s mean/median TTFT and 40.80 GiB peak MLX memory. Warm fixed64 pools ten samples at **45.4 decode tok/s** and **42.9 round-trip output tok/s**. Every output retains its established hash. Raw reports are under `target/promoted-joint-clear-default/`; earlier three-way qualification reports remain in `target/rebuilt-three-way-9a6f5d3/` and `target/promoted-three-way-default/`.
 
 ## December 2026 128-token research controls
 
@@ -697,7 +697,7 @@ A separate cold-512 per-layer profile assigns early MoE feedforward about 20 ms,
 
 A later matched cold fixed64 recheck after a large native rebuild is retained as unresolved first-use evidence, not a new core baseline. Four Gigapepyaka processes average 5.15 s TTFT and 9.7 round-trip tok/s, versus applerum's 2.61 s/16.0 tok/s. Two settled Gigapepyaka runs still take 4.77/4.24 s TTFT but recover to 45.5 decode tok/s. A synchronized profile shows later-layer MoE feedforward at roughly 130–180 ms and retains the golden hash. The unchanged binary, changing first-use cost, and unknown paging/runtime cause prevent a valid replacement of the established cold fixed64 means. Raw reports and the profile are under `target/matched-cold-fixed64-8b53486/`.
 
-A three-way BM24 + shifted-convolution + Metal-output-norm combination is promoted only for warm single-chunk 2048 after rebuilding the executable. Earlier unrebuilt screens are discarded. The final ABBA/BAAB qualification gives **734.0/733.3 candidate mean/median tok/s**, versus **658.1/686.6** for controls, with 2.79/3.17 s mean TTFT and candidate wins in every paired process. Two unforced defaults reach **752.8 tok/s mean** and **2.72 s TTFT**, with a 719.8–776.4 tok/s range, exact hashes, and 39.64 GiB peak. The final default distribution supplies the current core row. Raw reports are `target/rebuilt-three-way-9a6f5d3/` and `target/promoted-three-way-default/`.
+A three-way BM24 + shifted-convolution + Metal-output-norm combination is promoted only for warm single-chunk 2048 after rebuilding the executable. Earlier unrebuilt screens are discarded. The final ABBA/BAAB qualification gives **734.0/733.3 candidate mean/median tok/s**, versus **658.1/686.6** for controls, with 2.79/3.17 s mean TTFT and candidate wins in every paired process. Two unforced defaults reach **752.8 tok/s mean** and **2.72 s TTFT**, with a 719.8–776.4 tok/s range, exact hashes, and 39.64 GiB peak. That final distribution supplied the core row before the subsequent joint-loading/cache-cleanup refresh. Raw reports are `target/rebuilt-three-way-9a6f5d3/` and `target/promoted-three-way-default/`.
 
 ### Cold-19 detailed GDN profile and small-offset numerical rejection
 
@@ -1177,7 +1177,7 @@ All retain the expected 2048 hash. None of these additions exceeds applerum in i
 
 The follow-up 15-sample ABBA rounds retain complete slowdown episodes and favor the fused single-chunk candidate in both rounds: **667.9/681.9 mean/median tok/s**, versus 617.3/639.9 for two-chunk execution. Warm TTFT mean/median is 3.08/3.00 s. Ranges are 485.3–700.5 versus 349.9–650.7 tok/s, with every outlier included. This promotes automatic warm 2048 to one stock offset-all chunk with the fused C=8 prologue; cold remains on its prior single-chunk custom path.
 
-Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not, so this historical promotion did not establish parity. Its 667.9 tok/s qualified mean and the subsequent 653.2 tok/s matched recheck are superseded by the current three-way promotion's **752.8 tok/s** core value, with no severe outlier in its two final default processes. Raw historical reports are `target/applerum-parity/best-single-final-*.json`; current raw reports are listed at the start of this document.
+Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not, so this historical promotion did not establish parity. Its 667.9 tok/s qualified mean and the subsequent 653.2 tok/s matched recheck are superseded first by the three-way promotion and then by the current joint-loading/cache-cleanup default at **755.2 tok/s**, with no severe outlier in the final default processes. Raw historical reports are `target/applerum-parity/best-single-final-*.json`; current raw reports are listed at the start of this document.
 
 A later five-warmup/five-sample screen tests 1536- and 1792-token maximum chunks on the current path. Automatic single-chunk, 1536, and 1792 means are **698.8/600.2/537.5 tok/s**, with medians of 704.7/599.3/591.3 and mean TTFT of 2.93/3.41/4.05 s. The 1792 arm retains a 321.1 tok/s outlier. All hashes match. Intermediate partitions regress rather than reducing tails, so automatic warm 2048 remains a single chunk. Raw reports are `target/chunk-partition-2048-9247c0b/`.
 
@@ -1600,7 +1600,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.31 | 0.76 | 1.51 | 3.03 |
 | Applerum warm prefill tok/s | 419.1 | 671.0 | 678.0 | 675.4 |
-| This version warm prefill tok/s | 453.3 | 700.3 | 692.8 | 752.8 |
+| This version warm prefill tok/s | 454.2 | 701.5 | 704.2 | 755.2 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 oQ4e MLX-VLM prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 | Qwen4 Q8 Splash prefill tok/s | 352.8 | 656.6 | 769.6 | 1011.9 |
@@ -1611,7 +1611,7 @@ Qwen4 Q8 uses 12 shards totaling 59.88 GB. MLX-VLM 0.8.3 reaches about 60.7 GB a
 
 Splash warm prefill uses two warmups and five globally unique prompts per size, rejecting every cache hit. Warm TTFT means are 0.36/0.78/1.33/2.02 s and throughput means are 352.8/656.6/769.6/1011.9 tok/s. Cold values pool two fresh servers per size. Raw reports are `target/splash-q8-prefill-unique.json` and `target/comparison-cold/splash-*.json`.
 
-For the raw Russian fixed64 fixture, the refreshed matched campaign measures **45.0 applerum decode tok/s** and **41.6 round-trip output tok/s**, versus **45.1/42.7** for this version and 25.4/— for warm previous Python. MLX-VLM oQ4e measures **42.4 warm decode tok/s** and **39.6 warm round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its cold values are 38.7/20.7 tok/s. Splash Q8 measures **133.8 warm decode tok/s** and **116.3 warm round-trip output tok/s**, with 64 outputs and `finish_reason=length` in every sample and zero cached tokens. The HTTP harness records output text rather than token IDs, so it does not claim an output-ID hash comparison. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Current matched GigaChat reports are `target/full-gigachat-55a032d/`; earlier local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py`, `target/qwen_raw_bench.py`, and `target/splash_http_bench.py`. Splash fixed64 reports are `target/splash-q8-fixed64.json` and `target/comparison-cold/splash-fixed64-*.json`.
+For the raw Russian fixed64 fixture, the refreshed matched campaign measures **45.0 applerum decode tok/s** and **41.6 round-trip output tok/s**, versus **45.4/42.9** for this version and 25.4/— for warm previous Python. MLX-VLM oQ4e measures **42.4 warm decode tok/s** and **39.6 warm round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its cold values are 38.7/20.7 tok/s. Splash Q8 measures **133.8 warm decode tok/s** and **116.3 warm round-trip output tok/s**, with 64 outputs and `finish_reason=length` in every sample and zero cached tokens. The HTTP harness records output text rather than token IDs, so it does not claim an output-ID hash comparison. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Current applerum reports remain in `target/full-gigachat-55a032d/`; current Gigapepyaka defaults are under `target/promoted-joint-clear-default/`; earlier local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py`, `target/qwen_raw_bench.py`, and `target/splash_http_bench.py`. Splash fixed64 reports are `target/splash-q8-fixed64.json` and `target/comparison-cold/splash-fixed64-*.json`.
 
 ### Cross-runtime TTFT and cold prefill
 
@@ -1621,35 +1621,35 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.31 / 0.76 / 1.51 / 3.03 | 4.05 / 2.81 / 6.23 / 6.76 | 31.6 / 182.2 / 166.8 / 303.1 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.48 / 2.72 | 3.30 / 2.81 / 3.33 / 5.42 | 38.8 / 182.4 / 307.4 / 378.2 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.45 / 2.71 | 2.03 / 2.38 / 2.74 / 5.23 | 63.1 / 215.2 / 373.6 / 391.4 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 
-Refreshed cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/6.75–6.76 s, and Gigapepyaka ranges are 3.23–3.37/2.80–2.81/3.26–3.40/5.39–5.44 s. MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Applerum cold prefill ranges are 31.2–32.1/181.0–183.5/146.7–187.0/302.9–303.4 tok/s; Gigapepyaka ranges are 37.9–39.7/182.2–182.7/300.8–314.0/376.3–380.0 tok/s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 1024 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Current GigaChat raw reports are under `target/full-gigachat-55a032d/`, with cold 512 updated in `target/cold512-offset-mapped-e682e63/`; Qwen reports are under `target/comparison-cold/`.
+Cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/6.75–6.76 s, and current Gigapepyaka ranges are 2.01–2.05/2.34–2.42/2.70–2.78/5.17–5.30 s. MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Applerum cold prefill ranges are 31.2–32.1/181.0–183.5/146.7–187.0/302.9–303.4 tok/s; current Gigapepyaka ranges are 62.5–63.7/211.9–218.4/368.5–378.7/386.4–396.4 tok/s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 1024 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Current Gigapepyaka raw reports are under `target/promoted-joint-clear-default/`; applerum reports remain under `target/full-gigachat-55a032d/`; Qwen reports are under `target/comparison-cold/`.
 
 ### Cold fixed64 decode and round trip
 
-All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with no warmup and fresh processes per implementation; the latest matched Gigapepyaka/applerum rows pool four processes each. Python runs the original `old/benchmark.py` ordinary decoder; its first-touch JIT varies sharply between the two processes, so the pooled mean is retained rather than selecting the faster second run.
+All rows use the explicit Russian 19-ID input and 64 greedy output tokens, with no warmup and fresh processes per implementation; applerum's matched row and Gigapepyaka's final unforced defaults each pool four processes. Python runs the original `old/benchmark.py` ordinary decoder; its first-touch JIT varies sharply between the two processes, so the pooled mean is retained rather than selecting the faster second run.
 
 | Model | Implementation | Cold decode tok/s | Cold round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | lesa80 Python | 18.6 | 12.0 |
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.3 | 17.8 |
-| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 46.1 | 14.8 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | 46.2 | 18.8 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
-Cold decode ranges are 12.4–24.9 Python, 45.3–45.4 applerum, 46.0–46.1 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/17.6–18.1/14.4–15.1/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are `target/full-gigachat-55a032d/warm-fixed64-*.json`; current matched cold reports are `target/matched-cold-recovered-29268cb/`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
+Cold decode ranges are 12.4–24.9 Python, 45.3–45.4 applerum, 46.1–46.3 Gigapepyaka, 38.2–39.2 MLX-VLM oQ4e, and 85.8–86.0 Splash tok/s. Cold round-trip ranges are 7.2–16.9/17.6–18.1/18.7–18.8/20.3–21.0/55.8–56.8 tok/s respectively. Applerum's fixed64 hash remains `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`; Gigapepyaka retains its golden. Splash's text-only HTTP response does not provide token IDs for an equivalent hash. Current warm GigaChat fixed64 reports are under `target/promoted-joint-clear-default/`; current cold Gigapepyaka reports are `target/promoted-joint-clear-default/cold-fixed64-*.json`. Python/Qwen reports are `target/comparison-cold/{python,qwen4,splash}-fixed64-*.json`.
 
-The latest matched cold campaign at `29268cb` uses two fresh-process ABBA rounds per engine and the same 19 input IDs. Gigapepyaka/applerum means are **2.96/2.20 s TTFT**, **46.1/45.3 decode tok/s**, and **14.8/17.8 round-trip output tok/s**. Every run retains its respective established hash. Earlier recovered controls and the transient-slowdown campaign remain historical evidence; they do not override this matched comparison.
+The earlier matched cold campaign at `29268cb` used two fresh-process ABBA rounds per engine and measured 2.96/2.20 s TTFT, 46.1/45.3 decode tok/s, and 14.8/17.8 round-trip output tok/s for Gigapepyaka/applerum. The current joint-evaluation/cache-cleanup promotion supersedes Gigapepyaka's side of that comparison: four unforced defaults average **2.05 s TTFT**, **46.2 decode tok/s**, and **18.8 round-trip output tok/s**, with the golden hash throughout. Earlier recovered controls and transient slowdowns remain historical evidence.
 
 ## Qwen target comparison
 
 | Metric | Current GigaChat | Qwen4 reference | Status |
 |---|---:|---:|---|
-| 1K prefill | 692.8 tok/s | 769.6 tok/s, Splash Q8 | 90.0% raw; 91.2% compute-normalized |
-| 1K TTFT | 1.48 s | 1.33 s, Splash Q8 HTTP | Raw parity not reached |
-| Ordinary decode, speculation off | 45.1 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 6.4% above ordinary Qwen4; above applerum's 45.0 |
+| 1K prefill | 704.2 tok/s | 769.6 tok/s, Splash Q8 | 91.5% raw; 92.7% compute-normalized |
+| 1K TTFT | 1.45 s | 1.33 s, Splash Q8 HTTP | Raw parity not reached |
+| Ordinary decode, speculation off | 45.4 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 7.0% above ordinary Qwen4; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
 | 4K decode | Not cleanly measured | Not measured locally | Open |
@@ -1691,9 +1691,9 @@ All 27 measured answers matched ordinary mode for 256/256 IDs. The report also f
 
 The matching DFlash2 artifact came from `lesa80/GigaChat4-37B-A4B-MLX-Q8` revision `993ddc4c4fd0167ec4d1c595b77c402e96e2d32e`, only `dflash_draft/config.json` and `dflash_draft/model.safetensors`. The model's SHA-256 is `38cc13417f9af6de8df16f115a215f2682aa49c2f463f1783e54394d4e8f589c`, exactly matching the Q8 package's existing `sha256.json` manifest. Legacy Python and current Rust DFlash2 both returned `Столица России — Москва.`; the current Rust fixed-64 result and controlled performance comparison are documented above.
 
-## Batched grouped-weight evaluation diagnostic
+## Weight evaluation and cache-cleanup campaigns
 
-`GIGA_BATCH_WEIGHT_EVAL=on` defers per-projection grouped-stack evaluation during MoE construction and evaluates all grouped arrays once after constructing the model. Positive integer values instead select a bounded number of layers per evaluation. Unset/off preserves the default. The implementation collects every gate/up/down Q8 weight, scale, and bias, including optional packed decode storage, before returning the model.
+The historical `GIGA_BATCH_WEIGHT_EVAL=on` schedule defers per-projection grouped-stack evaluation during MoE construction and evaluates all grouped arrays once after constructing the model. Positive integer values instead select a bounded number of layers per evaluation. The implementation collects every gate/up/down Q8 weight, scale, and bias, including optional packed decode storage. These early campaigns used the old default; the promoted joint schedule and final defaults are described at the end of this section.
 
 Two cold fixed64 ABBA rounds favor all-at-once evaluation in every paired process. Control/batched means are **6.55/6.00 s model load**, **2.34/1.68 s TTFT**, **45.8/45.9 decode tok/s**, and **17.2/21.0 round-trip output tok/s**. Load-plus-TTFT falls from 8.89 to 7.67 s. Every output retains the golden hash. This exceeds applerum's latest 17.8 tok/s only as an opt-in candidate, not as a default performance claim.
 
@@ -1707,7 +1707,13 @@ A current-code recheck at `874f1f6` reverses the earlier cold benefit. Two fresh
 
 At `aafecaf`, combining `GIGA_EAGER_WEIGHTS=on` with all-at-once grouped evaluation improves all four cold fixed64 pairs: control/combined means are **2.90/2.35 s TTFT**, **46.0/46.2 decode tok/s**, and **15.0/17.2 round-trip output tok/s**, with exact golden hashes. However, two warm-2048 ABBA rounds reverse the benefit under retained tails: control/combined throughput is **721.4/671.8 tok/s**, with 2.85/3.26 s mean TTFT. The cold gain therefore cannot become a global default.
 
-A temporary `joint` prototype then evaluated all non-MoE and grouped tensors in one final call instead of two sequential evaluations. It also improves every cold pair, pooling to **2.37 s TTFT** and **17.2 round-trip tok/s** versus **3.05 s** and **14.5 tok/s** for controls, but one 15.8 tok/s candidate sample remains and the mean does not exceed applerum's 17.8. Warm 2048 regresses more clearly to **601.8 tok/s** and 3.56 s TTFT from **735.3 tok/s** and 2.81 s. Every hash matches. The prototype was removed; neither combination changes the default or core tables. Raw reports are `target/cold19-combined-eval-aafecaf/`, `target/warm2048-combined-eval-aafecaf/`, `target/cold19-joint-eval-aafecaf/`, and `target/warm2048-joint-eval-aafecaf/`.
+A temporary `joint` prototype then evaluated all non-MoE and grouped tensors in one final call instead of two sequential evaluations. It also improves every cold pair, pooling to **2.37 s TTFT** and **17.2 round-trip tok/s** versus **3.05 s** and **14.5 tok/s** for controls, but one 15.8 tok/s candidate sample remains and the mean does not exceed applerum's 17.8. Warm 2048 regresses more clearly to **601.8 tok/s** and 3.56 s TTFT from **735.3 tok/s** and 2.81 s. Every hash matches. The prototype was removed; neither combination changed the default at that step. Raw reports are `target/cold19-combined-eval-aafecaf/`, `target/warm2048-combined-eval-aafecaf/`, `target/cold19-joint-eval-aafecaf/`, and `target/warm2048-joint-eval-aafecaf/`.
+
+A follow-up load-time `mlx_rs::memory::clear_cache` experiment isolates the persistent cache effect. Clearing alone improves cold fixed64 from **15.2 to 15.6 round-trip tok/s** and reduces post-generation cache memory from 1.28 to 0.35 GiB, with exact hashes. Sequential eager/grouped loading plus cleanup reaches **17.2 tok/s**, and its warm-2048 candidate improves to **720.3 tok/s** versus a 679.3 tok/s interleaved control rather than retaining the earlier severe regression.
+
+Joint all-weight evaluation plus cleanup is stronger. Against sequential-plus-cleanup controls, two cold ABBA rounds improve every pair, pooling to **2.08 s TTFT**, **46.1 decode tok/s**, and **18.6 round-trip tok/s** versus 2.35 s, 45.8, and 17.2. Against unmodified controls, two warm-2048 ABBA rounds pool to **751.7 tok/s** and 2.73 s TTFT versus **724.5 tok/s** and 2.84 s; both round-level candidate means improve and every hash matches. This qualifies joint evaluation followed by cleanup as the default, with grouped/off and cleanup-off fallbacks.
+
+Four unforced cold fixed64 default processes then measure **2.05 s TTFT**, **46.2 decode tok/s**, and **18.8 round-trip output tok/s**, with an 18.7–18.8 tok/s range and the golden hash in every run. These values exceed applerum's matched 2.20 s, 45.3 tok/s, and 17.8 tok/s and replace the earlier core row. Raw qualification reports are `target/cold19-load-clear-dadfa55/`, `target/warm2048-load-clear-dadfa55/`, `target/cold19-clear-only-dadfa55/`, `target/cold19-joint-clear-dadfa55/`, and `target/warm2048-joint-clear-dadfa55/`; final defaults are under `target/promoted-joint-clear-default/`.
 
 ## Numerical and measurement limitations
 
