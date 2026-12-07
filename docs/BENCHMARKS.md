@@ -1201,6 +1201,8 @@ A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler
 
 Fresh ABBA processes give control/candidate means of 603.5/637.2 and 593.5/667.8 tok/s. Pooled mean throughput improves from **598.5 to 652.5 tok/s**, but median throughput regresses from **683.1 to 665.5 tok/s**. Mean TTFT improves from 3.59 to 3.16 s, while peak memory is 39.62 GiB in both arms. The mean remains below applerum's 675.4 tok/s core baseline, so the path remains opt-in and no default changes. Raw reports are `target/ordered-offset-8e67282/`.
 
+Order-indexed inputs were also combined with forced Metal output norm. Fresh ABBA control/candidate process means are 647.0/684.0 and 589.8/650.0 tok/s, pooling to **618.4/667.0 tok/s** with medians of **672.6/670.2 tok/s**. Mean TTFT improves from 3.46 to 3.08 s, and peak memory is 39.62/39.64 GiB. The candidate's mean remains below applerum's 675.4 tok/s and its median slightly regresses, so this composition is not promoted. All hashes match. Raw reports are `target/ordered-outnorm-d0fb455/`.
+
 ### Offset-BM32 mixed result
 
 `GIGA_MOE_Q8_OFFSET_BM=32` generalizes the occupied offset kernel from two to four row fragments, loads activation rows in 16-row strips, and halves the number of scheduled tiles. Both BM=16 and BM=32 match stock MLX bitwise at row/expert boundaries and both GigaChat projection shapes; every real 2048 warmup/sample retains the required hash.
