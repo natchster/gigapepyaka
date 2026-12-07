@@ -1187,6 +1187,14 @@ A temporary `GIGA_MOE_Q8_WIDE=on` candidate combined the occupied BM16 scheduler
 
 Fresh ABBA plus independent BAAB campaigns give control/candidate process means of 602.6/674.6, 666.7/662.1, 602.3/616.0, and 695.5/701.8 tok/s in paired order. Pooled control/candidate mean throughput is **641.8/663.6 tok/s**, but median throughput is **688.1/677.4 tok/s**. Mean TTFT is 3.29/3.14 s and peak memory is 39.62 GiB in both arms. One candidate process retains a 386.3 tok/s outlier. The mean gain does not overcome the median regression, and the candidate mean remains below applerum's 675.4 tok/s core baseline. BM=32 remains opt-in for calibration; no default changes. Raw reports are `target/offset-bm32-64c1366/`.
 
+### Offset BM24 plus Metal output-norm rejection
+
+BM=24 passes the same stock-bitwise boundary and GigaChat-shape comparisons as BM=16/32. Alone, its fresh ABBA screen improves mean warm 2048 throughput from **602.1 to 660.6 tok/s**, but median throughput regresses from **681.7 to 663.7 tok/s**. Both controls retain severe outliers; this is not a promotion. Raw reports are `target/offset-bm24-7fe545c/`.
+
+Combining BM=24 with forced Metal output norm initially qualifies: the ABBA screen gives **704.2/719.5 control/candidate tok/s**, and an independent BAAB campaign gives candidate wins in both pairs. Across those 20 samples per arm, control/candidate means are **659.6/694.0 tok/s**, medians are **689.9/715.6 tok/s**, and mean TTFT is **3.17/2.99 s**. Every hash matches. This candidate exceeds applerum's 675.4 tok/s core mean in that campaign, but it is not a current default claim.
+
+Final validation reverses the result. Two unforced default processes measure **636.9/414.5 tok/s**, and a later default/forced dispatch check pools to **650.4/635.4 tok/s**, with exact hashes throughout. Peak memory is 39.62/39.64 GiB for default/forced in that check. The automatic promotion was reverted; BM=24 and forced Metal output norm remain opt-in, and the core table is unchanged. Raw reports are `target/offset-bm24-outnorm-7fe545c/`, `target/promoted-2048-bm24-outnorm/`, and `target/promoted-2048-dispatch-check/`.
+
 ### Live-fragment offset-BM16 rejection
 
 A separate `GIGA_MOE_Q8_OFFSET_LIVE=on` candidate skipped the second 8-row MMA fragment whenever a tile had at most eight live rows. Focused boundary and GigaChat-shape tests matched stock MLX bitwise. Three warm 2048 samples after three warmups reached 663.4/663.5/660.8 tok/s (**662.6 mean**) with the required hash throughout. This stable but slower result does not support promotion or an ABBA campaign; all source changes were reverted. Raw output is `target/applerum-parity/offset-live-2048-smoke.json`.

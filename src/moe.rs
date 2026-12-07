@@ -451,7 +451,7 @@ impl GroupedLinear {
         ids: &Array,
         tile_rows: i32,
     ) -> Result<Array> {
-        assert!(matches!(tile_rows, 16 | 32));
+        assert!(matches!(tile_rows, 16 | 24 | 32));
         let rows = ids.shape()[0];
         let experts = self.weight.shape()[0];
         let outputs = self.weight.shape()[1];
@@ -477,10 +477,10 @@ impl GroupedLinear {
         }
         let offsets = expert_offsets(ids, experts)?;
         let kernel = MetalKernel::new(
-            if tile_rows == 16 {
-                "giga_moe_offset_down_bm16"
-            } else {
-                "giga_moe_offset_down_bm32"
+            match tile_rows {
+                16 => "giga_moe_offset_down_bm16",
+                24 => "giga_moe_offset_down_bm24",
+                _ => "giga_moe_offset_down_bm32",
             },
             &["x", "w", "scales", "biases", "offsets"],
             &["out"],
@@ -1089,12 +1089,10 @@ fn offset_down_enabled(rows: i32) -> bool {
 
 fn offset_down_tile_rows() -> i32 {
     static TILE_ROWS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *TILE_ROWS.get_or_init(|| {
-        if std::env::var("GIGA_MOE_Q8_OFFSET_BM").as_deref() == Ok("32") {
-            32
-        } else {
-            16
-        }
+    *TILE_ROWS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_OFFSET_BM").as_deref() {
+        Ok("24") => 24,
+        Ok("32") => 32,
+        _ => 16,
     })
 }
 
@@ -1379,9 +1377,14 @@ impl GroupedExperts {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
                         let (gate, up) =
                             if stock_rhs && stock_offset_all_enabled(tokens, warm_prefill) {
+                                let tile_rows = offset_down_tile_rows();
                                 (
-                                    self.gate_proj.gather_offset_down(&gathered, &ids)?,
-                                    self.up_proj.gather_offset_down(&gathered, &ids)?,
+                                    self.gate_proj.gather_offset_down_with_tile_rows(
+                                        &gathered, &ids, tile_rows,
+                                    )?,
+                                    self.up_proj.gather_offset_down_with_tile_rows(
+                                        &gathered, &ids, tile_rows,
+                                    )?,
                                 )
                             } else if stock_rhs {
                                 (
@@ -1413,7 +1416,11 @@ impl GroupedExperts {
             && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
                 || stock_offset_all_enabled(tokens, warm_prefill))
         {
-            self.down_proj.gather_offset_down(&hidden, &ids)?
+            self.down_proj.gather_offset_down_with_tile_rows(
+                &hidden,
+                &ids,
+                offset_down_tile_rows(),
+            )?
         } else if stock_rhs {
             self.down_proj.gather_mlx(&hidden, &ids, None, true)?
         } else {
@@ -2383,7 +2390,7 @@ mod tests {
         let x = bf16_array(&values, &[rows, 1, inputs]);
         let ids = Array::from_slice(ids, &[rows]);
         let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
-        for tile_rows in [16, 32] {
+        for tile_rows in [16, 24, 32] {
             let actual = linear
                 .gather_offset_down_with_tile_rows(&x, &ids, tile_rows)
                 .unwrap();
