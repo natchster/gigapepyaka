@@ -675,6 +675,8 @@ A separate two-round campaign tested `GIGA_GDN_PROJECTION=packed` on the same ma
 
 Fresh ABBA plus independent BAAB campaigns give control/candidate means of **8.38/8.40 s model load**, **3.35/3.26 s TTFT**, **46.0/45.9 decode tok/s**, and **13.6/13.8 round-trip output tok/s**. One BAAB pair regresses round trip from 13.8 to 13.3 tok/s, so the small pooled gain is not repeatable per pair. No cold-only promotion follows; the flag remains a diagnostic. Raw reports are `target/cold19-layer-pipeline-3a5522e/`.
 
+The same layer-pipeline mechanism was temporarily screened at warm single-chunk 2048 with a separate opt-in. Control/candidate process means are 707.0/598.8 and 675.2/604.7 tok/s, pooling to **691.1/601.8 tok/s** with 2.97/3.57 s mean TTFT and unchanged 39.62 GiB peak. Every hash matches. The clear regression rejects this schedule as a warm-tail remedy; the warm-specific source and flag were removed, while the cold-19 diagnostic remains unchanged. Raw reports are `target/warm2048-layer-pipeline-2c02a0a/`.
+
 ### Shifted-convolution cold-512 rejection and first-use profile
 
 Two fresh-process cold ABBA rounds at 512 tokens reject shifted convolution. Control/shifted round means are 152.7/150.5 and 159.0/151.4 tok/s, pooling to **155.8/150.9 tok/s**, with TTFT means of 3.31/3.39 s. Every hash matches; no cold-only promotion follows. Raw reports are `target/shifted-cold512-564abf0/`.
