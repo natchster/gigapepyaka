@@ -438,6 +438,8 @@ The generic `GIGA_DENSE_Q8=tiled` campaign rejected custom dense projections at 
 
 Five warmups/five samples produced **657.8/659.2 mean/median tok/s** and 3.11 s mean TTFT for custom QKVZ, versus **705.6/706.6 tok/s** and 2.90 s for the stock control. The clean stock screen exceeds applerum once but does not replace the established repeated core distribution. Custom mean/median regress, so no ABBA campaign is justified and the source change was removed. Raw reports are `target/tiled-gdn-55a032d/{control,tiled}.json`.
 
+A predequantized BF16 QKVZ prototype switched warm 2048 from affine Q8 QMM to stock dense GEMM while retaining Q8 elsewhere. The focused Q8/dense comparison and real 2048 hash pass, but retained BF16 storage raises peak memory from 39.62 to **41.02 GiB**. Fresh same-binary ABBA gives control/candidate means of **680.1/609.3 tok/s**, medians of **697.7/663.9 tok/s**, and 3.02/3.55 s mean TTFT. Both candidate processes regress, so the prototype was removed. An earlier stale-binary screen is explicitly discarded; only rebuilt dispatch-verified reports are used. Raw reports are `target/gdn-qkvz-bf16-a27abe0/`.
+
 ### Non-NAX 64×64 QMM rejection
 
 [MLX PR #4826](https://github.com/ml-explore/mlx/pull/4826) reports a 9.8% median-latency reduction for isolated 8-bit affine QMM at M=2048 on M4 Max. A temporary ignored-native prototype adapted its BM=64/BN=64/BK=32 instantiation to the pinned 0.32.2 dispatcher, scoped to BF16 affine Q8, B=1, non-NAX, transpose=true, and M>=2048. A runtime flag permitted same-binary controls. Every real 2048 warmup/sample retained `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
