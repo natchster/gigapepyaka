@@ -178,6 +178,20 @@ impl GatedDeltaNet {
         ))
     }
 
+    fn decode_output(&self, out: &Array, z: &Array) -> Result<Array> {
+        let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
+        let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
+        let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
+        let z = z
+            .reshape(&[self.shape.num_value_heads, self.shape.head_dim])?
+            .as_dtype(Dtype::Float32)?;
+        let gated = (out * 2.0)
+            .multiply(nn::sigmoid(z)?)?
+            .as_dtype(Dtype::Bfloat16)?
+            .reshape(&[-1])?;
+        self.weights.out_proj.forward(&gated)
+    }
+
     pub fn decode(&self, x: &Array, state: &mut GatedDeltaNetState) -> Result<Array> {
         assert_eq!(x.shape(), [self.shape.hidden_size]);
         assert_eq!(x.dtype(), Dtype::Bfloat16);
@@ -197,6 +211,29 @@ impl GatedDeltaNet {
         assert_eq!(state.recurrent_state.dtype(), Dtype::Float32);
 
         let (qkvz, ba) = self.project_input_parts(x)?;
+        let (b, a) = split_decode_ba(&ba, &self.shape)?;
+        if decode_prework_enabled() && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+            let prework = fused_decode_prework(
+                &qkvz.reshape(&[-1])?,
+                &state.convolution_history,
+                &self.weights.conv1d_weight,
+            )?;
+            let (recurrent_state, out) = prefill_recurrent_step_prepared(
+                &state.recurrent_state,
+                &prework.q,
+                &prework.k,
+                &prework.v,
+                &b,
+                &a,
+                &self.weights.a_log,
+                &self.weights.dt_bias,
+                &self.shape,
+            )?;
+            let output = self.decode_output(&out, &prework.z)?;
+            state.convolution_history = prework.convolution_history;
+            state.recurrent_state = recurrent_state;
+            return Ok(output);
+        }
         let qkvz = qkvz.reshape(&[
             self.shape.num_key_heads,
             2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
@@ -240,10 +277,6 @@ impl GatedDeltaNet {
         let k = conv.remove(0);
         let v = conv.remove(0);
 
-        let ba = ba.reshape(&[self.shape.num_key_heads, 2 * self.shape.head_repeat()])?;
-        let mut ba = ba.split_equal(2, -1)?;
-        let b = ba.remove(0).reshape(&[self.shape.num_value_heads])?;
-        let a = ba.remove(0).reshape(&[self.shape.num_value_heads])?;
         let (recurrent_state, out) = recurrent_step_decode(
             &state.recurrent_state,
             &q,
@@ -256,17 +289,7 @@ impl GatedDeltaNet {
             &self.shape,
         )?;
 
-        let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
-        let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
-        let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
-        let z = z
-            .reshape(&[self.shape.num_value_heads, self.shape.head_dim])?
-            .as_dtype(Dtype::Float32)?;
-        let gated = (out * 2.0)
-            .multiply(nn::sigmoid(z)?)?
-            .as_dtype(Dtype::Bfloat16)?
-            .reshape(&[-1])?;
-        let output = self.weights.out_proj.forward(&gated)?;
+        let output = self.decode_output(&out, &z)?;
 
         state.convolution_history = convolution_history;
         state.recurrent_state = recurrent_state;
@@ -1015,6 +1038,14 @@ fn pack_input_projection_q8(weights: &GatedDeltaNetWeights) -> Option<Linear> {
     })
 }
 
+fn split_decode_ba(ba: &Array, shape: &GatedDeltaNetShape) -> Result<(Array, Array)> {
+    let ba = ba.reshape(&[shape.num_key_heads, 2 * shape.head_repeat()])?;
+    let mut ba = ba.split_equal(2, -1)?;
+    let b = ba.remove(0).reshape(&[shape.num_value_heads])?;
+    let a = ba.remove(0).reshape(&[shape.num_value_heads])?;
+    Ok((b, a))
+}
+
 fn normalize_and_repeat(x: &Array, shape: &GatedDeltaNetShape) -> Result<Array> {
     assert!(x.ndim() == 1 || x.ndim() == 2);
     let tokens = (x.ndim() == 2).then(|| x.shape()[0]);
@@ -1143,6 +1174,85 @@ fn fused_prefill_prologue_impl(
     Ok(FusedPrefillPrologue { q, k, decay, beta })
 }
 
+fn decode_prework_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_GDN_PREWORK").as_deref() == Ok("on"))
+}
+
+struct FusedDecodePrework {
+    q: Array,
+    k: Array,
+    v: Array,
+    z: Array,
+    convolution_history: Array,
+}
+
+fn fused_decode_prework(
+    qkvz: &Array,
+    history: &Array,
+    conv1d_weight: &Array,
+) -> Result<FusedDecodePrework> {
+    assert_eq!(qkvz.shape(), [12288]);
+    assert_eq!(qkvz.dtype(), Dtype::Bfloat16);
+    assert_eq!(history.shape(), [3, 8192]);
+    assert_eq!(history.dtype(), Dtype::Bfloat16);
+    assert_eq!(conv1d_weight.shape(), [8192, 1, 4]);
+    assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
+    let kernel = MetalKernel::new(
+        "giga_gdn_decode_prework",
+        &["qkvz", "history_in", "weight"],
+        &["q_out", "k_out", "v_out", "z_out", "history_out"],
+        metal::DECODE_PREWORK,
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: each logical head writes disjoint mixed channels and Q/K/V/Z output rows.
+        kernel.apply(
+            &[qkvz, history, conv1d_weight],
+            &[
+                MetalKernelOutput {
+                    shape: vec![32, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![32, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![4096],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![4096],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![3, 8192],
+                    dtype: Dtype::Bfloat16,
+                },
+            ],
+            (32, 64, 1),
+            (32, 1, 1),
+            Default::default(),
+        )?
+    };
+    let convolution_history = outputs.remove(4);
+    let z = outputs.remove(3);
+    let v = outputs.remove(2);
+    let k = outputs.remove(1);
+    let q = outputs.remove(0);
+    Ok(FusedDecodePrework {
+        q,
+        k,
+        v,
+        z,
+        convolution_history,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recurrent_step_decode(
     state: &Array,
@@ -1187,6 +1297,30 @@ fn prefill_recurrent_step(
 ) -> Result<(Array, Array)> {
     let q = normalize_and_repeat(q, shape)?.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
     let k = normalize_and_repeat(k, shape)?.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
+    let v = v.reshape(&[1, shape.num_value_heads * shape.head_dim])?;
+    let beta = nn::sigmoid(b)?.reshape(&[1, shape.num_value_heads])?;
+    let decay = decay_factor(a, a_log, dt_bias)?.reshape(&[1, shape.num_value_heads])?;
+    let (state, out) = fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape)?;
+    Ok((
+        state,
+        out.reshape(&[shape.num_value_heads, shape.head_dim])?,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_recurrent_step_prepared(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    b: &Array,
+    a: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+    shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    let q = q.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
+    let k = k.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
     let v = v.reshape(&[1, shape.num_value_heads * shape.head_dim])?;
     let beta = nn::sigmoid(b)?.reshape(&[1, shape.num_value_heads])?;
     let decay = decay_factor(a, a_log, dt_bias)?.reshape(&[1, shape.num_value_heads])?;
@@ -2343,6 +2477,85 @@ mod tests {
             );
         }
         assert_eq!(actual[6..], [0.0; 6]);
+    }
+
+    #[test]
+    fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let qkvz = bf16_array(&values(12288, 17, 3, 0.25), &[12288]);
+        let history = bf16_array(&values(3 * 8192, 23, 5, 0.5), &[3, 8192]);
+        let weights = bf16_array(&values(8192 * 4, 29, 7, 0.125), &[8192, 1, 4]);
+
+        let mut raw = qkvz
+            .reshape(&[16, 768])
+            .unwrap()
+            .split_at_indices(&[128, 256, 512], -1)
+            .unwrap();
+        let raw_q = raw.remove(0).reshape(&[-1]).unwrap();
+        let raw_k = raw.remove(0).reshape(&[-1]).unwrap();
+        let raw_v = raw.remove(0).reshape(&[-1]).unwrap();
+        let expected_z = raw.remove(0).reshape(&[-1]).unwrap();
+        let mixed = ops::concatenate(&[&raw_q, &raw_k, &raw_v], 0).unwrap();
+        let (expected_conv, expected_history) =
+            convolution_step(&history, &mixed, &weights).unwrap();
+        let mut expected_conv = expected_conv.split_at_indices(&[2048, 4096], 0).unwrap();
+        let conv_q = expected_conv.remove(0);
+        let conv_k = expected_conv.remove(0);
+        let expected_v = expected_conv.remove(0);
+        let expected_q = normalize_and_repeat(&conv_q, &shape).unwrap();
+        let expected_k = normalize_and_repeat(&conv_k, &shape).unwrap();
+
+        let actual = fused_decode_prework(&qkvz, &history, &weights).unwrap();
+        assert_eq!(
+            actual.q.to_vec_exact::<f32>().unwrap(),
+            expected_q.to_vec_exact::<f32>().unwrap()
+        );
+        assert_eq!(
+            actual.k.to_vec_exact::<f32>().unwrap(),
+            expected_k.to_vec_exact::<f32>().unwrap()
+        );
+        assert_eq!(
+            actual.v.to_vec_exact::<bf16>().unwrap(),
+            expected_v.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            actual.z.to_vec_exact::<bf16>().unwrap(),
+            expected_z.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            actual.convolution_history.to_vec_exact::<bf16>().unwrap(),
+            expected_history.to_vec_exact::<bf16>().unwrap()
+        );
+
+        let recurrent = Array::from_slice(&values(32 * 128 * 128, 31, 9, 0.125), &[32, 128, 128]);
+        let b = bf16_array(&values(32, 37, 11, 0.25), &[32]);
+        let a = bf16_array(&values(32, 41, 13, 0.25), &[32]);
+        let a_log = bf16_array(&values(32, 43, 17, 0.125), &[32]);
+        let dt_bias = bf16_array(&values(32, 47, 19, 0.125), &[32]);
+        let (expected_state, expected_out) = prefill_recurrent_step(
+            &recurrent,
+            &conv_q,
+            &conv_k,
+            &expected_v,
+            &b,
+            &a,
+            &a_log,
+            &dt_bias,
+            &shape,
+        )
+        .unwrap();
+        let (actual_state, actual_out) = prefill_recurrent_step_prepared(
+            &recurrent, &actual.q, &actual.k, &actual.v, &b, &a, &a_log, &dt_bias, &shape,
+        )
+        .unwrap();
+        assert_eq!(
+            actual_state.to_vec_exact::<f32>().unwrap(),
+            expected_state.to_vec_exact::<f32>().unwrap()
+        );
+        assert_eq!(
+            actual_out.to_vec_exact::<f32>().unwrap(),
+            expected_out.to_vec_exact::<f32>().unwrap()
+        );
     }
 
     #[test]

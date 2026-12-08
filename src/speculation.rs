@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -103,9 +103,6 @@ where
         let draft_start = Instant::now();
         let mut proposals = propose(token, &hidden, draft_state)?;
         telemetry.draft_seconds += draft_start.elapsed().as_secs_f64();
-        if proposals.is_empty() {
-            bail!("speculative draft returned no proposal");
-        }
         proposals.truncate(max_tokens - output_ids.len());
         if let Some(eos) = proposals.iter().position(|&id| id == eos_token_id) {
             proposals.truncate(eos + 1);
@@ -132,11 +129,13 @@ where
         }
         telemetry.replay_seconds += replay_start.elapsed().as_secs_f64();
 
-        pending = Some(if verification.accepted == proposals.len() {
-            PendingToken::Bonus
-        } else {
-            PendingToken::Correction
-        });
+        pending = Some(
+            if !proposals.is_empty() && verification.accepted == proposals.len() {
+                PendingToken::Bonus
+            } else {
+                PendingToken::Correction
+            },
+        );
         token = verification.next_token;
         hidden = verification.final_hidden;
     }
@@ -254,6 +253,22 @@ mod tests {
 
     fn predictions(values: &[(u32, u32)]) -> BTreeMap<u32, u32> {
         values.iter().copied().collect()
+    }
+
+    #[test]
+    fn empty_proposals_execute_one_ordinary_correction_step() {
+        let (outcome, target, _, replayed) =
+            run(10, vec![vec![]], predictions(&[(10, 11), (11, 12)]), 2, 2);
+
+        assert_eq!(outcome.output_ids, [10, 11]);
+        assert_eq!(target.tokens, [10]);
+        assert_eq!(target.position, 1);
+        assert!(replayed.is_empty());
+        assert_eq!(outcome.telemetry.proposed_tokens, 0);
+        assert_eq!(outcome.telemetry.accepted_tokens, 0);
+        assert_eq!(outcome.telemetry.correction_tokens, 1);
+        assert_eq!(outcome.telemetry.bonus_tokens, 0);
+        assert_eq!(outcome.telemetry.verified_positions, 1);
     }
 
     #[test]
@@ -418,7 +433,7 @@ mod tests {
                 state.tokens.push(token);
                 state.position += 1;
                 if token == 11 {
-                    bail!("injected target failure");
+                    anyhow::bail!("injected target failure");
                 }
                 Ok((11, token))
             },

@@ -453,7 +453,7 @@ impl GroupedLinear {
         ids: &Array,
         tile_rows: i32,
     ) -> Result<Array> {
-        assert!(matches!(tile_rows, 16 | 24 | 32));
+        assert!(matches!(tile_rows, 8 | 16 | 24 | 32));
         let rows = ids.shape()[0];
         let experts = self.weight.shape()[0];
         let outputs = self.weight.shape()[1];
@@ -480,6 +480,7 @@ impl GroupedLinear {
         let offsets = expert_offsets(ids, experts)?;
         let kernel = MetalKernel::new(
             match tile_rows {
+                8 => "giga_moe_offset_down_bm8",
                 16 => "giga_moe_offset_down_bm16",
                 24 => "giga_moe_offset_down_bm24",
                 _ => "giga_moe_offset_down_bm32",
@@ -605,6 +606,115 @@ impl GroupedLinear {
                 sorted_indices: sorted,
             },
         )?)
+    }
+
+    fn m1_fused_gate_up(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
+        for projection in [gate, up] {
+            assert_eq!(projection.weight.shape(), [192, 768, 640]);
+            assert_eq!(projection.scales.shape(), [192, 768, 40]);
+            assert_eq!(projection.biases.shape(), [192, 768, 40]);
+            assert_eq!(projection.weight.dtype(), Dtype::Uint32);
+            assert_eq!(projection.scales.dtype(), Dtype::Bfloat16);
+            assert_eq!(projection.biases.dtype(), Dtype::Bfloat16);
+        }
+        assert_eq!(x.shape(), [2560]);
+        assert_eq!(x.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        let kernel = MetalKernel::new(
+            "giga_moe_m1_gate_up_q8",
+            &[
+                "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
+            ],
+            &["hidden"],
+            metal::M1_GATE_UP_Q8,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let mut outputs = unsafe {
+            // SAFETY: every block covers two gate/up rows and writes only its selected expert rows.
+            kernel.apply(
+                &[
+                    x,
+                    &gate.weight,
+                    &gate.scales,
+                    &gate.biases,
+                    &up.weight,
+                    &up.scales,
+                    &up.biases,
+                    ids,
+                ],
+                &[MetalKernelOutput {
+                    shape: vec![8, 768],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (32, 3072, 1),
+                (32, 2, 1),
+                Default::default(),
+            )?
+        };
+        Ok(outputs.remove(0))
+    }
+
+    fn m1_fused_down(
+        &self,
+        hidden: &Array,
+        ids: &Array,
+        route_weights: &Array,
+    ) -> Result<(Array, Array)> {
+        assert_eq!(self.weight.shape(), [192, 2560, 192]);
+        assert_eq!(self.scales.shape(), [192, 2560, 12]);
+        assert_eq!(self.biases.shape(), [192, 2560, 12]);
+        assert_eq!(self.weight.dtype(), Dtype::Uint32);
+        assert_eq!(self.scales.dtype(), Dtype::Bfloat16);
+        assert_eq!(self.biases.dtype(), Dtype::Bfloat16);
+        assert_eq!(hidden.shape(), [8, 768]);
+        assert_eq!(hidden.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        assert_eq!(route_weights.shape(), [8]);
+        assert_eq!(route_weights.dtype(), Dtype::Float32);
+        let kernel = MetalKernel::new(
+            "giga_moe_m1_down_q8_combine",
+            &["hidden", "w", "scales", "biases", "ids", "route_weights"],
+            &["out", "rows"],
+            metal::M1_DOWN_Q8_COMBINE,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let mut outputs = unsafe {
+            // SAFETY: each group computes two output rows for eight experts and one disjoint combine row.
+            kernel.apply(
+                &[
+                    hidden,
+                    &self.weight,
+                    &self.scales,
+                    &self.biases,
+                    ids,
+                    route_weights,
+                ],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![2560],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![8, 2560],
+                        dtype: Dtype::Bfloat16,
+                    },
+                ],
+                (32, 10240, 1),
+                (32, 8, 1),
+                Default::default(),
+            )?
+        };
+        let rows = outputs.remove(1);
+        let routed = outputs.remove(0);
+        Ok((routed, rows))
     }
 
     fn gather_tiled(&self, x: &Array, ids: &Array, lhs_indices: Option<&Array>) -> Result<Array> {
@@ -1156,6 +1266,7 @@ fn offset_down_enabled(rows: i32) -> bool {
 fn offset_down_tile_rows() -> i32 {
     static TILE_ROWS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *TILE_ROWS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_OFFSET_BM").as_deref() {
+        Ok("8") => 8,
         Ok("24") => 24,
         Ok("32") => 32,
         _ => 16,
@@ -1173,6 +1284,7 @@ fn stock_offset_tile_rows(tokens: i32, warm_prefill: bool) -> i32 {
     static OVERRIDE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     let override_rows =
         *OVERRIDE.get_or_init(|| match std::env::var("GIGA_MOE_Q8_OFFSET_BM").as_deref() {
+            Ok("8") => Some(8),
             Ok("16") => Some(16),
             Ok("24") => Some(24),
             Ok("32") => Some(32),
@@ -1356,6 +1468,22 @@ impl GroupedExperts {
         self.down_proj
             .gather(&hidden, ids, None, false)?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
+    }
+
+    fn forward_gather_m1_fused_gate_up(&self, x: &Array, ids: &Array) -> Result<Array> {
+        let hidden = GroupedLinear::m1_fused_gate_up(&self.gate_proj, &self.up_proj, x, ids)?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
+        self.down_proj
+            .gather(&hidden, ids, None, false)?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
+    }
+
+    fn forward_m1_two_launch(&self, x: &Array, routing: &Routing) -> Result<Array> {
+        let hidden =
+            GroupedLinear::m1_fused_gate_up(&self.gate_proj, &self.up_proj, x, &routing.ids)?;
+        self.down_proj
+            .m1_fused_down(&hidden, &routing.ids, &routing.weights)
+            .map(|(routed, _)| routed)
     }
 
     fn forward_gather_occupancy(&self, x: &Array, routing: &Routing) -> Result<Array> {
@@ -1721,6 +1849,24 @@ impl RoutedExperts {
         }
     }
 
+    fn forward_gather_m1_fused_gate_up(&self, x: &Array, ids: &Array) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "fused M=1 gate/up dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.forward_gather_m1_fused_gate_up(x, ids),
+        }
+    }
+
+    fn forward_m1_two_launch(&self, x: &Array, routing: &Routing) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "two-launch M=1 dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.forward_m1_two_launch(x, routing),
+        }
+    }
+
     fn forward_gather_occupancy(&self, x: &Array, routing: &Routing) -> Result<Array> {
         match &self.storage {
             ExpertStorage::Separate(_) => Err(Exception::custom(
@@ -1827,6 +1973,16 @@ fn packed_moe_decode_enabled() -> bool {
     *PACKED.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() == Ok("packed"))
 }
 
+fn two_launch_m1_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_GATE_UP").as_deref() == Ok("two-launch"))
+}
+
+fn fused_m1_gate_up_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_GATE_UP").as_deref() == Ok("fused"))
+}
+
 fn shared_expert_async_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_SHARED_ASYNC").as_deref() == Ok("on"))
@@ -1854,6 +2010,7 @@ pub struct Moe {
     pub shared_expert: Mlp,
     backend: MoeBackend,
     prefill_warm: Cell<bool>,
+    decode_warm: Cell<bool>,
 }
 
 impl Moe {
@@ -1864,6 +2021,7 @@ impl Moe {
             shared_expert,
             backend: MoeBackend::Legacy,
             prefill_warm: Cell::new(false),
+            decode_warm: Cell::new(false),
         }
     }
 
@@ -1874,6 +2032,7 @@ impl Moe {
             shared_expert,
             backend: MoeBackend::GatherQmm,
             prefill_warm: Cell::new(false),
+            decode_warm: Cell::new(false),
         })
     }
 
@@ -1897,6 +2056,14 @@ impl Moe {
         } else {
             self.router.route(x)?
         };
+        if self.backend == MoeBackend::GatherQmm
+            && two_launch_m1_enabled()
+            && self.decode_warm.get()
+            && x.shape() == [2560]
+        {
+            let routed = self.experts.forward_m1_two_launch(x, &routing)?;
+            return routed.add(self.shared_expert.forward(x)?);
+        }
         if self.backend == MoeBackend::GatherQmm && occupancy_moe_decode_enabled() {
             let routed = self.experts.forward_gather_occupancy(x, &routing)?;
             return routed.add(self.shared_expert.forward(x)?);
@@ -1909,6 +2076,12 @@ impl Moe {
                     .to_vec_cast::<i32>()
                     .map_err(|error| Exception::from(error.to_string().as_str()))?;
                 self.experts.forward_selected(x, &host_ids)?
+            }
+            MoeBackend::GatherQmm
+                if fused_m1_gate_up_enabled() && self.decode_warm.get() && x.shape() == [2560] =>
+            {
+                self.experts
+                    .forward_gather_m1_fused_gate_up(x, &routing.ids)?
             }
             MoeBackend::GatherQmm => self.experts.forward_gather(x, &routing.ids)?,
         }
@@ -1983,6 +2156,7 @@ impl Moe {
             (None, None)
         };
         let warm_prefill = self.prefill_warm.get();
+        self.decode_warm.set(warm_prefill);
         let routing = if compiled_prefill_router_enabled() {
             self.router.route_chunk_compiled(x)?
         } else {
@@ -2122,6 +2296,7 @@ mod tests {
             shared_expert,
             backend: MoeBackend::GatherQmm,
             prefill_warm: Cell::new(false),
+            decode_warm: Cell::new(false),
         };
         let x = (0..64)
             .map(|index| (index % 17) as f32 * 0.125 - 1.0)
@@ -2492,7 +2667,7 @@ mod tests {
         let x = bf16_array(&values, &[rows, 1, inputs]);
         let ids = Array::from_slice(ids, &[rows]);
         let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
-        for tile_rows in [16, 24, 32] {
+        for tile_rows in [8, 16, 24, 32] {
             let actual = linear
                 .gather_offset_down_with_tile_rows(&x, &ids, tile_rows)
                 .unwrap();
@@ -3106,6 +3281,72 @@ mod tests {
     }
 
     #[test]
+    fn m1_fused_gate_up_matches_stock_at_gigachat_shape_bitwise() {
+        let gate = grouped_q8_linear(192, 768, 2560);
+        let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
+        let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
+        let zero = Array::from_slice(&[0_u32], &[1]);
+        let values = (0..2560)
+            .map(|index| ((index * 11) % 37) as f32 * 0.0625 - 1.0)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[2560]);
+        let input = x.reshape(&[1, 1, 2560]).unwrap();
+        let expected_gate = gate
+            .gather_mlx(&input, &ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        let expected_up = up
+            .gather_mlx(&input, &ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        let expected = clipped_swiglu(&expected_gate, &expected_up).unwrap();
+        let actual = GroupedLinear::m1_fused_gate_up(&gate, &up, &x, &ids).unwrap();
+        assert_eq!(
+            actual.to_vec_exact::<bf16>().unwrap(),
+            expected.to_vec_exact::<bf16>().unwrap()
+        );
+    }
+
+    #[test]
+    fn m1_two_launch_down_matches_stock_at_gigachat_shape_bitwise() {
+        let down = grouped_q8_linear(192, 2560, 768);
+        let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
+        let weights = Array::from_slice(
+            &[0.125_f32, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
+            &[8],
+        );
+        let values = (0..8 * 768)
+            .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let hidden = bf16_array(&values, &[8, 768]);
+        let expected_rows = down
+            .gather_mlx(&hidden.reshape(&[8, 1, 768]).unwrap(), &ids, None, false)
+            .unwrap()
+            .reshape(&[8, 2560])
+            .unwrap();
+        let expected_routed = expected_rows
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .multiply(weights.try_index((.., NewAxis)).unwrap())
+            .unwrap()
+            .sum_axis(0, false)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let (actual_routed, actual_rows) = down.m1_fused_down(&hidden, &ids, &weights).unwrap();
+        assert_eq!(
+            actual_rows.to_vec_exact::<bf16>().unwrap(),
+            expected_rows.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            actual_routed.to_vec_exact::<bf16>().unwrap(),
+            expected_routed.to_vec_exact::<bf16>().unwrap()
+        );
+    }
+
+    #[test]
     fn m1_down_combine_matches_stock_at_gigachat_shape() {
         let down = grouped_q8_linear(192, 2560, 768);
         let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
@@ -3525,9 +3766,14 @@ mod tests {
     fn chunk_forward_marks_only_the_layer_warm_after_success() {
         let moe = output_fixture();
         assert!(!moe.prefill_warm.get());
+        assert!(!moe.decode_warm.get());
         moe.forward_chunk(&bf16_array(&[1.0, 2.0], &[1, 2]))
             .unwrap();
         assert!(moe.prefill_warm.get());
+        assert!(!moe.decode_warm.get());
+        moe.forward_chunk(&bf16_array(&[1.0, 2.0], &[1, 2]))
+            .unwrap();
+        assert!(moe.decode_warm.get());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::{
     batch::{BatchRequest, BatchResult, BatchSession},
-    dflash::{DFLASH_TARGET_LAYERS, DFlashDraft, DFlashState},
+    dflash::{DFLASH_TARGET_LAYERS, DFlashAdaptivePolicy, DFlashDraft, DFlashState},
     gdn::{GatedDeltaNet, GatedDeltaNetState, GatedDeltaNetWeights},
     mla::{IndexerWeights, Mla, MlaConfig, MlaState, MlaWeights},
     model::ModelPackage,
@@ -1249,6 +1249,8 @@ impl GigaChat4 {
                 let Some(DraftState::DFlash(draft_state)) = draft_state.as_mut() else {
                     unreachable!()
                 };
+                let adaptive = dflash_adaptive_enabled();
+                let mut adaptive_policy = DFlashAdaptivePolicy::default();
                 let outcome = generate_speculative(
                     initial_token,
                     DFlashHidden {
@@ -1259,12 +1261,18 @@ impl GigaChat4 {
                     max_tokens,
                     eos_token_id,
                     |token, _, draft_state| {
-                        self.dflash.as_ref().expect("loaded DFlash draft").propose(
-                            token,
-                            &self.embeddings,
-                            &self.lm_head,
-                            draft_state,
-                        )
+                        if adaptive && !adaptive_policy.should_draft(draft_state.context_len()) {
+                            return Ok(Vec::new());
+                        }
+                        let proposals = self
+                            .dflash
+                            .as_ref()
+                            .expect("loaded DFlash draft")
+                            .propose(token, &self.embeddings, &self.lm_head, draft_state)?;
+                        if adaptive {
+                            adaptive_policy.record(draft_state.context_len(), proposals.len());
+                        }
+                        Ok(proposals)
                     },
                     |token, state| {
                         let (hidden, features) = self.forward_hidden_token_array_internal(
@@ -1507,6 +1515,11 @@ fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
         _ => None,
     });
     forced.unwrap_or(!warm_prefill)
+}
+
+fn dflash_adaptive_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_DFLASH_ADAPTIVE").as_deref() == Ok("on"))
 }
 
 fn async_prefill_enabled() -> bool {

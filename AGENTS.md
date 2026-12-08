@@ -16,10 +16,10 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/model.rs`: local package configuration and validation.
 - `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
 - `src/ops.rs`: dense/Q8 linear, GatedNorm, 512-row residual/norm fusion, clipped SwiGLU, soft cap, YaRN.
-- `src/gdn.rs`: DeltaNet Rust bindings, decode/prefill, recurrent state, default T=1 prefill-kernel decode and serial prefill kernel, opt-in fused prefill prologue, shape-gated non-NAX C=8 chunked prefill at 512+ tokens, cold single-chunk 19/512 mapped convolution, cold 19-token and warm single-chunk-2048 Metal output norm, warm-2048 shifted convolution, opt-in vec4 convolution, and opt-in recurrent/detailed phase profiling.
+- `src/gdn.rs`: DeltaNet Rust bindings, decode/prefill, recurrent state, default T=1 prefill-kernel decode and serial prefill kernel, opt-in fused decode pre-work and prefill prologue, shape-gated non-NAX C=8 chunked prefill at 512+ tokens, cold single-chunk 19/512 mapped convolution, cold 19-token and warm single-chunk-2048 Metal output norm, warm-2048 shifted convolution, opt-in vec4 convolution, and opt-in recurrent/detailed phase profiling.
 - `src/gdn/metal.rs`: GDN Metal shader sources only; kernel names, tensor bindings, launch geometry, and dispatch remain in `src/gdn.rs`.
 - `src/mla.rs`: MLA/DSA decode/prefill, RoPE, histories, and the numerically rejected opt-in split-BF16 prefill `kv_b_proj` diagnostic.
-- `src/moe.rs`: legacy and grouped-Q8 routing/expert Rust bindings and execution, including promoted 128-token custom sorted-RHS, 512/1024-token stock sorted-RHS, and cold/warm 512/1024 and warm-2048 BM24 offset-all expert execution, opt-in small-M/live-inner, order-indexed offset-input, and offset-BM24/32 diagnostics, and optional batched grouped-weight evaluation.
+- `src/moe.rs`: legacy and grouped-Q8 routing/expert Rust bindings and execution, including promoted 128-token custom sorted-RHS, 512/1024-token stock sorted-RHS, and cold/warm 512/1024 and warm-2048 BM24 offset-all expert execution, opt-in small-M/live-inner, order-indexed offset-input, and offset-BM8/24/32 diagnostics, optional M=1 gate/up and two-launch Q8 fusion, and optional batched grouped-weight evaluation.
 - `src/moe/metal.rs`: MoE Metal shader sources only; routing policy, operand layouts, launch geometry, and expert dispatch remain in `src/moe.rs`.
 - `src/engine.rs`: full 32-layer model, default joint all-weight evaluation followed by MLX cache cleanup with grouped/eager/off fallbacks, independent state, single/packed prefill, cold-only ordinary prefill→decode pipelining, opt-in one-layer-ahead cold prefill, single/compacted greedy generation, and opt-in per-phase prefill/first-two-step decode profiling.
 - `src/batch.rs`: bounded ordinary-greedy cohort sessions, stable request IDs, cancellation/EOS/limit removal, exact-output tests, and per-request timing.
@@ -33,8 +33,8 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/serve.rs`: local HTTP API, bounded queue, serial default and opt-in static cohorts, dedicated generation worker, and per-request streaming/cancellation.
 - `src/serve/parser.rs`: incremental reasoning/content separation, UTF-8-safe marker buffering, GCML tool-call parsing, typed arguments, and malformed-markup fallback; it performs no networking or model execution.
 - `src/serve/request.rs`: chat-request deserialization, model/token/sampling validation, message-content normalization, and reasoning controls; HTTP errors use the parent server's `ApiError`.
-- `src/speculation.rs`: transactional greedy verification, accepted replay, EOS/limit semantics, and speculation telemetry.
-- `src/dflash.rs`: pinned single-file DFlash2 draft loading, five-layer proposals, target-feature context, and candidate selection.
+- `src/speculation.rs`: transactional greedy verification, accepted replay, zero-proposal ordinary fallback, EOS/limit semantics, and speculation telemetry.
+- `src/dflash.rs`: pinned single-file DFlash2 draft loading, five-layer proposals, target-feature context, candidate selection, and opt-in acceptance-driven probe/skip scheduling.
 - `src/main.rs`: CLI and server entry points.
 - `docs/PLAN.md`: performance targets, architecture roadmap, and validation contract.
 - `README.md`: concise project introduction, requirements, main commands, and current core TTFT/prefill/decode summary.

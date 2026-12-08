@@ -29,6 +29,75 @@ for (int i = 0; i < 4; ++i) {
 }
 "#;
 
+pub(super) const DECODE_PREWORK: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Adapted from oMLX v0.8.5 qwen35_gdn_prework (Apache-2.0), with GigaChat's
+// packed QKVZ layout, BF16 convolution, FP32 normalization, and output gate layout.
+constexpr int Hk = 16;
+constexpr int Hv = 32;
+constexpr int R = Hv / Hk;
+constexpr int D = 128;
+constexpr int HeadWidth = 2 * D * (1 + R);
+constexpr int Mixed = D * (2 * Hk + Hv);
+const uint lane = thread_index_in_simdgroup;
+const int logical_head = threadgroup_position_in_grid.y;
+const bool is_q = logical_head < Hk;
+const bool is_k = logical_head >= Hk && logical_head < 2 * Hk;
+const int head = is_q ? logical_head : (is_k ? logical_head - Hk : logical_head - 2 * Hk);
+const int key_head = is_q || is_k ? head : head / R;
+const int repeat = is_q || is_k ? 0 : head % R;
+const int channel_base = is_q ? head * D
+    : (is_k ? Hk * D + head * D : 2 * Hk * D + head * D);
+const int qkv_base = key_head * HeadWidth + (is_q ? 0 : (is_k ? D : 2 * D + repeat * D));
+bfloat activated[4];
+float values[4];
+float sum = 0.0f;
+for (int i = 0; i < 4; ++i) {
+    const int element = lane * 4 + i;
+    const int channel = channel_base + element;
+    bfloat x = bfloat(0.0f);
+    for (int tap = 0; tap < 4; ++tap) {
+        const bfloat value = tap < 3
+            ? history_in[tap * Mixed + channel]
+            : qkvz[qkv_base + element];
+        const bfloat product = value * weight[channel * 4 + tap];
+        x = product + x;
+    }
+    const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+    const bfloat sigmoid = x < 0 ? y : bfloat(1.0f) - y;
+    activated[i] = x * sigmoid;
+    values[i] = float(activated[i]);
+    volatile float square = values[i] * values[i];
+    sum = square + sum;
+    history_out[channel] = history_in[Mixed + channel];
+    history_out[Mixed + channel] = history_in[2 * Mixed + channel];
+    history_out[2 * Mixed + channel] = qkvz[qkv_base + element];
+}
+if (is_q || is_k) {
+    sum = simd_sum(sum);
+    const float scale = metal::precise::rsqrt(sum + 1e-6f);
+    for (int r = 0; r < R; ++r) {
+        const int value_head = head * R + r;
+        for (int i = 0; i < 4; ++i) {
+            const int element = lane * 4 + i;
+            const int output_index = value_head * D + element;
+            if (is_q) {
+                q_out[output_index] = values[i] * scale;
+            } else {
+                k_out[output_index] = values[i] * scale;
+            }
+        }
+    }
+} else {
+    for (int i = 0; i < 4; ++i) {
+        const int element = lane * 4 + i;
+        const int output_index = head * D + element;
+        v_out[output_index] = activated[i];
+        z_out[output_index] = qkvz[key_head * HeadWidth + (2 + R) * D + repeat * D + element];
+    }
+}
+"#;
+
 pub(super) const DIRECT_CONVOLUTION_STEP: &str = r#"
 #pragma METAL fp math_mode(safe)
 const uint channel = thread_position_in_grid.x;

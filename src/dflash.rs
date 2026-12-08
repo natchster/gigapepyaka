@@ -89,6 +89,67 @@ pub struct DFlashDraft {
 }
 
 #[derive(Debug, Default)]
+pub struct DFlashAdaptivePolicy {
+    last_context: Option<usize>,
+    last_proposals: usize,
+    recent: std::collections::VecDeque<(usize, usize)>,
+    skip_remaining: usize,
+    probe_next: bool,
+}
+
+impl DFlashAdaptivePolicy {
+    pub fn should_draft(&mut self, context_len: usize) -> bool {
+        self.observe(context_len);
+        if self.skip_remaining > 0 {
+            self.skip_remaining -= 1;
+            if self.skip_remaining == 0 {
+                self.probe_next = true;
+            }
+            self.record(context_len, 0);
+            return false;
+        }
+        if self.probe_next {
+            self.probe_next = false;
+            return true;
+        }
+        if self.recent.len() == 4 {
+            let (proposed, accepted) = self
+                .recent
+                .iter()
+                .fold((0, 0), |(p, a), &(bp, ba)| (p + bp, a + ba));
+            if accepted * 5 < proposed {
+                self.skip_remaining = 3;
+                self.record(context_len, 0);
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn record(&mut self, context_len: usize, proposals: usize) {
+        self.last_context = Some(context_len);
+        self.last_proposals = proposals;
+    }
+
+    fn observe(&mut self, context_len: usize) {
+        let Some(previous) = self.last_context else {
+            return;
+        };
+        if self.last_proposals == 0 {
+            return;
+        }
+        let accepted = context_len
+            .saturating_sub(previous)
+            .saturating_sub(1)
+            .min(self.last_proposals);
+        if self.recent.len() == 4 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((self.last_proposals, accepted));
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct DFlashState {
     context_chunks: Vec<Array>,
     context_len: usize,
@@ -923,6 +984,33 @@ mod tests {
         assert!(validate_file_sha256(&path, DFLASH_WEIGHT_SHA256).is_err());
         fs::write(&path, b"changed").unwrap();
         assert!(validate_file_sha256(&path, &digest).is_err());
+    }
+
+    #[test]
+    fn adaptive_dflash_skips_low_acceptance_bursts_and_probes_again() {
+        let mut policy = DFlashAdaptivePolicy::default();
+        let mut context = 0;
+        for _ in 0..4 {
+            assert!(policy.should_draft(context));
+            policy.record(context, 7);
+            context += 1;
+        }
+        for _ in 0..4 {
+            assert!(!policy.should_draft(context));
+            context += 1;
+        }
+        assert!(policy.should_draft(context));
+    }
+
+    #[test]
+    fn adaptive_dflash_keeps_high_acceptance_blocks_enabled() {
+        let mut policy = DFlashAdaptivePolicy::default();
+        let mut context = 0;
+        for _ in 0..12 {
+            assert!(policy.should_draft(context));
+            policy.record(context, 7);
+            context += 8;
+        }
     }
 
     #[test]

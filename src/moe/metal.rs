@@ -81,6 +81,7 @@ for (int k0 = 0; k0 < K; k0 += BK) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
     for (int x_base = 0; x_base < BM; x_base += 16) {
+        if (x_row >= BM) continue;
         if (x_row + x_base < rows) {
             *(threadgroup metal::vec<bfloat, 8>*)(x_dst + x_base * LDS) =
                 *(device const metal::vec<bfloat, 8>*)(x_tile + x_base * K + k0);
@@ -962,6 +963,127 @@ for (int n0 = 0; n0 < H; n0 += BN) {
             }
         }
     }
+}
+"#;
+
+pub(super) const M1_GATE_UP_Q8: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).
+constexpr int K = 2560;
+constexpr int N = 768;
+constexpr int GS = 64;
+constexpr int RPS = 2;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int block = threadgroup_position_in_grid.y;
+const int slot = block / (N / (2 * RPS));
+const int out_row = (block % (N / (2 * RPS))) * (2 * RPS) + simd * RPS;
+const size_t expert = ids[slot];
+const device uint8_t* gate_w = (const device uint8_t*)w_gate + (expert * N + out_row) * K + lane * 8;
+const device uint8_t* up_w = (const device uint8_t*)w_up + (expert * N + out_row) * K + lane * 8;
+const device bfloat* gate_s = s_gate + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* gate_b = b_gate + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* up_s = s_up + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* up_b = b_up + (expert * N + out_row) * (K / GS) + lane / 8;
+x += lane * 8;
+float result[2 * RPS];
+for (int row = 0; row < 2 * RPS; ++row) result[row] = 0.0f;
+for (int k = 0; k < K; k += 256) {
+    float xv[8];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        sum += x[i];
+        xv[i] = x[i];
+    }
+    for (int row = 0; row < 2 * RPS; ++row) {
+        const bool is_gate = row < RPS;
+        const int r = is_gate ? row : row - RPS;
+        const device uint8_t* weights = (is_gate ? gate_w : up_w) + r * K;
+        const float scale = float((is_gate ? gate_s : up_s)[r * (K / GS)]);
+        const float bias = float((is_gate ? gate_b : up_b)[r * (K / GS)]);
+        float accum = 0.0f;
+        for (int i = 0; i < 8; ++i) accum += xv[i] * weights[i];
+        result[row] += scale * accum + sum * bias;
+    }
+    gate_w += 256;
+    up_w += 256;
+    gate_s += 4;
+    gate_b += 4;
+    up_s += 4;
+    up_b += 4;
+    x += 256;
+}
+for (int row = 0; row < 2 * RPS; ++row) result[row] = simd_sum(result[row]);
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        bfloat gate = bfloat(result[row]);
+        bfloat up = bfloat(result[row + RPS]);
+        gate = metal::min(gate, bfloat(10.0f));
+        up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
+        const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+        const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
+        const bfloat silu = gate * sigmoid;
+        hidden[slot * N + out_row + row] = silu * up;
+    }
+}
+"#;
+
+pub(super) const M1_DOWN_Q8_COMBINE: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).
+constexpr int K = 768;
+constexpr int N = 2560;
+constexpr int GS = 64;
+constexpr int RPS = 2;
+const uint lane = thread_index_in_simdgroup;
+const uint slot = simdgroup_index_in_threadgroup;
+const int out_row = threadgroup_position_in_grid.y * RPS;
+const size_t expert = ids[slot];
+const device uint8_t* weight = (const device uint8_t*)w + (expert * N + out_row) * K + lane * 8;
+const device bfloat* scale_ptr = scales + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* bias_ptr = biases + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* input = hidden + slot * K + lane * 8;
+float result[RPS];
+for (int row = 0; row < RPS; ++row) result[row] = 0.0f;
+for (int k = 0; k < K; k += 256) {
+    float xv[8];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        sum += input[i];
+        xv[i] = input[i];
+    }
+    for (int row = 0; row < RPS; ++row) {
+        const device uint8_t* weights = weight + row * K;
+        const float scale = float(scale_ptr[row * (K / GS)]);
+        const float bias = float(bias_ptr[row * (K / GS)]);
+        float accum = 0.0f;
+        for (int i = 0; i < 8; ++i) accum += xv[i] * weights[i];
+        result[row] += scale * accum + sum * bias;
+    }
+    weight += 256;
+    scale_ptr += 4;
+    bias_ptr += 4;
+    input += 256;
+}
+for (int row = 0; row < RPS; ++row) result[row] = simd_sum(result[row]);
+threadgroup bfloat part[8 * RPS];
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        const bfloat value = bfloat(result[row]);
+        part[slot * RPS + row] = value;
+        rows[slot * N + out_row + row] = value;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (slot == 0 && lane < RPS) {
+    const int h = out_row + lane;
+    volatile float product = float(part[lane]) * route_weights[0];
+    float routed = product;
+    for (int j = 1; j < 8; ++j) {
+        product = float(part[j * RPS + lane]) * route_weights[j];
+        routed = product + routed;
+    }
+    out[h] = bfloat(routed);
 }
 "#;
 
