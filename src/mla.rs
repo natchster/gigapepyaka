@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use mlx_rs::{
     Array, Dtype, array,
     error::{Exception, Result},
@@ -562,6 +564,29 @@ impl Mla {
         let (keys, values, index_keys) = state.history()?;
 
         let dense_tokens = tokens.min((self.config.index_topk - position).max(0));
+        let sparse_index = if dense_tokens < tokens {
+            let sparse_tokens = tokens - dense_tokens;
+            let query = self
+                .weights
+                .indexer
+                .wq_b
+                .forward(&latent.try_index(dense_tokens..)?)?;
+            let query = query.reshape(&[
+                sparse_tokens,
+                self.config.index_num_heads,
+                self.config.index_head_dim,
+            ])?;
+            let query = self.rotary_prefix_chunk(&query, position + dense_tokens)?;
+            let weights = self
+                .weights
+                .indexer
+                .weights_proj
+                .forward(&x.try_index(dense_tokens..)?)?
+                .as_dtype(Dtype::Float32)?;
+            Some((query, weights))
+        } else {
+            None
+        };
         let scale = attention_scale(heads, self.config.qk_head_dim());
         let dense = if dense_tokens > 0 {
             Some(
@@ -587,15 +612,17 @@ impl Mla {
                 let prefix_keys = keys.try_index(0..inclusive_history)?;
                 let prefix_values = values.try_index(0..inclusive_history)?;
                 let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
-                let (selected_keys, selected_values, selected_indices) = self.sparse_history(
-                    &x.try_index(token)?,
-                    &latent.try_index(token)?,
+                let sparse_token = token - dense_tokens;
+                let (index_query, index_weights) = sparse_index.as_ref().unwrap();
+                let (selected_keys, selected_values, selected_indices) = sparse_history_from_index(
                     &prefix_keys,
                     &prefix_values,
                     &prefix_index_keys,
-                    position + token,
+                    &index_query.try_index(sparse_token)?,
+                    &index_weights.try_index(sparse_token)?,
+                    self.config.index_topk,
                 )?;
-                attended.push(attention_with_backend(
+                attended.push(prefill_attention_with_backend(
                     &selected_keys,
                     &selected_values,
                     &q.try_index(token)?,
@@ -683,10 +710,25 @@ impl Mla {
         let width = *shape
             .last()
             .ok_or_else(|| Exception::custom("rotary input must have a feature axis"))?;
-        let matrix = x.reshape(&[-1, width])?;
-        let prefix = matrix.try_index((.., 0..self.config.index_rope_head_dim))?;
+        if width == 0 {
+            return Err(Exception::custom("rotary input must have a feature axis"));
+        }
+        let (prefix, suffix) = match x.ndim() {
+            2 => (
+                x.try_index((.., 0..self.config.index_rope_head_dim))?,
+                x.try_index((.., self.config.index_rope_head_dim..))?,
+            ),
+            3 => (
+                x.try_index((.., .., 0..self.config.index_rope_head_dim))?,
+                x.try_index((.., .., self.config.index_rope_head_dim..))?,
+            ),
+            _ => {
+                return Err(Exception::custom(
+                    "rotary input must have two or three axes",
+                ));
+            }
+        };
         let rotated = self.rotary_chunk(&prefix, position, false)?;
-        let suffix = matrix.try_index((.., self.config.index_rope_head_dim..))?;
         ops::concatenate(&[&rotated, &suffix], -1)?.reshape(&shape)
     }
 
@@ -706,22 +748,20 @@ impl Mla {
             .forward(latent)?
             .reshape(&[self.config.index_num_heads, self.config.index_head_dim])?;
         let index_query = self.rotary_prefix(&index_query, position)?;
-        let relevance = index_keys.matmul(index_query.t())?;
-        let relevance = ops::maximum(relevance, array!(0.0).as_dtype(Dtype::Bfloat16)?)?
-            .as_dtype(Dtype::Float32)?;
         let index_weights = self
             .weights
             .indexer
             .weights_proj
             .forward(x)?
             .as_dtype(Dtype::Float32)?;
-        let relevance = relevance.matmul(index_weights)?;
-        let selected = select_dsa_indices(&relevance, self.config.index_topk)?;
-        Ok((
-            keys.take_axis(&selected, 0)?,
-            values.take_axis(&selected, 0)?,
-            selected,
-        ))
+        sparse_history_from_index(
+            keys,
+            values,
+            index_keys,
+            &index_query,
+            &index_weights,
+            self.config.index_topk,
+        )
     }
 
     fn gated_output(&self, x: &Array, attended: &Array) -> Result<Array> {
@@ -734,6 +774,26 @@ impl Mla {
         let gated = attended.multiply(gate)?.as_dtype(Dtype::Bfloat16)?;
         self.weights.o_proj.forward(&gated)
     }
+}
+
+fn sparse_history_from_index(
+    keys: &Array,
+    values: &Array,
+    index_keys: &Array,
+    index_query: &Array,
+    index_weights: &Array,
+    top_k: i32,
+) -> Result<(Array, Array, Array)> {
+    let relevance = index_keys.matmul(index_query.t())?;
+    let relevance = ops::maximum(relevance, array!(0.0).as_dtype(Dtype::Bfloat16)?)?
+        .as_dtype(Dtype::Float32)?;
+    let relevance = relevance.matmul(index_weights)?;
+    let selected = select_dsa_indices(&relevance, top_k)?;
+    Ok((
+        keys.take_axis(&selected, 0)?,
+        values.take_axis(&selected, 0)?,
+        selected,
+    ))
 }
 
 /// Applies legacy YaRN RoPE. Interleaved inputs are reordered to split-half
@@ -789,6 +849,21 @@ pub fn select_dsa_indices(relevance: &Array, top_k: i32) -> Result<Array> {
     partitioned.try_index(0..top_k)
 }
 
+fn prefill_attention_with_backend(
+    keys: &Array,
+    values: &Array,
+    query: &Array,
+    scale: f32,
+    backend: AttentionBackend,
+) -> Result<Array> {
+    match backend {
+        AttentionBackend::Legacy if compiled_attention_enabled(keys.shape()[0]) => {
+            compiled_attention(keys, values, query, scale)
+        }
+        _ => attention_with_backend(keys, values, query, scale, backend),
+    }
+}
+
 fn attention_with_backend(
     keys: &Array,
     values: &Array,
@@ -800,6 +875,34 @@ fn attention_with_backend(
         AttentionBackend::Legacy => attention(keys, values, query, scale),
         AttentionBackend::FastSdpa => fast_attention(keys, values, query, scale),
     }
+}
+
+fn compiled_attention_enabled(history_len: i32) -> bool {
+    static ENABLED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ENABLED
+        .get_or_init(|| match std::env::var("GIGA_MLA_COMPILE").as_deref() {
+            Ok("0" | "off" | "legacy") => Some(false),
+            Ok("1" | "on" | "compiled") => Some(true),
+            _ => None,
+        })
+        .unwrap_or(history_len >= GIGACHAT4_INDEX_TOPK)
+}
+
+fn compiled_attention(keys: &Array, values: &Array, query: &Array, scale: f32) -> Result<Array> {
+    thread_local! {
+        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+            const { RefCell::new(None) };
+    }
+    COMPILED.with(|compiled| {
+        let mut compiled = compiled.borrow_mut();
+        let compiled = compiled.get_or_insert_with(|| {
+            Box::new(transforms::compile::compile(
+                move |args: &[Array]| Ok(vec![attention(&args[0], &args[1], &args[2], scale)?]),
+                true,
+            ))
+        });
+        Ok(compiled(&[keys.clone(), values.clone(), query.clone()])?.remove(0))
+    })
 }
 
 fn attention(keys: &Array, values: &Array, query: &Array, scale: f32) -> Result<Array> {
@@ -1279,6 +1382,34 @@ mod tests {
         assert_eq!(actual.dtype(), Dtype::Float32);
         assert_eq!(actual.shape(), [4]);
         assert_close(&values(&actual), &expected, 2e-6);
+    }
+
+    #[test]
+    fn compiled_attention_matches_legacy_bitwise_across_history_lengths() {
+        let config = MlaConfig::gigachat4();
+        let heads = config.num_heads;
+        let key_width = config.qk_head_dim();
+        let value_width = config.v_head_dim;
+        let query = bf16_array(
+            &pattern((heads * key_width) as usize, 7, 3),
+            &[heads, key_width],
+        );
+        let scale = attention_scale(heads, key_width);
+        for history_len in [1, 7, 129, 2048] {
+            let keys = bf16_array(
+                &pattern((history_len * heads * key_width) as usize, 5, 2),
+                &[history_len, heads, key_width],
+            );
+            let history_values = bf16_array(
+                &pattern((history_len * heads * value_width) as usize, 3, 7),
+                &[history_len, heads, value_width],
+            );
+            let expected = attention(&keys, &history_values, &query, scale).unwrap();
+            let actual = compiled_attention(&keys, &history_values, &query, scale).unwrap();
+            assert_eq!(actual.dtype(), expected.dtype());
+            assert_eq!(actual.shape(), expected.shape());
+            assert_eq!(values(&actual), values(&expected), "history={history_len}");
+        }
     }
 
     #[test]
@@ -1962,6 +2093,33 @@ mod tests {
                 expected.to_vec_exact::<bf16>().unwrap(),
                 "position={position}"
             );
+        }
+    }
+
+    #[test]
+    fn rotary_prefix_chunk_preserves_token_positions_across_heads() {
+        let mla = mini_mla(true);
+        let config = &mla.config;
+        let x = bf16_array(
+            &pattern(3 * 2 * 6, 5, 1),
+            &[3, config.index_num_heads, config.index_head_dim],
+        );
+        let actual = mla.rotary_prefix_chunk(&x, 4).unwrap();
+        for token in 0..3 {
+            for head in 0..config.index_num_heads {
+                let expected = mla
+                    .rotary_prefix(&x.try_index((token, head)).unwrap(), 4 + token)
+                    .unwrap();
+                assert_eq!(
+                    actual
+                        .try_index((token, head))
+                        .unwrap()
+                        .to_vec_exact::<bf16>()
+                        .unwrap(),
+                    expected.to_vec_exact::<bf16>().unwrap(),
+                    "token={token} head={head}"
+                );
+            }
         }
     }
 

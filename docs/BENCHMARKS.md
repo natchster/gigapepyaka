@@ -1757,6 +1757,25 @@ An uncached current-default 4K fixed64 probe at `f7ed0c5` retains one output has
 
 This justifies prioritizing actual long-context storage/allocator work over further short-prefill tile tweaks. The previously rejected preallocated-cache experiment remains rejected for short cold fixed64, but its short-path result must not be used to dismiss the new 4K evidence.
 
+Capacity-based MLA history, committed in `27fc9ff`, rounds allocations to 256-token steps at and above 2048 logical tokens while every attention read remains limited to the logical prefix. Clone isolation, spare-zero storage, chunk partitions, and the 2048/2049 boundary are tested. The identical 4K fixture retains `bd2188ed25a4de0e3a4bb69854ed6dcfe0dcde74d969436ee79f3ded534697f9`, reaches **40.74 s mean TTFT** and **22.3 decode tok/s**, and reduces post-generation cache memory to about **6.6 GiB**. Peak MLX memory remains 41.59 GiB. Raw reports are `target/capacity-mla-ec58d58/`.
+
+Batching only the sparse indexer query/weight projections preserves the hash and gives a 39.73 s TTFT screen. Other batching attempts do not qualify: full-sequence and 16-query DSA relevance/top-K batching preserve the hash but reach 49.33 and 43.00 s respectively; 16-token blocked attention materializes excessive selected tensors and was stopped after more than five minutes; bounded 16-token evaluation reaches 44.71 s. Forced fused SDPA reaches 31.89 s but changes the hash to `0e6f3224a1c837ac67b0585e3828ddbac6b93a66e7dd7e89eba50d5c2f58262d`. Shapeless compilation of the complete DSA selector is unavailable because MLX cannot infer the dynamic slice output shape. These candidates are not defaults.
+
+Compiled legacy attention is exact and is promoted only for sparse prefill histories of at least 2048 tokens. It retains the legacy multiply, reduction, softmax, and output operations and passes bitwise tests through history 2048. Decode remains uncompiled. Two fresh-process ABBA rounds, each with one warmup and one measured fixed64 sample, give:
+
+| Round | Path | TTFT s | Prefill tok/s | Decode tok/s |
+|---|---|---:|---:|---:|
+| 0 | Uncompiled control | 42.74 | 95.8 | 22.9 |
+| 0 | Compiled candidate | 33.26 | 123.1 | 22.0 |
+| 1 | Uncompiled control | 44.75 | 91.5 | 22.6 |
+| 1 | Compiled candidate | 33.94 | 120.7 | 10.5 |
+| Mean | Uncompiled control | 43.74 | 93.7 | 22.8 |
+| Mean | Compiled candidate | **33.60** | **121.9** | 16.2 |
+
+Every warmup and measured sample retains the 4K hash. The 10.5 tok/s candidate decode outlier is retained and prevents any compiled-decode promotion; production uses the compiled path only during prefill, so its decode control remains 22.8 tok/s. `GIGA_MLA_COMPILE=off` restores uncompiled prefill attention. Two final unforced production samples reach **28.74 s TTFT**, **142.5 prefill tok/s**, and **22.9 decode tok/s**, with 28.72–28.76 s TTFT and one exact hash. Raw reports and all screens are `target/long-context-27fc9ff/`.
+
+Applerum on the identical prompt reaches **9.80 s TTFT**, **417.9 prefill tok/s**, and **41.6 decode tok/s**, with a different output hash `3680d252d7d36e1c1921eb76ef428205cbdc0d823064b1453777bcb02b24a061`. Its latent/absorbed cache and masked batched attention are not numerically interchangeable with the current expanded legacy cache. Long-context parity is therefore not achieved. Raw evidence is `target/applerum-4096.json`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
