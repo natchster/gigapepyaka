@@ -522,6 +522,7 @@ fn worker_main(
     let initialized = (|| -> Result<(GigaChat4, LocalTokenizer)> {
         let model = GigaChat4::load(model_dir)
             .with_context(|| format!("could not initialize model at {}", model_dir.display()))?;
+        model.enable_prefix_cache();
         let tokenizer = LocalTokenizer::load(model.package())
             .context("could not load the local tokenizer and chat template")?;
         Ok((model, tokenizer))

@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -335,6 +335,52 @@ impl GenerationState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PrefixSnapshot {
+    prefix: Vec<u32>,
+    state: GenerationState,
+    final_hidden: Array,
+}
+
+#[derive(Debug, Default)]
+struct PrefixCache {
+    entries: Vec<PrefixSnapshot>,
+}
+
+impl PrefixCache {
+    fn take(&mut self, ids: &[u32], chunk_size: usize) -> Option<PrefixSnapshot> {
+        let index = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, snapshot)| {
+                snapshot.prefix.len() <= ids.len()
+                    && (snapshot.prefix.len() == ids.len()
+                        || snapshot.prefix.len() % chunk_size == 0)
+                    && snapshot.prefix == ids[..snapshot.prefix.len()]
+            })
+            .max_by_key(|(_, snapshot)| snapshot.prefix.len())?
+            .0;
+        let snapshot = self.entries.remove(index);
+        let result = snapshot.clone();
+        self.entries.push(snapshot);
+        Some(result)
+    }
+
+    fn insert(&mut self, snapshot: PrefixSnapshot) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.prefix == snapshot.prefix)
+        {
+            self.entries.remove(index);
+        } else if self.entries.len() == 4 {
+            self.entries.remove(0);
+        }
+        self.entries.push(snapshot);
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct GenerationResult {
     pub output_ids: Vec<u32>,
@@ -444,6 +490,8 @@ pub struct GigaChat4 {
     nextn: NextN,
     dflash: Option<DFlashDraft>,
     prefill_warm: Cell<bool>,
+    prefix_cache: RefCell<PrefixCache>,
+    use_prefix_cache: Cell<bool>,
 }
 
 impl GigaChat4 {
@@ -551,11 +599,19 @@ impl GigaChat4 {
             nextn,
             dflash,
             prefill_warm: Cell::new(false),
+            prefix_cache: RefCell::new(PrefixCache::default()),
+            use_prefix_cache: Cell::new(prefix_cache_enabled()),
         })
     }
 
     pub fn package(&self) -> &ModelPackage {
         &self.package
+    }
+
+    pub fn enable_prefix_cache(&self) {
+        if std::env::var("GIGA_PREFIX_CACHE").as_deref() != Ok("off") {
+            self.use_prefix_cache.set(true);
+        }
     }
 
     pub fn initial_state(&self) -> Result<GenerationState> {
@@ -958,6 +1014,50 @@ impl GigaChat4 {
         Ok((logits, final_hidden))
     }
 
+    fn prefill_cached(
+        &self,
+        prompt_ids: &[u32],
+        state: &mut GenerationState,
+        chunk_size: usize,
+    ) -> Result<(Array, Array)> {
+        let cached = self.prefix_cache.borrow_mut().take(prompt_ids, chunk_size);
+        let mut final_hidden = None;
+        if let Some(snapshot) = cached {
+            *state = snapshot.state;
+            if snapshot.prefix.len() == prompt_ids.len() {
+                final_hidden = Some(snapshot.final_hidden);
+            }
+        }
+        let cached_tokens = state.position;
+        for range in chunk_ranges(prompt_ids.len(), chunk_size)? {
+            if range.end <= cached_tokens {
+                continue;
+            }
+            if range.start < cached_tokens {
+                bail!("prefix cache position is not aligned to the prefill chunk");
+            }
+            let (hidden, _) = self.forward_hidden_chunk(
+                &prompt_ids[range.clone()],
+                state,
+                false,
+                prompt_ids.len(),
+                false,
+            )?;
+            evaluate_prefill_boundary(&hidden, state)?;
+            let last = hidden.try_index(hidden.shape()[0] - 1)?;
+            final_hidden = Some(last.clone());
+            self.prefix_cache.borrow_mut().insert(PrefixSnapshot {
+                prefix: prompt_ids[..range.end].to_vec(),
+                state: state.clone(),
+                final_hidden: last,
+            });
+        }
+        let final_hidden = final_hidden.expect("nonempty prompt");
+        let logits = self.output_logits(&final_hidden)?;
+        self.prefill_warm.set(true);
+        Ok((logits, final_hidden))
+    }
+
     fn prefill_chunks_async(
         &self,
         prompt_ids: &[u32],
@@ -1253,12 +1353,17 @@ impl GigaChat4 {
         } else {
             prefill_chunk_size
         };
-        let (logits, final_hidden) = self.prefill_internal(
-            prompt_ids,
-            &mut state,
-            prefill_chunk_size,
-            draft_state.as_mut(),
-        )?;
+        let (logits, final_hidden) =
+            if speculation == SpeculationMode::Off && self.use_prefix_cache.get() {
+                self.prefill_cached(prompt_ids, &mut state, prefill_chunk_size)?
+            } else {
+                self.prefill_internal(
+                    prompt_ids,
+                    &mut state,
+                    prefill_chunk_size,
+                    draft_state.as_mut(),
+                )?
+            };
         let mut candidate = greedy_candidate(&logits, false)?;
         let pipeline = speculation == SpeculationMode::Off
             && pipelined_prefill_decode_enabled(warm_prefill)
@@ -1632,6 +1737,11 @@ fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
     forced.unwrap_or(!warm_prefill)
 }
 
+fn prefix_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_PREFIX_CACHE").as_deref() == Ok("on"))
+}
+
 fn dflash_hybrid_verify_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_DFLASH_VERIFY").as_deref() == Ok("chunk-gdn"))
@@ -2003,6 +2113,33 @@ mod tests {
             })
             .collect::<Vec<_>>();
         GenerationState::new(layers)
+    }
+
+    fn prefix_snapshot(prefix: &[u32]) -> PrefixSnapshot {
+        PrefixSnapshot {
+            prefix: prefix.to_vec(),
+            state: GenerationState {
+                layers: Vec::new(),
+                position: prefix.len(),
+            },
+            final_hidden: Array::from_slice(&[0.0_f32], &[1]),
+        }
+    }
+
+    #[test]
+    fn prefix_cache_selects_exact_or_aligned_deepest_prefix_and_bounds_lru() {
+        let mut cache = PrefixCache::default();
+        for prefix in [&[1_u32][..], &[1, 2][..], &[1, 2, 3][..], &[4][..]] {
+            cache.insert(prefix_snapshot(prefix));
+        }
+        let exact = cache.take(&[1, 2, 3], 2).unwrap();
+        assert_eq!(exact.prefix, [1, 2, 3]);
+        assert_eq!(exact.state.position, 3);
+        let aligned = cache.take(&[1, 2, 3, 4], 2).unwrap();
+        assert_eq!(aligned.prefix, [1, 2]);
+        assert!(cache.take(&[9], 1).is_none());
+        cache.insert(prefix_snapshot(&[5]));
+        assert_eq!(cache.entries.len(), 4);
     }
 
     #[test]

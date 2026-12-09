@@ -1745,6 +1745,12 @@ Chunked target verification was also implemented with direct commit for immediat
 
 Thread-local `MetalKernel` object retention for the default fused router and warm M=1 gate/up paths removes repeated host-side kernel reconstruction without changing arithmetic or launch geometry. Focused bitwise tests and every real fixed64 hash pass. Against a saved `05f8bee` executable, two warm ABBA rounds favor the candidate in both round-level means: control/candidate pooled decode is **46.2/46.4 tok/s** and round trip is **43.7/43.8 tok/s**. One individual pair has a small regression, so this is a modest dispatch win rather than a large performance claim; the displayed core row remains 46.4/43.8. Raw reports are `target/kernel-object-cache-05f8bee/`.
 
+## Exact hybrid prefix-cache promotion
+
+`GIGA_PREFIX_CACHE=on` enables a four-entry LRU of evaluated chunk-boundary snapshots for ordinary generation. Every entry owns its exact prefix IDs, cloned GDN/MLA state, and final hidden row. Lookup requires token-for-token equality and an aligned continuation boundary; full-prompt hits reuse the final hidden directly. The HTTP server enables this bounded cache by default, while local benchmark defaults remain uncached. `off` disables the server default.
+
+The real fixed64 local fixture preserves the golden hash in every warmup/sample. After one miss warmup, three exact-hit samples reduce TTFT from about 0.12 s to **0.024 s** and reach **46.1 round-trip output tok/s**. Real HTTP requests against the default server also produce one repeated response hash, with worker prefill **0.023 s** and client round trip **0.135 s** for seven output tokens. These are explicit cache-hit results and do not replace uncached core tables. Selection, alignment, mismatch, and LRU tests pass. Raw reports are `target/prefix-cache-7d9eed3/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
