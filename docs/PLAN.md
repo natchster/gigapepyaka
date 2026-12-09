@@ -119,8 +119,8 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | 1K TTFT | 1.45 s warm; 2.74 s cold | 1.33 s, Splash Q8 HTTP | 1.35–1.42 s normalized planning range |
 | 2K prefill | 755.2 tok/s warm mean; 755.8 tok/s median; 391.4 tok/s cold | 1011.9 tok/s, Splash Q8 | Preserve the promoted distribution and retain future tails |
 | 2K TTFT / memory | 2.71 s warm mean; 2.71 s median; 5.23 s cold; 40.80 GiB warm peak | 2.02 s, Splash Q8 HTTP | Preserve variability and 2048/2049 hash coverage |
-| 4K decode | No clean measurement | — | Measure both models locally |
-| 8K decode | No clean measurement | — | Measure both models locally |
+| 4K decode | 10.9 tok/s mean with 5.7–16.2 range; 49.24 s TTFT | — | Address long-context storage and allocator scaling |
+| 8K decode | No completed report; probe stopped after more than nine minutes | — | Obtain a bounded measurement after the 4K storage fix |
 | Warm-run variability | Current 128/512/1K/2K ranges 0.37–0.41/0.93–1.00/1.73–2.03/2.64–2.85 s; CV is 2.1%/2.1%/4.5%/2.6%; earlier fresh 1K/2K CV was 30.3%/36.2% | — | <=5% CV in two clean rounds |
 | Correctness | Local self-agreement | — | Official per-op oracle and greedy agreement |
 

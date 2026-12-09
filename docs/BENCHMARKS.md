@@ -1751,6 +1751,12 @@ Thread-local `MetalKernel` object retention for the default fused router and war
 
 The real fixed64 local fixture preserves the golden hash in every warmup/sample. After one miss warmup, three exact-hit samples reduce TTFT from about 0.12 s to **0.024 s** and reach **46.1 round-trip output tok/s**. Real HTTP requests against the default server also produce one repeated response hash, with worker prefill **0.023 s** and client round trip **0.135 s** for seven output tokens. These are explicit cache-hit results and do not replace uncached core tables. Selection, alignment, mismatch, and LRU tests pass. Raw reports are `target/prefix-cache-7d9eed3/`.
 
+## Long-context scaling probe
+
+An uncached current-default 4K fixed64 probe at `f7ed0c5` retains one output hash across its warmup and two samples, but exposes severe scaling costs: mean TTFT is **49.24 s** (46.29–52.19), prefill is **83.5 tok/s**, decode is **10.9 tok/s** with a 5.7–16.2 range, peak MLX memory is **41.59 GiB**, and post-generation cache memory is about **15.8 GiB**. These are retained measurements, not a new short-context baseline. The subsequent 8K process produced no completed report after more than nine minutes and was stopped; no 8K throughput is claimed. Raw evidence is `target/long-context-f7ed0c5/`.
+
+This justifies prioritizing actual long-context storage/allocator work over further short-prefill tile tweaks. The previously rejected preallocated-cache experiment remains rejected for short cold fixed64, but its short-path result must not be used to dismiss the new 4K evidence.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
