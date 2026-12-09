@@ -2,13 +2,15 @@ use mlx_rs::{
     Array, Dtype, array,
     error::{Exception, Result},
     fast, nn, ops,
-    ops::indexing::{IntoStrideBy, TryIndexOp},
+    ops::indexing::{IntoStrideBy, TryIndexOp, TryIndexUpdateOp, UpdateMode},
     transforms,
 };
 
 use crate::ops::{GatedNorm, Linear, RMS_EPSILON, yarn_frequencies};
 
 pub const GIGACHAT4_INDEX_TOPK: i32 = 2048;
+const HISTORY_CAPACITY_STEP: i32 = 256;
+const HISTORY_CAPACITY_THRESHOLD: i32 = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MlaConfig {
@@ -162,8 +164,8 @@ impl AttentionBackend {
     }
 }
 
-/// Per-layer, per-sequence history. Arrays remain independent values so a later
-/// implementation can replace concatenation with preallocated storage.
+/// Per-layer, per-sequence history with logical lengths independent of capacity.
+
 #[derive(Debug, Clone)]
 pub struct MlaState {
     pub keys: Array,
@@ -171,6 +173,8 @@ pub struct MlaState {
     pub index_keys: Array,
     pub last_attention_mode: Option<AttentionMode>,
     pub last_selected_indices: Option<Array>,
+    history_len: i32,
+    capacity_enabled: bool,
 }
 
 impl MlaState {
@@ -185,11 +189,13 @@ impl MlaState {
             index_keys: ops::zeros_dtype(&[0, config.index_head_dim], Dtype::Bfloat16)?,
             last_attention_mode: None,
             last_selected_indices: None,
+            history_len: 0,
+            capacity_enabled: false,
         })
     }
 
     pub fn len(&self) -> i32 {
-        self.keys.shape()[0]
+        self.history_len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -200,24 +206,106 @@ impl MlaState {
         self.len()
     }
 
+    fn append_history(&mut self, keys: Array, values: Array, index_keys: Array) -> Result<()> {
+        let previous_len = self.len();
+        let appended = keys.shape()[0];
+        let new_len = previous_len + appended;
+        if !self.capacity_enabled && new_len >= HISTORY_CAPACITY_THRESHOLD {
+            self.capacity_enabled = true;
+            let capacity = (new_len + HISTORY_CAPACITY_STEP - 1) / HISTORY_CAPACITY_STEP
+                * HISTORY_CAPACITY_STEP;
+            self.keys = pad_history(&self.keys, capacity)?;
+            self.values = pad_history(&self.values, capacity)?;
+            self.index_keys = pad_history(&self.index_keys, capacity)?;
+        }
+        if self.capacity_enabled {
+            let capacity = (new_len + HISTORY_CAPACITY_STEP - 1) / HISTORY_CAPACITY_STEP
+                * HISTORY_CAPACITY_STEP;
+            if self.keys.shape()[0] < capacity {
+                self.keys = pad_history(&self.keys, capacity)?;
+                self.values = pad_history(&self.values, capacity)?;
+                self.index_keys = pad_history(&self.index_keys, capacity)?;
+            }
+            self.keys = self
+                .keys
+                .try_index_update((previous_len..new_len, ..), &keys, UpdateMode::Replace)
+                .map_err(|error| Exception::custom(error.to_string()))?;
+            self.values = self
+                .values
+                .try_index_update((previous_len..new_len, ..), &values, UpdateMode::Replace)
+                .map_err(|error| Exception::custom(error.to_string()))?;
+            self.index_keys = self
+                .index_keys
+                .try_index_update(
+                    (previous_len..new_len, ..),
+                    &index_keys,
+                    UpdateMode::Replace,
+                )
+                .map_err(|error| Exception::custom(error.to_string()))?;
+        } else {
+            self.keys = ops::concatenate(&[&self.keys, &keys], 0)?;
+            self.values = ops::concatenate(&[&self.values, &values], 0)?;
+            self.index_keys = ops::concatenate(&[&self.index_keys, &index_keys], 0)?;
+        }
+        self.history_len = new_len;
+        Ok(())
+    }
+
+    fn history(&self) -> Result<(Array, Array, Array)> {
+        if self.capacity_enabled {
+            let len = self.len();
+            Ok((
+                self.keys.try_index(0..len)?,
+                self.values.try_index(0..len)?,
+                self.index_keys.try_index(0..len)?,
+            ))
+        } else {
+            Ok((
+                self.keys.clone(),
+                self.values.clone(),
+                self.index_keys.clone(),
+            ))
+        }
+    }
+
     fn validate(&self, config: &MlaConfig) -> Result<()> {
-        let len = self.len();
+        let capacity = self.keys.shape()[0];
+        if self.len() > capacity
+            || self.values.shape()[0] != capacity
+            || self.index_keys.shape()[0] != capacity
+            || (!self.capacity_enabled && self.len() != capacity)
+        {
+            return Err(Exception::custom(
+                "MLA history length and capacity do not match",
+            ));
+        }
         validate_array(
             "state.keys",
             &self.keys,
-            &[len, config.num_heads, config.qk_head_dim()],
+            &[capacity, config.num_heads, config.qk_head_dim()],
         )?;
         validate_array(
             "state.values",
             &self.values,
-            &[len, config.num_heads, config.v_head_dim],
+            &[capacity, config.num_heads, config.v_head_dim],
         )?;
         validate_array(
             "state.index_keys",
             &self.index_keys,
-            &[len, config.index_head_dim],
+            &[capacity, config.index_head_dim],
         )
     }
+}
+
+fn pad_history(array: &Array, capacity: i32) -> Result<Array> {
+    let missing = capacity - array.shape()[0];
+    if missing == 0 {
+        return Ok(array.clone());
+    }
+    let mut shape = array.shape().to_vec();
+    shape[0] = missing;
+    let padding = ops::zeros_dtype(&shape, array.dtype())?;
+    ops::concatenate(&[array, &padding], 0)
 }
 
 #[derive(Debug, Clone)]
@@ -360,10 +448,13 @@ impl Mla {
         )?;
         let index_key = self.rotary_prefix(&index_key, position)?;
 
-        let keys = ops::concatenate(&[&state.keys, &k.expand_dims(0)?], 0)?;
-        let values = ops::concatenate(&[&state.values, &v.expand_dims(0)?], 0)?;
-        let index_keys = ops::concatenate(&[&state.index_keys, &index_key.expand_dims(0)?], 0)?;
-        let history_len = keys.shape()[0];
+        state.append_history(
+            k.expand_dims(0)?,
+            v.expand_dims(0)?,
+            index_key.expand_dims(0)?,
+        )?;
+        let history_len = state.len();
+        let (keys, values, index_keys) = state.history()?;
 
         let (selected_keys, selected_values, mode, selected_indices) =
             if history_len > self.config.index_topk {
@@ -388,9 +479,6 @@ impl Mla {
         )?;
         let output = self.gated_output(x, &attended)?;
 
-        state.keys = keys;
-        state.values = values;
-        state.index_keys = index_keys;
         state.last_attention_mode = Some(mode);
         state.last_selected_indices = selected_indices;
         Ok(output)
@@ -469,10 +557,9 @@ impl Mla {
         )?;
         let index_key = self.rotary_prefix_chunk(&index_key, position)?;
 
-        let keys = ops::concatenate(&[&state.keys, &k], 0)?;
-        let values = ops::concatenate(&[&state.values, &v], 0)?;
-        let index_keys = ops::concatenate(&[&state.index_keys, &index_key], 0)?;
-        let history_len = keys.shape()[0];
+        state.append_history(k, v, index_key)?;
+        let history_len = state.len();
+        let (keys, values, index_keys) = state.history()?;
 
         let dense_tokens = tokens.min((self.config.index_topk - position).max(0));
         let scale = attention_scale(heads, self.config.qk_head_dim());
@@ -527,9 +614,6 @@ impl Mla {
         let output = self.gated_output(x, &attended)?;
 
         debug_assert_eq!(history_len, position + tokens);
-        state.keys = keys;
-        state.values = values;
-        state.index_keys = index_keys;
         state.last_attention_mode = Some(last_mode);
         state.last_selected_indices = last_selected;
         Ok(output)
@@ -1760,6 +1844,125 @@ mod tests {
         );
         assert!(select_dsa_indices(&relevance, 6).is_err());
         assert!(select_dsa_indices(&relevance, 0).is_err());
+    }
+
+    #[test]
+    fn capacity_history_matches_concatenation_and_isolates_clones() {
+        let config = mini_config();
+        let mut state = MlaState::new(&config).unwrap();
+        let mut expected_keys = state.keys.clone();
+        let mut expected_values = state.values.clone();
+        let mut expected_indices = state.index_keys.clone();
+        for position in 0..2050_i32 {
+            let base = position as f32 * 0.03125;
+            let keys = bf16_array(
+                &(0..12)
+                    .map(|offset| base + offset as f32)
+                    .collect::<Vec<_>>(),
+                &[1, 2, 6],
+            );
+            let values = bf16_array(
+                &[base - 1.0, base - 2.0, base - 3.0, base - 4.0],
+                &[1, 2, 2],
+            );
+            let indices = bf16_array(
+                &[
+                    base + 6.0,
+                    base + 7.0,
+                    base + 8.0,
+                    base + 9.0,
+                    base + 10.0,
+                    base + 11.0,
+                ],
+                &[1, 6],
+            );
+            expected_keys = ops::concatenate(&[&expected_keys, &keys], 0).unwrap();
+            expected_values = ops::concatenate(&[&expected_values, &values], 0).unwrap();
+            expected_indices = ops::concatenate(&[&expected_indices, &indices], 0).unwrap();
+            state.append_history(keys, values, indices).unwrap();
+            if [255, 256, 2047, 2048, 2049, 2050].contains(&(position + 1)) {
+                assert_eq!(state.len(), position + 1);
+                let (actual_keys, actual_values, actual_indices) = state.history().unwrap();
+                assert_eq!(
+                    actual_keys.to_vec_exact::<bf16>().unwrap(),
+                    expected_keys.to_vec_exact::<bf16>().unwrap()
+                );
+                assert_eq!(
+                    actual_values.to_vec_exact::<bf16>().unwrap(),
+                    expected_values.to_vec_exact::<bf16>().unwrap()
+                );
+                assert_eq!(
+                    actual_indices.to_vec_exact::<bf16>().unwrap(),
+                    expected_indices.to_vec_exact::<bf16>().unwrap()
+                );
+                if position + 1 >= 2048 {
+                    assert_eq!(state.keys.shape()[0] % 256, 0);
+                    if state.keys.shape()[0] > position + 1 {
+                        let spare = state.keys.try_index((position + 1)..).unwrap();
+                        assert!(
+                            spare
+                                .to_vec_exact::<bf16>()
+                                .unwrap()
+                                .iter()
+                                .all(|&value| value == bf16::ZERO)
+                        );
+                    }
+                }
+            }
+        }
+        let original = state.clone();
+        let mut branch = state.clone();
+        let base = 100.0_f32;
+        branch
+            .append_history(
+                bf16_array(
+                    &(0..12)
+                        .map(|offset| base + offset as f32)
+                        .collect::<Vec<_>>(),
+                    &[1, 2, 6],
+                ),
+                bf16_array(
+                    &[base - 1.0, base - 2.0, base - 3.0, base - 4.0],
+                    &[1, 2, 2],
+                ),
+                bf16_array(
+                    &[
+                        base + 6.0,
+                        base + 7.0,
+                        base + 8.0,
+                        base + 9.0,
+                        base + 10.0,
+                        base + 11.0,
+                    ],
+                    &[1, 6],
+                ),
+            )
+            .unwrap();
+        let (original_keys, _, _) = original.history().unwrap();
+        let (branch_keys, _, _) = branch.history().unwrap();
+        assert_eq!(
+            original_keys.to_vec_exact::<bf16>().unwrap(),
+            expected_keys.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_ne!(
+            branch_keys.to_vec_exact::<bf16>().unwrap(),
+            original_keys.to_vec_exact::<bf16>().unwrap()
+        );
+    }
+
+    #[test]
+    fn rotary_chunk_matches_single_position_decode() {
+        let mla = mini_mla(true);
+        let x = bf16_array(&[0.25, -0.5, 0.75, 1.0], &[1, 4]);
+        for position in 0..6 {
+            let expected = mla.rotary(&x, position, true).unwrap();
+            let actual = mla.rotary_chunk(&x, position, true).unwrap();
+            assert_eq!(
+                actual.to_vec_exact::<bf16>().unwrap(),
+                expected.to_vec_exact::<bf16>().unwrap(),
+                "position={position}"
+            );
+        }
     }
 
     #[test]
