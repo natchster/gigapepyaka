@@ -1519,7 +1519,7 @@ fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
 
 fn dflash_adaptive_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_DFLASH_ADAPTIVE").as_deref() == Ok("on"))
+    *ENABLED.get_or_init(|| std::env::var("GIGA_DFLASH_ADAPTIVE").as_deref() != Ok("off"))
 }
 
 fn async_prefill_enabled() -> bool {
