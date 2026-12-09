@@ -273,37 +273,45 @@ fn fused_route_weights(scores: &Array, ids: &Array, epsilon: RouterEpsilon) -> R
             "fused routing requires FP32 scores and eight u32 IDs",
         ));
     }
-    let kernel = MetalKernel::new(
-        "giga_moe_m1_route_weights",
-        &["scores", "ids"],
-        &["weights"],
-        metal::ROUTE_WEIGHTS,
-        MetalKernelOptions {
-            ensure_row_contiguous: true,
-            ..Default::default()
-        },
-    )?;
-    let mut outputs = unsafe {
-        // SAFETY: the existing argpartition supplies eight in-bounds expert IDs; only lanes 0–7
-        // write weights, and lanes 0–1 reproduce MLX's four-value partials before its SIMD sum.
-        kernel.apply(
-            &[scores, ids],
-            &[MetalKernelOutput {
-                shape: vec![EXPERTS_PER_TOKEN as i32],
-                dtype: Dtype::Float32,
-            }],
-            (32, 1, 1),
-            (32, 1, 1),
-            fast::MetalKernelApplyOptions {
-                template_args: vec![(
-                    "OFFICIAL".into(),
-                    TemplateArg::Bool(epsilon == RouterEpsilon::Official),
-                )],
-                ..Default::default()
-            },
-        )?
-    };
-    Ok(outputs.remove(0))
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_moe_m1_route_weights",
+                &["scores", "ids"],
+                &["weights"],
+                metal::ROUTE_WEIGHTS,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: the existing argpartition supplies eight in-bounds expert IDs; only lanes 0–7
+            // write weights, and lanes 0–1 reproduce MLX's four-value partials before its SIMD sum.
+            cached.as_ref().unwrap().apply(
+                &[scores, ids],
+                &[MetalKernelOutput {
+                    shape: vec![EXPERTS_PER_TOKEN as i32],
+                    dtype: Dtype::Float32,
+                }],
+                (32, 1, 1),
+                (32, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![(
+                        "OFFICIAL".into(),
+                        TemplateArg::Bool(epsilon == RouterEpsilon::Official),
+                    )],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -621,41 +629,49 @@ impl GroupedLinear {
         assert_eq!(x.dtype(), Dtype::Bfloat16);
         assert_eq!(ids.shape(), [8]);
         assert_eq!(ids.dtype(), Dtype::Uint32);
-        let kernel = MetalKernel::new(
-            "giga_moe_m1_gate_up_q8",
-            &[
-                "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
-            ],
-            &["hidden"],
-            metal::M1_GATE_UP_Q8,
-            MetalKernelOptions {
-                ensure_row_contiguous: true,
-                ..Default::default()
-            },
-        )?;
-        let mut outputs = unsafe {
-            // SAFETY: every block covers two gate/up rows and writes only its selected expert rows.
-            kernel.apply(
-                &[
-                    x,
-                    &gate.weight,
-                    &gate.scales,
-                    &gate.biases,
-                    &up.weight,
-                    &up.scales,
-                    &up.biases,
-                    ids,
-                ],
-                &[MetalKernelOutput {
-                    shape: vec![8, 768],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (32, 3072, 1),
-                (32, 2, 1),
-                Default::default(),
-            )?
-        };
-        Ok(outputs.remove(0))
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_m1_gate_up_q8",
+                    &[
+                        "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
+                    ],
+                    &["hidden"],
+                    metal::M1_GATE_UP_Q8,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let mut outputs = unsafe {
+                // SAFETY: every block covers two gate/up rows and writes only its selected expert rows.
+                cached.as_ref().unwrap().apply(
+                    &[
+                        x,
+                        &gate.weight,
+                        &gate.scales,
+                        &gate.biases,
+                        &up.weight,
+                        &up.scales,
+                        &up.biases,
+                        ids,
+                    ],
+                    &[MetalKernelOutput {
+                        shape: vec![8, 768],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32, 3072, 1),
+                    (32, 2, 1),
+                    Default::default(),
+                )?
+            };
+            Ok(outputs.remove(0))
+        })
     }
 
     fn m1_fused_down(

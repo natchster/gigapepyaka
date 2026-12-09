@@ -1743,6 +1743,8 @@ Every adaptive process beats every paired fixed process, and all output hashes m
 
 Chunked target verification was also implemented with direct commit for immediate rejection/full acceptance and accepted-prefix replay for partial acceptance. Full chunking and a GDN-only hybrid both change fixed64 to `ee52f6561583d5beccc1ef28560e45a322b4ffee75adddd41f200ebe183c21cc`; legacy experts and legacy GDN recurrence do not restore the golden hash. These modes are numerical diagnostics only and are never default. Unit tests nevertheless retain transactional state/rollback coverage for future exact per-row verification kernels. Raw reports are `target/dflash-chunked-18e10a0/`.
 
+Thread-local `MetalKernel` object retention for the default fused router and warm M=1 gate/up paths removes repeated host-side kernel reconstruction without changing arithmetic or launch geometry. Focused bitwise tests and every real fixed64 hash pass. Against a saved `05f8bee` executable, two warm ABBA rounds favor the candidate in both round-level means: control/candidate pooled decode is **46.2/46.4 tok/s** and round trip is **43.7/43.8 tok/s**. One individual pair has a small regression, so this is a modest dispatch win rather than a large performance claim; the displayed core row remains 46.4/43.8. Raw reports are `target/kernel-object-cache-05f8bee/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
