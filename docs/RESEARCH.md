@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current unforced core measurements are **704.2 warm prefill tok/s at 1K** and **45.4 decode tok/s**. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current unforced core measurements are **704.2 warm prefill tok/s at 1K** and **46.4 decode tok/s**. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
 
 ## Current implementation facts
 
@@ -391,7 +391,7 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 
 The matched applerum campaigns use two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Current Gigapepyaka defaults use two fresh processes with the same warmup/sample counts after joint loading and cleanup. Applerum warm TTFT means are 0.31/0.76/1.51/3.03 s. The current warm-2048 path reaches 755.2 tok/s and 2.71 s mean TTFT, with a 737.0–768.2 tok/s range and exact hashes. Gigapepyaka leads every measured warm size.
 
-For raw Russian acceptance IDs with 64 greedy outputs, the matched applerum campaign measures **45.0 decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current Gigapepyaka **45.4/1.49/42.9**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
+For raw Russian acceptance IDs with 64 greedy outputs, the matched applerum campaign measures **45.0 decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current Gigapepyaka **46.4/1.46/43.8**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
 
 The current local comparison uses two explicitly labeled Qwen4 quantization classes. MLX-VLM 0.8.3 runs `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` at `1818a053e7a73515b84be7661dd628c4db7e375f` with MLX 0.32.5, ordinary greedy without MTP, two warmups, and five samples. Its warm prefill is **352.6/628.8/577.9/564.1 tok/s** at 128/512/1K/2K, with warm fixed64 **42.4 decode / 39.6 round-trip tok/s**. Cold prefill is **79.5/202.6/307.5/409.3 tok/s**, and cold fixed64 is **38.7/20.7 tok/s**.
 
@@ -599,9 +599,9 @@ This active-weight-only scenario corresponds to 29.45 ms TPOT. It excludes recur
 Active-weight equivalents are not measured DRAM counters:
 
 - MLX-VLM oQ4e: 42.4 × 2.914588 = 123.6 GB/s, 45.3% of theoretical bandwidth.
-- Current GigaChat Q8: 45.4 × 3.64 = 165.3 GB/s, 60.5%.
+- Current GigaChat Q8: 46.4 × 3.64 = 168.9 GB/s, 61.9%.
 
-Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 6.4% and this weight-only scenario by 32.8%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
+Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 9.4% and this weight-only scenario by 36.5%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
 
 Splash's 133.8 tok/s uses DFlash2 and streaming HTTP. Multiplying it by Q8 active bytes would imply 472.2 GB/s, above M4 Pro's theoretical bandwidth, because multiple accepted outputs can share target work. It is not an ordinary-decode bandwidth baseline and is excluded from this normalization.
 

@@ -1980,7 +1980,12 @@ fn two_launch_m1_enabled() -> bool {
 
 fn fused_m1_gate_up_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_GATE_UP").as_deref() == Ok("fused"))
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("GIGA_MOE_GATE_UP").as_deref(),
+            Ok("off" | "two-launch")
+        )
+    })
 }
 
 fn shared_expert_async_enabled() -> bool {
