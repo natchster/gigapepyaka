@@ -3,6 +3,8 @@ use std::time::Instant;
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::dflash::DFlashSchedule;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpeculationMode {
@@ -41,6 +43,7 @@ pub struct SpeculativeOutcome<H> {
     pub output_ids: Vec<u32>,
     pub stopped_on_eos: bool,
     pub final_hidden: H,
+    pub fallback_token: Option<u32>,
     pub telemetry: SpeculationTelemetry,
 }
 
@@ -145,7 +148,196 @@ where
         output_ids,
         stopped_on_eos,
         final_hidden: hidden,
+        fallback_token: None,
         telemetry,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_speculative_dflash<S, D, H>(
+    initial_token: u32,
+    initial_hidden: H,
+    target_state: &mut S,
+    draft_state: &mut D,
+    max_tokens: usize,
+    eos_token_id: u32,
+    chunked: bool,
+    mut schedule: impl FnMut(&mut D) -> DFlashSchedule,
+    mut propose: impl FnMut(u32, &H, &mut D) -> Result<Vec<u32>>,
+    mut target: impl FnMut(u32, &mut S) -> Result<(u32, H)>,
+    mut target_block: impl FnMut(&[u32], &mut S) -> Result<Vec<(u32, H)>>,
+    mut commit_anchor: impl FnMut(&H, &mut D) -> Result<()>,
+    mut replay: impl FnMut(u32, &H, &mut D) -> Result<()>,
+    mut on_token: impl FnMut(u32) -> Result<()>,
+) -> Result<SpeculativeOutcome<H>>
+where
+    S: Clone,
+    H: Clone,
+{
+    let mut output_ids = Vec::with_capacity(max_tokens);
+    let mut stopped_on_eos = false;
+    let mut telemetry = SpeculationTelemetry::default();
+    let mut token = initial_token;
+    let mut hidden = initial_hidden;
+    let mut pending = None;
+
+    while output_ids.len() < max_tokens {
+        if token == eos_token_id {
+            stopped_on_eos = true;
+            break;
+        }
+        output_ids.push(token);
+        on_token(token)?;
+        match pending.take() {
+            Some(PendingToken::Correction) => telemetry.correction_tokens += 1,
+            Some(PendingToken::Bonus) => telemetry.bonus_tokens += 1,
+            None => {}
+        }
+        if output_ids.len() == max_tokens {
+            break;
+        }
+
+        let action = schedule(draft_state);
+        if action == DFlashSchedule::Fallback {
+            telemetry.finish();
+            return Ok(SpeculativeOutcome {
+                output_ids,
+                stopped_on_eos: false,
+                final_hidden: hidden,
+                fallback_token: Some(token),
+                telemetry,
+            });
+        }
+        let draft_start = Instant::now();
+        let mut proposals = if action == DFlashSchedule::Draft {
+            propose(token, &hidden, draft_state)?
+        } else {
+            Vec::new()
+        };
+        telemetry.draft_seconds += draft_start.elapsed().as_secs_f64();
+        proposals.truncate(max_tokens - output_ids.len());
+        if let Some(eos) = proposals.iter().position(|&id| id == eos_token_id) {
+            proposals.truncate(eos + 1);
+        }
+
+        let verification_start = Instant::now();
+        let verification = if chunked {
+            verify_block_chunked(
+                token,
+                &proposals,
+                eos_token_id,
+                target_state,
+                &mut target_block,
+                &mut target,
+            )?
+        } else {
+            verify_block(token, &proposals, eos_token_id, target_state, &mut target)?
+        };
+        telemetry.verification_seconds += verification_start.elapsed().as_secs_f64();
+        telemetry.blocks += 1;
+        telemetry.proposed_tokens += proposals.len();
+        telemetry.accepted_tokens += verification.accepted;
+        telemetry.verified_positions += verification.verified_positions;
+
+        for &(accepted, _) in &verification.replay {
+            output_ids.push(accepted);
+            on_token(accepted)?;
+        }
+
+        let replay_start = Instant::now();
+        commit_anchor(&verification.anchor_hidden, draft_state)?;
+        for (accepted, previous_hidden) in &verification.replay {
+            replay(*accepted, previous_hidden, draft_state)?;
+        }
+        telemetry.replay_seconds += replay_start.elapsed().as_secs_f64();
+
+        pending = Some(
+            if !proposals.is_empty() && verification.accepted == proposals.len() {
+                PendingToken::Bonus
+            } else {
+                PendingToken::Correction
+            },
+        );
+        token = verification.next_token;
+        hidden = verification.final_hidden;
+    }
+
+    telemetry.finish();
+    Ok(SpeculativeOutcome {
+        output_ids,
+        stopped_on_eos,
+        final_hidden: hidden,
+        fallback_token: None,
+        telemetry,
+    })
+}
+
+fn verify_block_chunked<S, H>(
+    anchor: u32,
+    proposals: &[u32],
+    eos_token_id: u32,
+    state: &mut S,
+    target_block: &mut impl FnMut(&[u32], &mut S) -> Result<Vec<(u32, H)>>,
+    target: &mut impl FnMut(u32, &mut S) -> Result<(u32, H)>,
+) -> Result<Verification<H>>
+where
+    S: Clone,
+    H: Clone,
+{
+    if proposals.is_empty() {
+        return verify_block(anchor, proposals, eos_token_id, state, target);
+    }
+    let mut inputs = Vec::with_capacity(proposals.len() + 1);
+    inputs.push(anchor);
+    inputs.extend_from_slice(proposals);
+    let original = state.clone();
+    let mut branch = state.clone();
+    let outputs = target_block(&inputs, &mut branch)?;
+    if outputs.len() != inputs.len() {
+        anyhow::bail!("chunked target returned the wrong output count");
+    }
+    let mut accepted = 0;
+    for (index, &proposal) in proposals.iter().enumerate() {
+        if outputs[index].0 != proposal || proposal == eos_token_id {
+            break;
+        }
+        accepted += 1;
+    }
+
+    if accepted > 0 && accepted < proposals.len() {
+        let mut rebuilt = original;
+        let mut sequential = Vec::with_capacity(accepted + 1);
+        for &token in inputs.iter().take(accepted + 1) {
+            sequential.push(target(token, &mut rebuilt)?);
+        }
+        *state = rebuilt;
+        let next_token = sequential[accepted].0;
+        let replay = (1..=accepted)
+            .map(|index| (proposals[index - 1], sequential[index - 1].1.clone()))
+            .collect();
+        return Ok(Verification {
+            accepted,
+            next_token,
+            anchor_hidden: sequential[0].1.clone(),
+            final_hidden: sequential[accepted].1.clone(),
+            replay,
+            verified_positions: outputs.len(),
+        });
+    }
+
+    if accepted == proposals.len() {
+        *state = branch;
+    }
+    let replay = (1..=accepted)
+        .map(|index| (proposals[index - 1], outputs[index - 1].1.clone()))
+        .collect();
+    Ok(Verification {
+        accepted,
+        next_token: outputs[accepted].0,
+        anchor_hidden: outputs[0].1.clone(),
+        final_hidden: outputs[accepted].1.clone(),
+        replay,
+        verified_positions: outputs.len(),
     })
 }
 
@@ -212,6 +404,21 @@ mod tests {
         }
     }
 
+    fn scripted_target_block(
+        predictions: BTreeMap<u32, u32>,
+    ) -> impl FnMut(&[u32], &mut ToyState) -> Result<Vec<(u32, u32)>> {
+        move |tokens, state| {
+            tokens
+                .iter()
+                .map(|&token| {
+                    state.tokens.push(token);
+                    state.position += 1;
+                    Ok((predictions[&token], token + 100))
+                })
+                .collect()
+        }
+    }
+
     fn run(
         initial: u32,
         proposals: Vec<Vec<u32>>,
@@ -253,6 +460,58 @@ mod tests {
 
     fn predictions(values: &[(u32, u32)]) -> BTreeMap<u32, u32> {
         values.iter().copied().collect()
+    }
+
+    #[test]
+    fn chunked_immediate_rejection_keeps_original_state() {
+        let predictions = predictions(&[(10, 99), (11, 12), (12, 13)]);
+        let mut state = ToyState::default();
+        let mut target_block = scripted_target_block(predictions.clone());
+        let mut target = scripted_target(predictions);
+        let result =
+            verify_block_chunked(10, &[11, 12], 2, &mut state, &mut target_block, &mut target)
+                .unwrap();
+        assert_eq!(result.accepted, 0);
+        assert_eq!(result.next_token, 99);
+        assert_eq!(result.final_hidden, 110);
+        assert!(state.tokens.is_empty());
+        assert!(result.replay.is_empty());
+        assert_eq!(result.verified_positions, 3);
+    }
+
+    #[test]
+    fn chunked_full_acceptance_commits_whole_block() {
+        let predictions = predictions(&[(10, 11), (11, 12), (12, 13)]);
+        let mut state = ToyState::default();
+        let mut target_block = scripted_target_block(predictions.clone());
+        let mut target = scripted_target(predictions);
+        let result =
+            verify_block_chunked(10, &[11, 12], 2, &mut state, &mut target_block, &mut target)
+                .unwrap();
+        assert_eq!(result.accepted, 2);
+        assert_eq!(result.next_token, 13);
+        assert_eq!(state.tokens, [10, 11, 12]);
+        assert_eq!(state.position, 3);
+        assert_eq!(result.replay, [(11, 110), (12, 111)]);
+        assert_eq!(result.final_hidden, 112);
+    }
+
+    #[test]
+    fn chunked_partial_acceptance_replays_only_accepted_prefix() {
+        let predictions = predictions(&[(10, 11), (11, 99), (12, 13)]);
+        let mut state = ToyState::default();
+        let mut target_block = scripted_target_block(predictions.clone());
+        let mut target = scripted_target(predictions);
+        let result =
+            verify_block_chunked(10, &[11, 12], 2, &mut state, &mut target_block, &mut target)
+                .unwrap();
+        assert_eq!(result.accepted, 1);
+        assert_eq!(result.next_token, 99);
+        assert_eq!(state.tokens, [10, 11]);
+        assert_eq!(state.position, 2);
+        assert_eq!(result.replay, [(11, 110)]);
+        assert_eq!(result.final_hidden, 111);
+        assert_eq!(result.verified_positions, 3);
     }
 
     #[test]

@@ -1731,6 +1731,18 @@ A clean two-round campaign at `32c7714` then improves every warm pair without se
 
 `GIGA_DFLASH_ADAPTIVE=on` adds an acceptance-driven probe/skip policy based on the recent dflash-mlx/Splash designs. Four most recent drafted blocks below 20% acceptance trigger four zero-proposal ordinary correction cycles, followed by one full draft probe. Zero-proposal support executes the same target anchor and commits the same target features without treating the cycle as a bonus. Unit tests cover low/high acceptance and the ordinary fallback. A real adaptive fixed64 smoke retains the golden hash and uses 107 proposed tokens over 40 cycles, versus 216 over 32 in the historical fixed campaign. Two clean interleaved rounds on `2a924bc` improve every paired process: adaptive/fixed means are **35.0/32.2 decode tok/s** and **33.6/31.1 round-trip tok/s**, with draft time falling from 0.35 to 0.17 s. Ordinary decoding remains much faster at 45.3 tok/s in that campaign. Adaptive scheduling is therefore promoted only within DFlash mode. Two final defaults average **33.3 decode / 32.0 round-trip tok/s** in a slower host episode and are retained rather than hidden. Raw reports are `target/dflash-adaptive-clean-2a924bc/` and `target/promoted-dflash-adaptive-default/`.
 
+Permanent fallback addresses the remaining low-acceptance cost. After a second low-acceptance probe, `generate_speculative_dflash` returns the already emitted anchor with target state positioned before it; the engine continues through the ordinary one-step-ahead asynchronous decoder. High-acceptance content remains speculative. Two clean three-sample rounds give:
+
+| Mode | Decode tok/s | Round-trip output tok/s | Blocks / proposals | Draft s | Verification s |
+|---|---:|---:|---:|---:|---:|
+| Ordinary | 46.2 | 43.7 | — | — | — |
+| Fixed DFlash | 33.1 | 31.9 | 32 / 216 | 0.34 | 1.56 |
+| Adaptive with permanent fallback | **42.6** | **40.5** | 10 / 42 | 0.06 | 0.39 |
+
+Every adaptive process beats every paired fixed process, and all output hashes match. Adaptive telemetry stops at fallback; subsequent ordinary tokens are included in end-to-end timing but not speculative block counters. This improves fixed DFlash decode by 28.6% while retaining an 8.4% gap to ordinary decoding. Raw reports are `target/dflash-fallback-clean-18e10a0/`.
+
+Chunked target verification was also implemented with direct commit for immediate rejection/full acceptance and accepted-prefix replay for partial acceptance. Full chunking and a GDN-only hybrid both change fixed64 to `ee52f6561583d5beccc1ef28560e45a322b4ffee75adddd41f200ebe183c21cc`; legacy experts and legacy GDN recurrence do not restore the golden hash. These modes are numerical diagnostics only and are never default. Unit tests nevertheless retain transactional state/rollback coverage for future exact per-row verification kernels. Raw reports are `target/dflash-chunked-18e10a0/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

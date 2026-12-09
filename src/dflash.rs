@@ -88,6 +88,13 @@ pub struct DFlashDraft {
     frequencies: Array,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DFlashSchedule {
+    Draft,
+    Skip,
+    Fallback,
+}
+
 #[derive(Debug, Default)]
 pub struct DFlashAdaptivePolicy {
     last_context: Option<usize>,
@@ -95,10 +102,11 @@ pub struct DFlashAdaptivePolicy {
     recent: std::collections::VecDeque<(usize, usize)>,
     skip_remaining: usize,
     probe_next: bool,
+    low_bursts: usize,
 }
 
 impl DFlashAdaptivePolicy {
-    pub fn should_draft(&mut self, context_len: usize) -> bool {
+    pub fn schedule(&mut self, context_len: usize) -> DFlashSchedule {
         self.observe(context_len);
         if self.skip_remaining > 0 {
             self.skip_remaining -= 1;
@@ -106,11 +114,11 @@ impl DFlashAdaptivePolicy {
                 self.probe_next = true;
             }
             self.record(context_len, 0);
-            return false;
+            return DFlashSchedule::Skip;
         }
         if self.probe_next {
             self.probe_next = false;
-            return true;
+            return DFlashSchedule::Draft;
         }
         if self.recent.len() == 4 {
             let (proposed, accepted) = self
@@ -118,12 +126,22 @@ impl DFlashAdaptivePolicy {
                 .iter()
                 .fold((0, 0), |(p, a), &(bp, ba)| (p + bp, a + ba));
             if accepted * 5 < proposed {
+                self.low_bursts += 1;
+                if self.low_bursts >= 2 {
+                    return DFlashSchedule::Fallback;
+                }
                 self.skip_remaining = 3;
                 self.record(context_len, 0);
-                return false;
+                return DFlashSchedule::Skip;
             }
+            self.low_bursts = 0;
         }
-        true
+        DFlashSchedule::Draft
+    }
+
+    #[cfg(test)]
+    pub fn should_draft(&mut self, context_len: usize) -> bool {
+        self.schedule(context_len) == DFlashSchedule::Draft
     }
 
     pub fn record(&mut self, context_len: usize, proposals: usize) {
@@ -155,9 +173,17 @@ pub struct DFlashState {
     context_len: usize,
     cached_context: Option<Array>,
     pending_features: Vec<Vec<Array>>,
+    adaptive: DFlashAdaptivePolicy,
 }
 
 impl DFlashState {
+    pub fn schedule(&mut self) -> DFlashSchedule {
+        self.adaptive.schedule(self.context_len())
+    }
+
+    pub fn record_adaptive(&mut self, proposals: usize) {
+        self.adaptive.record(self.context_len(), proposals);
+    }
     pub fn context_len(&self) -> usize {
         self.context_len + self.pending_features.len()
     }
@@ -1000,6 +1026,25 @@ mod tests {
             context += 1;
         }
         assert!(policy.should_draft(context));
+    }
+
+    #[test]
+    fn adaptive_dflash_falls_back_after_a_second_low_acceptance_probe() {
+        let mut policy = DFlashAdaptivePolicy::default();
+        let mut context = 0;
+        for _ in 0..4 {
+            assert_eq!(policy.schedule(context), DFlashSchedule::Draft);
+            policy.record(context, 7);
+            context += 1;
+        }
+        for _ in 0..4 {
+            assert_eq!(policy.schedule(context), DFlashSchedule::Skip);
+            context += 1;
+        }
+        assert_eq!(policy.schedule(context), DFlashSchedule::Draft);
+        policy.record(context, 7);
+        context += 1;
+        assert_eq!(policy.schedule(context), DFlashSchedule::Fallback);
     }
 
     #[test]

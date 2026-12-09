@@ -12,13 +12,15 @@ use serde::Serialize;
 
 use crate::{
     batch::{BatchRequest, BatchResult, BatchSession},
-    dflash::{DFLASH_TARGET_LAYERS, DFlashAdaptivePolicy, DFlashDraft, DFlashState},
+    dflash::{DFLASH_TARGET_LAYERS, DFlashDraft, DFlashSchedule, DFlashState},
     gdn::{GatedDeltaNet, GatedDeltaNetState, GatedDeltaNetWeights},
     mla::{IndexerWeights, Mla, MlaConfig, MlaState, MlaWeights},
     model::ModelPackage,
     moe::{Moe, MoeBackend, Router},
     ops::{GatedNorm, Linear, Mlp, soft_cap_logits},
-    speculation::{SpeculationMode, SpeculationTelemetry, generate_speculative},
+    speculation::{
+        SpeculationMode, SpeculationTelemetry, generate_speculative, generate_speculative_dflash,
+    },
 };
 
 pub const NUM_LAYERS: usize = 32;
@@ -610,6 +612,75 @@ impl GigaChat4 {
         Ok(ops::stack(&outputs, 0)?)
     }
 
+    fn forward_dflash_block_for_greedy(
+        &self,
+        tokens: &[u32],
+        state: &mut GenerationState,
+    ) -> Result<Vec<(u32, DFlashHidden)>> {
+        let prompt_tokens = state
+            .position
+            .checked_add(tokens.len())
+            .context("generation position overflow")?;
+        let (hidden, features) = if dflash_hybrid_verify_enabled() {
+            self.forward_hidden_verify_chunk(tokens, state, prompt_tokens)?
+        } else {
+            self.forward_hidden_chunk(tokens, state, true, prompt_tokens, false)?
+        };
+        evaluate_prefill_boundary(&hidden, state)?;
+        let logits = self.batch_output_logits(&hidden, true)?;
+        let mut outputs = Vec::with_capacity(tokens.len());
+        for row in 0..tokens.len() {
+            let prediction = greedy_candidate(&logits.try_index(row as i32)?, true)?.read()?;
+            let row_features = features
+                .iter()
+                .map(|feature| feature.try_index(row as i32))
+                .collect::<mlx_rs::error::Result<Vec<_>>>()?;
+            outputs.push((
+                prediction,
+                DFlashHidden {
+                    features: row_features,
+                },
+            ));
+        }
+        Ok(outputs)
+    }
+
+    fn continue_ordinary_after_dflash(
+        &self,
+        anchor: u32,
+        state: &mut GenerationState,
+        output_ids: &mut Vec<u32>,
+        max_tokens: usize,
+        eos_token_id: u32,
+        on_token: &mut impl FnMut(u32) -> Result<()>,
+    ) -> Result<bool> {
+        let anchor = Array::from_slice(&[anchor], &[1]);
+        let logits = self.forward_token_for_greedy(&anchor, state)?;
+        let mut following = greedy_candidate(&logits, true)?;
+        transforms::async_eval([&following.valid, &following.token])?;
+        while output_ids.len() < max_tokens {
+            let next_following = if output_ids.len() + 1 < max_tokens {
+                let logits = self.forward_token_for_greedy(&following.token, state)?;
+                let candidate = greedy_candidate(&logits, true)?;
+                transforms::async_eval([&candidate.valid, &candidate.token])?;
+                Some(candidate)
+            } else {
+                None
+            };
+            let next = following.read()?;
+            if next == eos_token_id {
+                return Ok(true);
+            }
+            output_ids.push(next);
+            on_token(next)?;
+            let Some(candidate) = next_following else {
+                break;
+            };
+            following = candidate;
+        }
+        Ok(false)
+    }
+
     fn forward_hidden_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
         validate_token(token)?;
         self.forward_hidden_token_array(&Array::from_slice(&[token], &[1]), state)
@@ -730,6 +801,37 @@ impl GigaChat4 {
         }
         if let Some(pending) = pending.take() {
             pending.evaluate()?;
+        }
+        state.position = state
+            .position
+            .checked_add(tokens.len())
+            .context("generation position overflow")?;
+        Ok((x, features))
+    }
+
+    fn forward_hidden_verify_chunk(
+        &self,
+        tokens: &[u32],
+        state: &mut GenerationState,
+        prompt_tokens: usize,
+    ) -> Result<(Array, Vec<Array>)> {
+        let token_count = i32::try_from(tokens.len()).context("token chunk is too large")?;
+        let index = Array::from_slice(tokens, &[token_count]);
+        let mut x = self.embeddings.take_axis(&index, 0)?;
+        let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
+        for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
+            if matches!(&layer.attention, Attention::Mla(_)) {
+                let mut rows = Vec::with_capacity(tokens.len());
+                for row in 0..token_count {
+                    rows.push(layer.forward(&x.try_index(row)?, layer_state)?);
+                }
+                x = ops::stack(&rows, 0)?;
+            } else {
+                x = layer.forward_chunk(&x, layer_state, prompt_tokens)?;
+            }
+            if DFLASH_TARGET_LAYERS.contains(&index) {
+                features.push(x.clone());
+            }
         }
         state.position = state
             .position
@@ -1250,8 +1352,7 @@ impl GigaChat4 {
                     unreachable!()
                 };
                 let adaptive = dflash_adaptive_enabled();
-                let mut adaptive_policy = DFlashAdaptivePolicy::default();
-                let outcome = generate_speculative(
+                let outcome = generate_speculative_dflash(
                     initial_token,
                     DFlashHidden {
                         features: Vec::new(),
@@ -1260,17 +1361,22 @@ impl GigaChat4 {
                     draft_state,
                     max_tokens,
                     eos_token_id,
-                    |token, _, draft_state| {
-                        if adaptive && !adaptive_policy.should_draft(draft_state.context_len()) {
-                            return Ok(Vec::new());
+                    dflash_chunked_verify_enabled(),
+                    |draft_state| {
+                        if adaptive {
+                            draft_state.schedule()
+                        } else {
+                            DFlashSchedule::Draft
                         }
+                    },
+                    |token, _, draft_state| {
                         let proposals = self
                             .dflash
                             .as_ref()
                             .expect("loaded DFlash draft")
                             .propose(token, &self.embeddings, &self.lm_head, draft_state)?;
                         if adaptive {
-                            adaptive_policy.record(draft_state.context_len(), proposals.len());
+                            draft_state.record_adaptive(proposals.len());
                         }
                         Ok(proposals)
                     },
@@ -1284,6 +1390,7 @@ impl GigaChat4 {
                         let prediction = greedy_candidate(&logits, true)?.read()?;
                         Ok((prediction, DFlashHidden { features }))
                     },
+                    |tokens, state| self.forward_dflash_block_for_greedy(tokens, state),
                     |hidden, draft_state| {
                         draft_state.observe(hidden.features.clone());
                         Ok(())
@@ -1294,11 +1401,19 @@ impl GigaChat4 {
                     },
                     &mut on_token,
                 )?;
-                (
-                    outcome.output_ids,
-                    outcome.stopped_on_eos,
-                    Some(outcome.telemetry),
-                )
+                let mut output_ids = outcome.output_ids;
+                let mut stopped_on_eos = outcome.stopped_on_eos;
+                if let Some(anchor) = outcome.fallback_token {
+                    stopped_on_eos = self.continue_ordinary_after_dflash(
+                        anchor,
+                        &mut state,
+                        &mut output_ids,
+                        max_tokens,
+                        eos_token_id,
+                        &mut on_token,
+                    )?;
+                }
+                (output_ids, stopped_on_eos, Some(outcome.telemetry))
             }
         };
         let prefill_elapsed = prefill_elapsed.unwrap_or_else(|| prefill_start.elapsed());
@@ -1515,6 +1630,21 @@ fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
         _ => None,
     });
     forced.unwrap_or(!warm_prefill)
+}
+
+fn dflash_hybrid_verify_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_DFLASH_VERIFY").as_deref() == Ok("chunk-gdn"))
+}
+
+fn dflash_chunked_verify_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("GIGA_DFLASH_VERIFY").as_deref(),
+            Ok("chunk" | "chunk-gdn")
+        )
+    })
 }
 
 fn dflash_adaptive_enabled() -> bool {
