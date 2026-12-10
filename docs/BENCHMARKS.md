@@ -1652,8 +1652,8 @@ The earlier matched cold campaign at `29268cb` used two fresh-process ABBA round
 | Ordinary decode, speculation off | 46.4 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 9.4% above ordinary Qwen4; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
-| 4K decode | Not cleanly measured | Not measured locally | Open |
-| 8K decode | Not cleanly measured | Not measured locally | Open |
+| 4K decode | 22.9 tok/s fixed64; 24.9 tok/s over 256 outputs | Not measured locally | Applerum comparison remains open |
+| 8K decode | 18.5 tok/s fixed64 | Not measured locally | Bounded completion established; applerum parity open |
 
 ## Architecture-normalized interpretation
 
@@ -1775,6 +1775,10 @@ Compiled legacy attention is exact and is promoted only for sparse prefill histo
 Every warmup and measured sample retains the 4K hash. The 10.5 tok/s candidate decode outlier is retained and prevents any compiled-decode promotion; production uses the compiled path only during prefill, so its decode control remains 22.8 tok/s. `GIGA_MLA_COMPILE=off` restores uncompiled prefill attention. Two final unforced production samples reach **28.74 s TTFT**, **142.5 prefill tok/s**, and **22.9 decode tok/s**, with 28.72–28.76 s TTFT and one exact hash. Raw reports and all screens are `target/long-context-27fc9ff/`.
 
 Applerum on the identical prompt reaches **9.80 s TTFT**, **417.9 prefill tok/s**, and **41.6 decode tok/s**, with a different output hash `3680d252d7d36e1c1921eb76ef428205cbdc0d823064b1453777bcb02b24a061`. Its latent/absorbed cache and masked batched attention are not numerically interchangeable with the current expanded legacy cache. Long-context parity is therefore not achieved. Raw evidence is `target/applerum-4096.json`.
+
+A bounded 8K fixed64 run now completes instead of timing out. One warmup and one measured sample produce the same hash `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce`; the measured run reaches **110.27 s TTFT**, **74.3 prefill tok/s**, **18.5 decode tok/s**, and a **42.14 GiB** peak. Applerum reaches **16.84 s TTFT**, **486.6 prefill tok/s**, and **40.8 decode tok/s** with the same output hash and a 40.96 GiB peak. Gigapepyaka uses about 11.9 GiB of post-generation MLX cache memory; no 95%-RAM configuration or swap reliance is needed for this completed run. Stability is established for this fixture, but performance parity is not. Raw reports are `target/long-context-f1c153e/8192.json` and `target/applerum-8192.json`.
+
+Longer decode is also exercised at 4K with 256 output tokens. Gigapepyaka's warmup and measured hashes match at `67a4cfcb4276c23df7ac30ccd9aa8da29fc8ef9e1379a024a0c99d9846bca453`; the measured run records **29.14 s TTFT**, **24.9 decode tok/s**, **38.64 s round trip**, and **6.6 round-trip output tok/s**. Applerum records **9.22 s TTFT**, **41.5 decode tok/s**, **15.36 s round trip**, and **16.7 round-trip output tok/s**, with hash `fe40414cef46779284bef69e72ea3ebc08fabb0e054d8173be0d06b7d1ebd47d`. This verifies 255 post-prefill decode steps without a crash or internal output mismatch, while confirming that long-decode parity remains open. Raw reports are `target/long-context-f1c153e/4096-decode256.json` and `target/applerum-4096-decode256.json`.
 
 ## Numerical and measurement limitations
 

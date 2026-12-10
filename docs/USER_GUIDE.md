@@ -22,7 +22,7 @@ Model files are not included. The engine never downloads them automatically.
 - A full Xcode installation at `/Applications/Xcode.app`. Command Line Tools alone do not supply the required Metal compiler on the reference machine.
 - A current Rust toolchain.
 
-Only the reference Apple M4 Pro/64 GB machine is physically verified. Other 64+ GB Macs must pass `doctor`, release tests, and real-model checks. Their performance and kernel choices need local calibration; compatibility does not imply M4 Pro-level throughput.
+Only the reference Apple M4 Pro/64 GB machine is physically verified. Other 64+ GB Macs must pass `doctor`, release tests, and real-model checks. Their performance and kernel choices need local calibration; compatibility does not imply M4 Pro-level throughput. The completed 8K/64-output fixture peaks at 42.14 GiB on the reference host and does not require configuring 95% RAM or relying on swap. Longer contexts and concurrent processes need additional headroom and separate validation. Long-context speed remains behind applerum even though bounded 8K and 4K/256-output runs now complete; see `docs/BENCHMARKS.md`.
 
 ## Build
 

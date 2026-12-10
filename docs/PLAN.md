@@ -119,8 +119,8 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | 1K TTFT | 1.45 s warm; 2.74 s cold | 1.33 s, Splash Q8 HTTP | 1.35–1.42 s normalized planning range |
 | 2K prefill | 755.2 tok/s warm mean; 755.8 tok/s median; 391.4 tok/s cold | 1011.9 tok/s, Splash Q8 | Preserve the promoted distribution and retain future tails |
 | 2K TTFT / memory | 2.71 s warm mean; 2.71 s median; 5.23 s cold; 40.80 GiB warm peak | 2.02 s, Splash Q8 HTTP | Preserve variability and 2048/2049 hash coverage |
-| 4K prefill / decode | 28.74 s final default TTFT, 142.5 prefill tok/s; 22.9 decode tok/s | 9.80 s TTFT, 417.9 prefill tok/s, 41.6 decode tok/s, applerum | Compressed/latent cache and exact long-context attention work remain necessary |
-| 8K decode | No completed report; probe stopped after more than nine minutes | — | Obtain a bounded measurement after the 4K storage/compiled-prefill fixes |
+| 4K prefill / decode | 28.74 s final default TTFT, 142.5 prefill tok/s; 22.9 decode tok/s; 24.9 tok/s over 256 output tokens | 9.80 s TTFT, 417.9 prefill tok/s, 41.6 decode tok/s, applerum | Compressed/latent cache and exact long-context attention work remain necessary |
+| 8K prefill / decode | Completed with repeatable hashes: 110.27 s TTFT, 74.3 prefill tok/s, 18.5 decode tok/s, 42.14 GiB peak | 16.84 s TTFT, 486.6 prefill tok/s, 40.8 decode tok/s, applerum | Preserve bounded completion; parity remains open |
 | Warm-run variability | Current 128/512/1K/2K ranges 0.37–0.41/0.93–1.00/1.73–2.03/2.64–2.85 s; CV is 2.1%/2.1%/4.5%/2.6%; earlier fresh 1K/2K CV was 30.3%/36.2% | — | <=5% CV in two clean rounds |
 | Correctness | Local self-agreement | — | Official per-op oracle and greedy agreement |
 
@@ -165,7 +165,7 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 - Separate BF16 architectural parity from Q8 quantization drift.
 - Capture Metal traces separating GPU execution, host graph construction, dispatch gaps, synchronization, and copies. `GIGA_PROFILE_PREFILL=1` provides opt-in per-phase evaluation timing for attribution; its forced synchronization is not production throughput. `GIGA_PROFILE_RESOURCES=1` adds per-generation macOS page-fault/page-in/context-switch counters without including model loading; combined with `GIGA_PROFILE_PREFILL=1`, it also records each layer phase.
 - Microbenchmark actual Q8 shapes for M=1/2/4/8 and prefill chunks; compare dense Q8, grouped QMM, sorted routing, and gate/up packing.
-- Establish clean real-prompt baselines at 32/128/512/1024/2048/4096 tokens with at least 256 generated tokens. Deterministic 2048 one-token prefill/TTFT/hash/memory coverage is now present, but the 256-output baseline remains open.
+- Establish clean real-prompt baselines at 32/128/512/1024/2048/4096 tokens with at least 256 generated tokens. Deterministic 2048 one-token prefill/TTFT/hash/memory coverage and a repeatable 4K/256-output comparison are now present; the other 256-output baselines remain open.
 - Exit: per-layer time/memory budget and a demonstrated backend path capable of approaching the required bandwidth.
 
 ### 1. Rust package and correct ordinary inference
