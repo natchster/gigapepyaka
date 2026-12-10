@@ -1,0 +1,310 @@
+use std::cell::RefCell;
+
+use mlx_rs::{
+    Array, Dtype,
+    error::{Exception, Result},
+    fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
+    nn,
+    ops::{self, indexing::TryIndexOp},
+    transforms,
+};
+
+use super::{EXPERTS_PER_TOKEN, OFFICIAL_ROUTER_EPSILON, ROUTED_SCALING_FACTOR, metal};
+
+/// Selects between the legacy unguarded normalization and the official `1e-20` guard.
+///
+/// `Legacy` is the default to preserve `old/generate.py` numerics, including NaN weights
+/// when every selected sigmoid score underflows to zero. `Official` follows the published
+/// GigaChat4 implementation and produces zero weights for that case.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RouterEpsilon {
+    #[default]
+    Legacy,
+    Official,
+}
+
+/// GigaChat4's bias-free router projection and selection-only correction bias.
+#[derive(Debug, Clone)]
+pub struct Router {
+    /// Router weights stored as `[experts, hidden]`.
+    pub weight: Array,
+    pub e_score_correction_bias: Array,
+    pub epsilon: RouterEpsilon,
+}
+
+impl Router {
+    pub fn new(weight: Array, e_score_correction_bias: Array) -> Self {
+        Self {
+            weight,
+            e_score_correction_bias,
+            epsilon: RouterEpsilon::Legacy,
+        }
+    }
+
+    pub fn with_epsilon(mut self, epsilon: RouterEpsilon) -> Self {
+        self.epsilon = epsilon;
+        self
+    }
+
+    /// Routes one token, retaining both device IDs and unmodified sigmoid scores.
+    pub fn route(&self, x: &Array) -> Result<Routing> {
+        self.route_impl(x, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn route_eager(&self, x: &Array) -> Result<Routing> {
+        self.route_impl(x, false)
+    }
+
+    pub(super) fn route_fused(&self, x: &Array) -> Result<Routing> {
+        self.route_impl(x, true)
+    }
+
+    fn route_impl(&self, x: &Array, fused_normalization: bool) -> Result<Routing> {
+        let logits = x
+            .as_dtype(Dtype::Float32)?
+            .matmul(self.weight.as_dtype(Dtype::Float32)?.t())?;
+        let scores = nn::sigmoid(logits)?;
+        let scores_for_choice =
+            scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;
+        let partitioned = ops::argpartition(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32)?;
+        let ids = partitioned.try_index(..EXPERTS_PER_TOKEN as i32)?;
+        let weights = if fused_normalization {
+            fused_route_weights(&scores, &ids, self.epsilon)?
+        } else {
+            let selected_scores = ops::indexing::take_along_axis(&scores, &ids, 0)?;
+            let denominator = selected_scores.sum_axis(-1, true)?;
+            match self.epsilon {
+                RouterEpsilon::Legacy => (selected_scores * ROUTED_SCALING_FACTOR) / denominator,
+                RouterEpsilon::Official => {
+                    (selected_scores / (denominator + OFFICIAL_ROUTER_EPSILON))
+                        * ROUTED_SCALING_FACTOR
+                }
+            }
+        };
+
+        Ok(Routing {
+            scores,
+            ids,
+            weights,
+        })
+    }
+
+    /// Routes a `[tokens, hidden]` chunk without mixing expert axes across tokens.
+    pub fn route_chunk(&self, x: &Array) -> Result<Routing> {
+        if x.ndim() != 2 {
+            return Err(Exception::custom(
+                "router chunk input must have shape [tokens, hidden]",
+            ));
+        }
+        let logits = x
+            .as_dtype(Dtype::Float32)?
+            .matmul(self.weight.as_dtype(Dtype::Float32)?.t())?;
+        let scores = nn::sigmoid(logits)?;
+        let scores_for_choice =
+            scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;
+        let partitioned =
+            ops::argpartition_axis(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32, -1)?;
+        let ids = partitioned.try_index((.., ..EXPERTS_PER_TOKEN as i32))?;
+        let selected_scores = ops::indexing::take_along_axis(&scores, &ids, 1)?;
+        let denominator = selected_scores.sum_axis(-1, true)?;
+        let weights = match self.epsilon {
+            RouterEpsilon::Legacy => (selected_scores * ROUTED_SCALING_FACTOR) / denominator,
+            RouterEpsilon::Official => {
+                (selected_scores / (denominator + OFFICIAL_ROUTER_EPSILON)) * ROUTED_SCALING_FACTOR
+            }
+        };
+        record_route_stats(&ids)?;
+
+        Ok(Routing {
+            scores,
+            ids,
+            weights,
+        })
+    }
+}
+
+impl Router {
+    pub(super) fn route_chunk_compiled(&self, x: &Array) -> Result<Routing> {
+        compiled_router_forward(
+            &[
+                x.clone(),
+                self.weight.clone(),
+                self.e_score_correction_bias.clone(),
+            ],
+            self.epsilon,
+        )
+    }
+}
+
+type CompiledRouter = dyn FnMut(&[Array]) -> Result<Vec<Array>>;
+
+fn compiled_router_forward(args: &[Array], epsilon: RouterEpsilon) -> Result<Routing> {
+    thread_local! {
+        static LEGACY: RefCell<Option<Box<CompiledRouter>>> = const { RefCell::new(None) };
+        static OFFICIAL: RefCell<Option<Box<CompiledRouter>>> = const { RefCell::new(None) };
+    }
+    fn call(
+        cache: &'static std::thread::LocalKey<RefCell<Option<Box<CompiledRouter>>>>,
+        args: &[Array],
+        epsilon: RouterEpsilon,
+    ) -> Result<Routing> {
+        cache.with(|compiled| {
+            let mut compiled = compiled.borrow_mut();
+            let compiled = compiled.get_or_insert_with(|| {
+                Box::new(transforms::compile::compile(
+                    move |args: &[Array]| {
+                        let router =
+                            Router::new(args[1].clone(), args[2].clone()).with_epsilon(epsilon);
+                        let routing = router.route_chunk(&args[0])?;
+                        Ok(vec![routing.scores, routing.ids, routing.weights])
+                    },
+                    false,
+                ))
+            });
+            let mut outputs = compiled(args)?.into_iter();
+            Ok(Routing {
+                scores: outputs.next().expect("compiled router scores"),
+                ids: outputs.next().expect("compiled router IDs"),
+                weights: outputs.next().expect("compiled router weights"),
+            })
+        })
+    }
+    match epsilon {
+        RouterEpsilon::Legacy => call(&LEGACY, args, epsilon),
+        RouterEpsilon::Official => call(&OFFICIAL, args, epsilon),
+    }
+}
+
+pub(super) fn compiled_prefill_router_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_ROUTER").as_deref() == Ok("compiled"))
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct RouteStats {
+    pub(super) distinct_experts: usize,
+    pub(super) mean_rows_per_expert: f64,
+    pub(super) min_rows_per_expert: usize,
+    pub(super) max_rows_per_expert: usize,
+    pub(super) bm16_useful_fraction: f64,
+}
+
+pub(super) fn route_stats(ids: &[u32], expert_count: usize) -> RouteStats {
+    let mut counts = vec![0_usize; expert_count];
+    for &expert in ids {
+        counts[expert as usize] += 1;
+    }
+    let distinct_experts = counts.iter().filter(|&&count| count > 0).count();
+    let min_rows_per_expert = counts.iter().copied().min().unwrap_or(0);
+    let max_rows_per_expert = counts.iter().copied().max().unwrap_or(0);
+    let mean_rows_per_expert = if distinct_experts == 0 {
+        0.0
+    } else {
+        ids.len() as f64 / distinct_experts as f64
+    };
+    RouteStats {
+        distinct_experts,
+        mean_rows_per_expert,
+        min_rows_per_expert,
+        max_rows_per_expert,
+        bm16_useful_fraction: mean_rows_per_expert / 16.0,
+    }
+}
+
+fn record_route_stats(ids: &Array) -> Result<()> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !*ENABLED.get_or_init(|| std::env::var("GIGA_MOE_ROUTE_STATS").as_deref() == Ok("on")) {
+        return Ok(());
+    }
+    let ids = ids
+        .contiguous()?
+        .to_vec_exact::<u32>()
+        .map_err(|error| Exception::from(error.to_string().as_str()))?;
+    let stats = route_stats(&ids, 192);
+    let mut counts = vec![0_usize; 192];
+    for &expert in &ids {
+        counts[expert as usize] += 1;
+    }
+    let call = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "route_stats_call": call,
+            "tokens": ids.len() / EXPERTS_PER_TOKEN,
+            "distinct_experts": stats.distinct_experts,
+            "mean_rows_per_expert": stats.mean_rows_per_expert,
+            "min_rows_per_expert": stats.min_rows_per_expert,
+            "max_rows_per_expert": stats.max_rows_per_expert,
+            "bm16_useful_fraction": stats.bm16_useful_fraction,
+            "counts": counts,
+        })
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct Routing {
+    /// Unbiased FP32 sigmoid scores for every routed expert.
+    pub scores: Array,
+    /// The eight selected device IDs, in legacy `argpartition` order.
+    pub ids: Array,
+    /// FP32 selected sigmoid scores normalized to a total scale of 2.5.
+    pub weights: Array,
+}
+
+pub(super) fn fused_route_weights(
+    scores: &Array,
+    ids: &Array,
+    epsilon: RouterEpsilon,
+) -> Result<Array> {
+    if scores.ndim() != 1
+        || scores.dtype() != Dtype::Float32
+        || ids.shape() != [EXPERTS_PER_TOKEN as i32]
+        || ids.dtype() != Dtype::Uint32
+    {
+        return Err(Exception::custom(
+            "fused routing requires FP32 scores and eight u32 IDs",
+        ));
+    }
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_moe_m1_route_weights",
+                &["scores", "ids"],
+                &["weights"],
+                metal::ROUTE_WEIGHTS,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: the existing argpartition supplies eight in-bounds expert IDs; only lanes 0–7
+            // write weights, and lanes 0–1 reproduce MLX's four-value partials before its SIMD sum.
+            cached.as_ref().unwrap().apply(
+                &[scores, ids],
+                &[MetalKernelOutput {
+                    shape: vec![EXPERTS_PER_TOKEN as i32],
+                    dtype: Dtype::Float32,
+                }],
+                (32, 1, 1),
+                (32, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![(
+                        "OFFICIAL".into(),
+                        TemplateArg::Bool(epsilon == RouterEpsilon::Official),
+                    )],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
