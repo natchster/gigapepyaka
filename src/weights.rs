@@ -14,9 +14,8 @@ use serde::{
 };
 use thiserror::Error;
 
-const Q8_BITS_PER_WEIGHT: usize = 8;
-const Q8_PACKING: usize = 32 / Q8_BITS_PER_WEIGHT;
-const Q8_GROUP_SIZE: usize = 64;
+const AFFINE_GROUP_SIZE: usize = 64;
+const SUPPORTED_AFFINE_BITS: [usize; 3] = [4, 6, 8];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DType {
@@ -96,6 +95,7 @@ pub struct Q8TripletMetadata {
     pub output_features: usize,
     pub input_features: usize,
     pub groups_per_row: usize,
+    pub bits: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -636,25 +636,60 @@ fn validate_q8_triplets(
                 shape: weight.shape.clone(),
             });
         };
-        let input_features = packed_input_features
-            .checked_mul(Q8_PACKING)
-            .ok_or_else(|| WeightRepositoryError::InvalidQ8WeightShape {
-                tensor: name.clone(),
-                shape: weight.shape.clone(),
+        let base = name.strip_suffix(".weight").expect("affine weight suffix");
+        let scales = format!("{base}.scales");
+        let biases = format!("{base}.biases");
+        for companion in [&scales, &biases] {
+            let tensor = tensors.get(companion).ok_or_else(|| {
+                WeightRepositoryError::MissingQ8Companion {
+                    weight: name.clone(),
+                    companion: companion.clone(),
+                }
             })?;
-        if input_features == 0 || input_features % Q8_GROUP_SIZE != 0 {
+            if tensor.dtype != DType::Bf16 {
+                return Err(WeightRepositoryError::Q8CompanionDType {
+                    tensor: companion.clone(),
+                    expected: DType::Bf16,
+                    actual: tensor.dtype,
+                });
+            }
+        }
+        let mut validated = None;
+        for bits in SUPPORTED_AFFINE_BITS {
+            let numerator = packed_input_features.checked_mul(32).ok_or_else(|| {
+                WeightRepositoryError::InvalidQ8WeightShape {
+                    tensor: name.clone(),
+                    shape: weight.shape.clone(),
+                }
+            })?;
+            if numerator % bits != 0 {
+                continue;
+            }
+            let input_features = numerator / bits;
+            if input_features == 0 || input_features % AFFINE_GROUP_SIZE != 0 {
+                continue;
+            }
+            let groups_per_row = input_features / AFFINE_GROUP_SIZE;
+            let expected_shape = [*output_features, groups_per_row];
+            if validate_q8_companion(tensors, name, &scales, &expected_shape).is_ok()
+                && validate_q8_companion(tensors, name, &biases, &expected_shape).is_ok()
+            {
+                validated = Some((bits, input_features, groups_per_row));
+                break;
+            }
+        }
+        let Some((bits, input_features, groups_per_row)) = validated else {
+            let input_features = packed_input_features * 4;
+            if input_features % AFFINE_GROUP_SIZE == 0 {
+                let expected_shape = [*output_features, input_features / AFFINE_GROUP_SIZE];
+                validate_q8_companion(tensors, name, &scales, &expected_shape)?;
+                validate_q8_companion(tensors, name, &biases, &expected_shape)?;
+            }
             return Err(WeightRepositoryError::InvalidQ8WeightShape {
                 tensor: name.clone(),
                 shape: weight.shape.clone(),
             });
-        }
-        let groups_per_row = input_features / Q8_GROUP_SIZE;
-        let base = name.strip_suffix(".weight").expect("Q8 weight suffix");
-        let scales = format!("{base}.scales");
-        let biases = format!("{base}.biases");
-        let expected_shape = [*output_features, groups_per_row];
-        validate_q8_companion(tensors, name, &scales, &expected_shape)?;
-        validate_q8_companion(tensors, name, &biases, &expected_shape)?;
+        };
         triplets.insert(
             name.clone(),
             Q8TripletMetadata {
@@ -664,6 +699,7 @@ fn validate_q8_triplets(
                 output_features: *output_features,
                 input_features,
                 groups_per_row,
+                bits: bits as u8,
             },
         );
     }

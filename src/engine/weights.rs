@@ -17,6 +17,7 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct WeightMap {
     pub(super) arrays: BTreeMap<String, Array>,
+    pub(super) quantization_bits: u8,
 }
 
 impl WeightMap {
@@ -30,10 +31,11 @@ impl WeightMap {
         let weight = self.array(&format!("{prefix}.weight"))?;
         match weight.dtype() {
             Dtype::Bfloat16 => Ok(Linear::Dense { weight }),
-            Dtype::Uint32 => Ok(Linear::AffineQ8 {
+            Dtype::Uint32 => Ok(Linear::Affine {
                 weight,
                 scales: self.array(&format!("{prefix}.scales"))?,
                 biases: self.array(&format!("{prefix}.biases"))?,
+                bits: self.quantization_bits,
             }),
             dtype => bail!("tensor '{prefix}.weight' has unsupported dtype {dtype:?}"),
         }

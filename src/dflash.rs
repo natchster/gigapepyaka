@@ -552,7 +552,7 @@ fn select_candidate_path(
 ) -> Result<Vec<u32>> {
     let selector_input = match &selector.hidden_projection {
         Linear::Dense { weight } => weight.shape()[1],
-        Linear::AffineQ8 { weight, .. } => weight.shape()[1] * 4,
+        Linear::Affine { weight, bits, .. } => weight.shape()[1] * 32 / i32::from(*bits),
     };
     if logits.ndim() != 2
         || logits.shape()[0] != DFLASH_PROPOSALS as i32

@@ -65,42 +65,53 @@ pub fn silu(x: &Array) -> Result<Array> {
 pub enum Linear {
     /// A BF16 matrix multiplied as `x @ weight.T`.
     Dense { weight: Array },
-    /// An MLX affine 8-bit matrix with 64 inputs per scale/bias group.
-    AffineQ8 {
+    /// An MLX affine 4/6/8-bit matrix with 64 inputs per scale/bias group.
+    Affine {
         weight: Array,
         scales: Array,
         biases: Array,
+        bits: u8,
     },
 }
 
 impl Linear {
+    pub fn bits(&self) -> u8 {
+        match self {
+            Self::Dense { .. } => 16,
+            Self::Affine { bits, .. } => *bits,
+        }
+    }
+
     pub fn forward(&self, x: &Array) -> Result<Array> {
         match self {
             Self::Dense { weight } => x.matmul(weight.t()),
-            Self::AffineQ8 { .. } if self.uses_tiled_prefill(x) => self.forward_tiled(x, 64),
-            Self::AffineQ8 { .. } => self.forward_mlx(x),
+            Self::Affine { .. } if self.uses_tiled_prefill(x) => self.forward_tiled(x, 64),
+            Self::Affine { .. } => self.forward_mlx(x),
         }
     }
 
     fn uses_tiled_prefill(&self, x: &Array) -> bool {
         match self {
             Self::Dense { .. } => false,
-            Self::AffineQ8 { weight, .. } if x.ndim() == 2 => match dense_q8_tiled_mode(weight) {
-                1 => x.shape()[0] >= 128,
-                2 => true,
-                _ => false,
-            },
-            Self::AffineQ8 { .. } => false,
+            Self::Affine { weight, bits, .. } if x.ndim() == 2 && *bits == 8 => {
+                match dense_q8_tiled_mode(weight) {
+                    1 => x.shape()[0] >= 128,
+                    2 => true,
+                    _ => false,
+                }
+            }
+            Self::Affine { .. } => false,
         }
     }
 
     pub fn forward_mlx(&self, x: &Array) -> Result<Array> {
         match self {
             Self::Dense { weight } => x.matmul(weight.t()),
-            Self::AffineQ8 {
+            Self::Affine {
                 weight,
                 scales,
                 biases,
+                bits,
             } => Ok(ops::quantized_matmul(
                 x,
                 weight,
@@ -109,7 +120,7 @@ impl Linear {
                 QuantizedMatmulOptions {
                     mode: QuantizationMode::Affine,
                     group_size: Some(64),
-                    bits: Some(8),
+                    bits: Some(i32::from(*bits)),
                     transpose: true,
                 },
             )?),
@@ -120,11 +131,13 @@ impl Linear {
     pub fn forward_tiled(&self, x: &Array, tile_rows: i32) -> Result<Array> {
         match self {
             Self::Dense { .. } => self.forward_mlx(x),
-            Self::AffineQ8 {
+            Self::Affine {
                 weight,
                 scales,
                 biases,
+                bits: 8,
             } => crate::moe::tiled_q8_dense(x, weight, scales, biases, tile_rows),
+            Self::Affine { .. } => self.forward_mlx(x),
         }
     }
 }
@@ -282,11 +295,17 @@ impl Mlp {
         if matches!(
             (&self.gate_proj, &self.up_proj, &self.down_proj),
             (
-                Linear::AffineQ8 { .. },
-                Linear::AffineQ8 { .. },
-                Linear::AffineQ8 { .. }
+                Linear::Affine { .. },
+                Linear::Affine { .. },
+                Linear::Affine { .. }
             )
         ) {
+            if [&self.gate_proj, &self.up_proj, &self.down_proj]
+                .into_iter()
+                .any(|projection| projection.bits() != 8)
+            {
+                return self.forward_uncompiled(x);
+            }
             if [&self.gate_proj, &self.up_proj, &self.down_proj]
                 .into_iter()
                 .any(|projection| projection.uses_tiled_prefill(x))
@@ -322,10 +341,11 @@ fn compiled_mlp_q8(x: &Array, gate: &Linear, up: &Linear, down: &Linear) -> Resu
         let compiled = compiled.get_or_insert_with(|| {
             Box::new(transforms::compile::compile(
                 |args: &[Array]| {
-                    let linear = |offset: usize| Linear::AffineQ8 {
+                    let linear = |offset: usize| Linear::Affine {
                         weight: args[offset].clone(),
                         scales: args[offset + 1].clone(),
                         biases: args[offset + 2].clone(),
+                        bits: 8,
                     };
                     Ok(vec![q8_mlp_graph(
                         &args[0],
@@ -339,10 +359,11 @@ fn compiled_mlp_q8(x: &Array, gate: &Linear, up: &Linear, down: &Linear) -> Resu
         });
         let mut args = vec![x.clone()];
         for linear in [gate, up, down] {
-            let Linear::AffineQ8 {
+            let Linear::Affine {
                 weight,
                 scales,
                 biases,
+                bits: 8,
             } = linear
             else {
                 unreachable!()
@@ -495,10 +516,11 @@ mod tests {
 
     fn q8_linear(packed: Vec<u32>, scales: &[f32], biases: &[f32], rows: i32) -> Linear {
         let groups = scales.len() as i32 / rows;
-        Linear::AffineQ8 {
+        Linear::Affine {
             weight: Array::from_slice(&packed, &[rows, packed.len() as i32 / rows]),
             scales: bf16_array(scales, &[rows, groups]),
             biases: bf16_array(biases, &[rows, groups]),
+            bits: 8,
         }
     }
 
@@ -539,6 +561,63 @@ mod tests {
         let expected = reference_q8(&vec![1.0; 64], &quantized, &[0.5], &[-1.0], 1, 64);
         assert_eq!(output.shape(), [1]);
         assert_bf16_close(&output, &expected, 1);
+    }
+
+    #[test]
+    fn affine_linear_supports_q4_q6_and_q8_stock_execution() {
+        let weights = bf16_array(
+            &(0..128)
+                .map(|index| (index % 23) as f32 * 0.03125 - 0.375)
+                .collect::<Vec<_>>(),
+            &[2, 64],
+        );
+        let x = bf16_array(
+            &(0..192)
+                .map(|index| (index % 19) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[3, 64],
+        );
+        for bits in [4, 6, 8] {
+            let (weight, scales, biases) = ops::quantize(
+                &weights,
+                ops::QuantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(bits),
+                },
+            )
+            .unwrap();
+            let biases = biases.expect("affine quantization returns biases");
+            let linear = Linear::Affine {
+                weight: weight.clone(),
+                scales: scales.clone(),
+                biases: biases.clone(),
+                bits: bits as u8,
+            };
+            let actual = linear.forward(&x).unwrap();
+            let dequantized = ops::dequantize(
+                &weight,
+                &scales,
+                Some(&biases),
+                ops::DequantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(bits),
+                },
+            )
+            .unwrap();
+            let expected = x.matmul(dequantized.t()).unwrap();
+            assert_eq!(linear.bits(), bits as u8);
+            assert_eq!(actual.shape(), [3, 2]);
+            let actual = actual.to_vec_cast::<f32>().unwrap();
+            let expected = expected.to_vec_cast::<f32>().unwrap();
+            for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (actual - expected).abs() <= 0.0625,
+                    "bits={bits} element={index}: got {actual}, expected {expected}"
+                );
+            }
+        }
     }
 
     #[test]

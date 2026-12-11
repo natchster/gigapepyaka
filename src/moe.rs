@@ -54,6 +54,7 @@ struct GroupedLinear {
     weight: Array,
     scales: Array,
     biases: Array,
+    bits: u8,
 }
 
 impl GroupedLinear {
@@ -61,32 +62,51 @@ impl GroupedLinear {
         let mut weights = Vec::with_capacity(experts.len());
         let mut scales = Vec::with_capacity(experts.len());
         let mut biases = Vec::with_capacity(experts.len());
+        let mut bits = None;
         for expert in experts {
             match projection(expert) {
-                Linear::AffineQ8 {
+                Linear::Affine {
                     weight,
                     scales: expert_scales,
                     biases: expert_biases,
+                    bits: expert_bits,
                 } => {
+                    if bits.is_some_and(|bits| bits != *expert_bits) {
+                        return Err(Exception::custom(
+                            "grouped experts must use one quantization bit width",
+                        ));
+                    }
+                    bits = Some(*expert_bits);
                     weights.push(weight.clone());
                     scales.push(expert_scales.clone());
                     biases.push(expert_biases.clone());
                 }
                 Linear::Dense { .. } => {
                     return Err(Exception::custom(
-                        "gather-qmm requires affine Q8 routed experts",
+                        "gather-qmm requires affine routed experts",
                     ));
                 }
             }
         }
-        Self::from_stacked(&weights, &scales, &biases)
+        Self::from_stacked(
+            &weights,
+            &scales,
+            &biases,
+            bits.ok_or_else(|| Exception::custom("grouped experts cannot be empty"))?,
+        )
     }
 
-    fn from_stacked(weights: &[Array], scales: &[Array], biases: &[Array]) -> Result<Self> {
+    fn from_stacked(
+        weights: &[Array],
+        scales: &[Array],
+        biases: &[Array],
+        bits: u8,
+    ) -> Result<Self> {
         let grouped = Self {
             weight: ops::stack(weights, 0)?,
             scales: ops::stack(scales, 0)?,
             biases: ops::stack(biases, 0)?,
+            bits,
         };
         if !batch_weight_eval_enabled() {
             transforms::eval([&grouped.weight, &grouped.scales, &grouped.biases])?;
@@ -118,6 +138,7 @@ impl GroupedLinear {
             weight: ops::concatenate(&[&gate.weight, &up.weight], 1)?,
             scales: ops::concatenate(&[&gate.scales, &up.scales], 1)?,
             biases: ops::concatenate(&[&gate.biases, &up.biases], 1)?,
+            bits: gate.bits,
         };
         if !batch_weight_eval_enabled() {
             transforms::eval([&packed.weight, &packed.scales, &packed.biases])?;
@@ -127,11 +148,13 @@ impl GroupedLinear {
             weight: view(&packed.weight, 0..outputs)?,
             scales: view(&packed.scales, 0..outputs)?,
             biases: view(&packed.biases, 0..outputs)?,
+            bits: packed.bits,
         };
         let up = Self {
             weight: view(&packed.weight, outputs..2 * outputs)?,
             scales: view(&packed.scales, outputs..2 * outputs)?,
             biases: view(&packed.biases, outputs..2 * outputs)?,
+            bits: packed.bits,
         };
         Ok((gate, up, packed))
     }
@@ -143,6 +166,9 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         sorted: bool,
     ) -> Result<Array> {
+        if self.bits != 8 {
+            return self.gather_mlx(x, ids, lhs_indices, sorted);
+        }
         if sorted
             && tiled_q8_enabled()
             && large_tiled_eligible(ids.shape()[0], self.weight.shape()[0])
@@ -318,7 +344,7 @@ impl GroupedLinear {
             GatherQmmOptions {
                 mode: QuantizationMode::Affine,
                 group_size: Some(64),
-                bits: Some(8),
+                bits: Some(i32::from(self.bits)),
                 transpose: true,
                 lhs_indices,
                 rhs_indices: Some(ids),
@@ -946,7 +972,7 @@ impl GroupedLinear {
             QuantizedMatmulOptions {
                 mode: QuantizationMode::Affine,
                 group_size: Some(64),
-                bits: Some(8),
+                bits: Some(i32::from(self.bits)),
                 transpose: true,
             },
         )?)
@@ -1114,6 +1140,7 @@ pub(crate) fn tiled_q8_dense(
         weight: weight.reshape(&[1, weight.shape()[0], weight.shape()[1]])?,
         scales: scales.reshape(&[1, scales.shape()[0], scales.shape()[1]])?,
         biases: biases.reshape(&[1, biases.shape()[0], biases.shape()[1]])?,
+        bits: 8,
     };
     let input = x.reshape(&[rows, 1, x.shape()[1]])?;
     let ids = Array::zeros::<u32>(&[rows])?;
@@ -1198,6 +1225,9 @@ impl GroupedExperts {
     }
 
     fn forward_gather_m1_fused_gate_up(&self, x: &Array, ids: &Array) -> Result<Array> {
+        if self.gate_proj.bits != 8 {
+            return self.forward_gather(x, ids);
+        }
         let hidden = GroupedLinear::m1_fused_gate_up(&self.gate_proj, &self.up_proj, x, ids)?
             .reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
         self.down_proj
@@ -1206,6 +1236,9 @@ impl GroupedExperts {
     }
 
     fn forward_m1_two_launch(&self, x: &Array, routing: &Routing) -> Result<Array> {
+        if self.gate_proj.bits != 8 {
+            return self.forward_gather(x, &routing.ids);
+        }
         let hidden =
             GroupedLinear::m1_fused_gate_up(&self.gate_proj, &self.up_proj, x, &routing.ids)?;
         self.down_proj
@@ -1214,6 +1247,9 @@ impl GroupedExperts {
     }
 
     fn forward_gather_occupancy(&self, x: &Array, routing: &Routing) -> Result<Array> {
+        if self.gate_proj.bits != 8 {
+            return self.forward_gather(x, &routing.ids);
+        }
         let hidden = self.gather_hidden(x, &routing.ids)?;
         self.down_proj
             .gather_m1_combine(&hidden, &routing.ids, &routing.weights, false)
@@ -1661,6 +1697,7 @@ fn compiled_moe_graph(args: &[Array], epsilon: RouterEpsilon) -> Result<Vec<Arra
         weight: args[offset].clone(),
         scales: args[offset + 1].clone(),
         biases: args[offset + 2].clone(),
+        bits: 8,
     };
     let experts = GroupedExperts {
         gate_proj: grouped(3),
@@ -1669,10 +1706,11 @@ fn compiled_moe_graph(args: &[Array], epsilon: RouterEpsilon) -> Result<Vec<Arra
         down_proj: grouped(9),
         zero_index: args[12].clone(),
     };
-    let shared = |offset: usize| Linear::AffineQ8 {
+    let shared = |offset: usize| Linear::Affine {
         weight: args[offset].clone(),
         scales: args[offset + 1].clone(),
         biases: args[offset + 2].clone(),
+        bits: 8,
     };
     let experts = experts
         .forward_gather_graph(&args[0], &routing.ids)?
@@ -1832,13 +1870,19 @@ impl Moe {
         let ExpertStorage::Grouped(experts) = &self.experts.storage else {
             return Ok(None);
         };
+        if [&experts.gate_proj, &experts.up_proj, &experts.down_proj]
+            .into_iter()
+            .any(|projection| projection.bits != 8)
+        {
+            return Ok(None);
+        }
         if [
             &self.shared_expert.gate_proj,
             &self.shared_expert.up_proj,
             &self.shared_expert.down_proj,
         ]
         .into_iter()
-        .any(|linear| !matches!(linear, Linear::AffineQ8 { .. }))
+        .any(|linear| !matches!(linear, Linear::Affine { .. }))
         {
             return Ok(None);
         }
@@ -1860,10 +1904,11 @@ impl Moe {
             &self.shared_expert.up_proj,
             &self.shared_expert.down_proj,
         ] {
-            let Linear::AffineQ8 {
+            let Linear::Affine {
                 weight,
                 scales,
                 biases,
+                bits: 8,
             } = linear
             else {
                 unreachable!()

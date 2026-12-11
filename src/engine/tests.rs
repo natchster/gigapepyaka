@@ -58,7 +58,10 @@ fn weight_mapping_distinguishes_dense_q8_and_norm_projections() {
     ] {
         arrays.insert(format!("{prefix}.{suffix}"), bf16_array(&[0.0; 4], &[2, 2]));
     }
-    let mut weights = WeightMap { arrays };
+    let mut weights = WeightMap {
+        arrays,
+        quantization_bits: 8,
+    };
 
     assert!(matches!(
         weights.linear("dense").unwrap(),
@@ -66,7 +69,7 @@ fn weight_mapping_distinguishes_dense_q8_and_norm_projections() {
     ));
     assert!(matches!(
         weights.linear("q8").unwrap(),
-        Linear::AffineQ8 { .. }
+        Linear::Affine { .. }
     ));
     let norm = weights.gated_norm("norm").unwrap();
     assert_eq!(norm.weight.shape(), [2]);

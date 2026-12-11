@@ -13,9 +13,9 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 ## Repository map
 
 - `src/resources.rs`: macOS `proc_pidinfo` snapshots for generation and instrumented layer phases.
-- `src/model.rs`: local package configuration and validation.
-- `src/weights.rs`: strict mmap SafeTensors index/header/Q8 validation.
-- `src/ops.rs`: dense/Q8 linear, GatedNorm, 512-row residual/norm fusion, clipped SwiGLU, soft cap, YaRN.
+- `src/model.rs`: local package configuration and affine Q4/Q6/Q8 validation, including config-versus-packed-weight bit-width checks.
+- `src/weights.rs`: strict mmap SafeTensors index/header and affine Q4/Q6/Q8 triplet validation.
+- `src/ops.rs`: dense and stock affine Q4/Q6/Q8 linear, Q8-only custom tiling, GatedNorm, 512-row residual/norm fusion, clipped SwiGLU, soft cap, YaRN.
 - `src/gdn.rs`: DeltaNet model/state, decode/prefill, recurrent state, default T=1 prefill-kernel decode and serial prefill kernel, opt-in fused decode pre-work and prefill prologue, shape-gated non-NAX C=8 chunked prefill at 512+ tokens, convolution/output-norm policy, opt-in vec4 convolution, and opt-in recurrent/detailed phase profiling. Tests are in `src/gdn/tests.rs`.
 - `src/gdn/kernels.rs`: GDN custom Metal kernel construction, tensor bindings, and launch geometry for output norm and direct/mapped convolution; arithmetic shaders remain separate from dispatch.
 - `src/gdn/metal.rs`: GDN Metal shader sources only.

@@ -611,8 +611,8 @@ fn assert_array_shape(name: &str, array: &Array, expected: &[i32]) {
 fn assert_linear_shape(name: &str, linear: &Linear, outputs: i32, inputs: i32) {
     let actual = match linear {
         Linear::Dense { weight } => weight.shape().to_vec(),
-        Linear::AffineQ8 { weight, .. } => {
-            vec![weight.shape()[0], weight.shape()[1] * 4]
+        Linear::Affine { weight, bits, .. } => {
+            vec![weight.shape()[0], weight.shape()[1] * 32 / i32::from(*bits)]
         }
     };
     assert_eq!(actual, [outputs, inputs], "invalid shape for {name}");
@@ -809,20 +809,25 @@ fn packed_input_projection(weights: &GatedDeltaNetWeights) -> Option<Linear> {
 
 fn pack_input_projection_q8(weights: &GatedDeltaNetWeights) -> Option<Linear> {
     let (
-        Linear::AffineQ8 {
+        Linear::Affine {
             weight: qkvz_weight,
             scales: qkvz_scales,
             biases: qkvz_biases,
+            bits: qkvz_bits,
         },
-        Linear::AffineQ8 {
+        Linear::Affine {
             weight: ba_weight,
             scales: ba_scales,
             biases: ba_biases,
+            bits: ba_bits,
         },
     ) = (&weights.in_proj_qkvz, &weights.in_proj_ba)
     else {
         return None;
     };
+    if qkvz_bits != ba_bits {
+        return None;
+    }
     let weight = ops::concatenate(&[qkvz_weight, ba_weight], 0)
         .expect("packed GDN Q8 weights have incompatible shapes");
     let scales = ops::concatenate(&[qkvz_scales, ba_scales], 0)
@@ -830,10 +835,11 @@ fn pack_input_projection_q8(weights: &GatedDeltaNetWeights) -> Option<Linear> {
     let biases = ops::concatenate(&[qkvz_biases, ba_biases], 0)
         .expect("packed GDN Q8 biases have incompatible shapes");
     transforms::eval([&weight, &scales, &biases]).expect("could not evaluate packed GDN inputs");
-    Some(Linear::AffineQ8 {
+    Some(Linear::Affine {
         weight,
         scales,
         biases,
+        bits: *qkvz_bits,
     })
 }
 

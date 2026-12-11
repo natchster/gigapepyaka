@@ -304,13 +304,14 @@ fn packed_q8_input_projection_matches_separate_rows_exactly() {
             })
             .collect::<Vec<_>>();
         let groups = inputs / 64;
-        Linear::AffineQ8 {
+        Linear::Affine {
             weight: Array::from_slice(&words, &[outputs, inputs / 4]),
             scales: bf16_array(
                 &vec![0.03125; (outputs * groups) as usize],
                 &[outputs, groups],
             ),
             biases: bf16_array(&vec![0.0; (outputs * groups) as usize], &[outputs, groups]),
+            bits: 8,
         }
     }
 

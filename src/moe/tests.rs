@@ -49,10 +49,11 @@ fn q8_linear(seed: usize, rows: usize, inputs: usize) -> Linear {
     let biases = (0..rows * groups)
         .map(|index| ((index + seed) % 7) as f32 * 0.0625 - 0.1875)
         .collect::<Vec<_>>();
-    Linear::AffineQ8 {
+    Linear::Affine {
         weight: Array::from_slice(&pack_q8(&quantized), &[rows as i32, (inputs / 4) as i32]),
         scales: bf16_array(&scales, &[rows as i32, groups as i32]),
         biases: bf16_array(&biases, &[rows as i32, groups as i32]),
+        bits: 8,
     }
 }
 
@@ -127,6 +128,7 @@ fn grouped_q8_linear_with_seed(
         ),
         scales: bf16_array(&scales, &[experts as i32, rows as i32, groups as i32]),
         biases: bf16_array(&biases, &[experts as i32, rows as i32, groups as i32]),
+        bits: 8,
     }
 }
 
@@ -787,6 +789,66 @@ fn tiled_gather_q8_matches_mlx_at_gigachat_projection_shapes() {
     for (outputs, inputs, gather) in [(768, 2560, true), (2560, 768, false)] {
         let linear = grouped_q8_linear(192, outputs, inputs);
         assert_tiled_matches_mlx(&linear, &ids, gather, 4.0);
+    }
+}
+
+#[test]
+fn grouped_affine_q4_q6_and_q8_use_valid_stock_gather() {
+    let x = bf16_array(
+        &(0..3 * 64)
+            .map(|index| (index % 17) as f32 * 0.03125 - 0.25)
+            .collect::<Vec<_>>(),
+        &[3, 1, 64],
+    );
+    let ids = Array::from_slice(&[1_u32, 0, 1], &[3]);
+    for bits in [4, 6, 8] {
+        let mut weights = Vec::new();
+        let mut scales = Vec::new();
+        let mut biases = Vec::new();
+        for expert in 0..2 {
+            let dense = bf16_array(
+                &(0..4 * 64)
+                    .map(|index| ((index + expert * 11) % 23) as f32 * 0.03125 - 0.375)
+                    .collect::<Vec<_>>(),
+                &[4, 64],
+            );
+            let (weight, scale, bias) = ops::quantize(
+                &dense,
+                ops::QuantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(bits),
+                },
+            )
+            .unwrap();
+            weights.push(weight);
+            scales.push(scale);
+            biases.push(bias.expect("affine quantization returns biases"));
+        }
+        let linear = GroupedLinear {
+            weight: ops::stack(&weights, 0).unwrap(),
+            scales: ops::stack(&scales, 0).unwrap(),
+            biases: ops::stack(&biases, 0).unwrap(),
+            bits: bits as u8,
+        };
+        let actual = linear.gather(&x, &ids, None, false).unwrap();
+        let mut expected = Vec::new();
+        for (row, expert) in [1, 0, 1].into_iter().enumerate() {
+            let dense = ops::dequantize(
+                &weights[expert],
+                &scales[expert],
+                Some(&biases[expert]),
+                ops::DequantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(bits),
+                },
+            )
+            .unwrap();
+            expected.push(x.try_index(row as i32).unwrap().matmul(dense.t()).unwrap());
+        }
+        let expected = ops::stack(&expected, 0).unwrap();
+        assert_grouped_close(&actual, &expected.reshape(&[3, 1, 4]).unwrap(), 0.0625);
     }
 }
 

@@ -533,6 +533,7 @@ impl GigaChat4 {
                 package.weights().tensor_count()
             );
         }
+        let quantization_bits = package.summary().quantization.bits;
         let joint_weight_eval = joint_weight_eval_enabled();
         let mut eager = Vec::new();
         if joint_weight_eval {
@@ -551,7 +552,10 @@ impl GigaChat4 {
                 .collect::<Vec<_>>();
             transforms::eval(eager)?;
         }
-        let mut weights = WeightMap { arrays };
+        let mut weights = WeightMap {
+            arrays,
+            quantization_bits,
+        };
         let embeddings = weights.array("model.embed_tokens.weight")?;
         let final_norm = weights.gated_norm("model.norm")?;
         let lm_head = weights.linear("lm_head")?;

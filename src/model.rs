@@ -17,7 +17,7 @@ const EXPECTED_EXPERTS: usize = 192;
 const EXPECTED_EXPERTS_PER_TOKEN: usize = 8;
 const EXPECTED_SHARED_EXPERTS: usize = 1;
 const EXPECTED_NEXTN_LAYERS: usize = 1;
-const EXPECTED_QUANT_BITS: u8 = 8;
+const SUPPORTED_QUANT_BITS: [u8; 3] = [4, 6, 8];
 const EXPECTED_QUANT_GROUP_SIZE: usize = 64;
 const EXPECTED_QUANT_MODE: &str = "affine";
 const TOKENIZER_FILES: [&str; 3] = [
@@ -50,6 +50,16 @@ impl ModelPackage {
         config.validate()?;
 
         let weights = WeightRepository::load(&root)?;
+        if let Some(mismatch) = weights
+            .q8_triplets()
+            .find(|triplet| triplet.bits != config.quantization.bits)
+        {
+            return Err(ModelPackageError::QuantizationTensorMismatch {
+                tensor: mismatch.weight.clone(),
+                expected: config.quantization.bits,
+                actual: mismatch.bits,
+            });
+        }
         let shards = weights
             .shards()
             .map(|shard| ShardSummary {
@@ -192,7 +202,7 @@ impl ModelConfig {
             EXPECTED_NEXTN_LAYERS,
         )?;
 
-        if self.quantization.bits != EXPECTED_QUANT_BITS
+        if !SUPPORTED_QUANT_BITS.contains(&self.quantization.bits)
             || self.quantization.group_size != EXPECTED_QUANT_GROUP_SIZE
             || self.quantization.mode != EXPECTED_QUANT_MODE
         {
@@ -289,12 +299,20 @@ pub enum ModelPackageError {
         expected: usize,
     },
     #[error(
-        "unsupported quantization: expected bits=8, group_size=64, mode=affine; got bits={bits}, group_size={group_size}, mode='{mode}'"
+        "unsupported quantization: expected bits=4, 6, or 8, group_size=64, mode=affine; got bits={bits}, group_size={group_size}, mode='{mode}'"
     )]
     UnsupportedQuantization {
         bits: u8,
         group_size: usize,
         mode: String,
+    },
+    #[error(
+        "tensor '{tensor}' uses {actual}-bit packing but config.json declares {expected}-bit quantization"
+    )]
+    QuantizationTensorMismatch {
+        tensor: String,
+        expected: u8,
+        actual: u8,
     },
     #[error("required model path is not a regular file: {0}")]
     NotRegularFile(PathBuf),
@@ -376,6 +394,19 @@ mod tests {
         fs::write(path, shard).unwrap();
     }
 
+    fn write_q8_shard(path: &Path) {
+        let header = serde_json::to_vec(&json!({
+            "layer.weight": {"dtype": "U32", "shape": [1, 16], "data_offsets": [0, 64]},
+            "layer.scales": {"dtype": "BF16", "shape": [1, 1], "data_offsets": [64, 66]},
+            "layer.biases": {"dtype": "BF16", "shape": [1, 1], "data_offsets": [66, 68]}
+        }))
+        .unwrap();
+        let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+        shard.extend_from_slice(&header);
+        shard.extend_from_slice(&vec![0; 68]);
+        fs::write(path, shard).unwrap();
+    }
+
     fn valid_model() -> TempDir {
         let temp = tempfile::tempdir().unwrap();
         let shard_paths = [
@@ -436,15 +467,47 @@ mod tests {
     fn rejects_unsupported_quantization() {
         let temp = tempfile::tempdir().unwrap();
         let mut config = valid_config();
-        config["quantization"]["bits"] = json!(4);
+        config["quantization"]["bits"] = json!(3);
         write_model(temp.path(), &config, &["model.safetensors"]);
 
         let error = ModelPackage::load(temp.path()).unwrap_err();
 
         assert!(matches!(
             error,
-            ModelPackageError::UnsupportedQuantization { bits: 4, .. }
+            ModelPackageError::UnsupportedQuantization { bits: 3, .. }
         ));
+    }
+
+    #[test]
+    fn rejects_quantization_config_tensor_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = valid_config();
+        config["quantization"]["bits"] = json!(4);
+        write_model(temp.path(), &config, &["model.safetensors"]);
+        fs::write(
+            temp.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&json!({
+                "weight_map": {
+                    "layer.weight": "model.safetensors",
+                    "layer.scales": "model.safetensors",
+                    "layer.biases": "model.safetensors"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        write_q8_shard(&temp.path().join("model.safetensors"));
+
+        let error = ModelPackage::load(temp.path()).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ModelPackageError::QuantizationTensorMismatch {
+                expected: 4,
+                actual: 8,
+                ..
+            }
+        ), "{error:?}");
     }
 
     #[test]

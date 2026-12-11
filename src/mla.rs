@@ -320,10 +320,11 @@ impl SplitKvProjection {
     fn new(linear: &Linear, config: &MlaConfig) -> Result<Self> {
         let weight = match linear {
             Linear::Dense { weight } => weight.clone(),
-            Linear::AffineQ8 {
+            Linear::Affine {
                 weight,
                 scales,
                 biases,
+                bits,
             } => ops::dequantize(
                 weight,
                 scales,
@@ -331,7 +332,7 @@ impl SplitKvProjection {
                 ops::DequantizeOptions {
                     mode: ops::QuantizationMode::Affine,
                     group_size: Some(64),
-                    bits: Some(8),
+                    bits: Some(i32::from(*bits)),
                 },
             )?,
         };
@@ -1036,15 +1037,16 @@ fn linear_shape(linear: &Linear) -> Result<(i32, i32)> {
             };
             Ok((*output, *input))
         }
-        Linear::AffineQ8 {
+        Linear::Affine {
             weight,
             scales: _,
             biases: _,
+            bits,
         } => {
             let [output, packed_input] = weight.shape() else {
                 return Err(Exception::custom("linear weight must be two-dimensional"));
             };
-            Ok((*output, packed_input * 4))
+            Ok((*output, packed_input * 32 / i32::from(*bits)))
         }
     }
 }

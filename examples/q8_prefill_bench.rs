@@ -40,10 +40,11 @@ fn main() -> Result<()> {
     let biases = (0..args.rows * groups)
         .map(|index| bf16::from_f32((index % 7) as f32 * 0.0000625 - 0.0001875))
         .collect::<Vec<_>>();
-    let linear = Linear::AffineQ8 {
+    let linear = Linear::Affine {
         weight: Array::from_slice(&packed, &[args.rows, args.inputs / 4]),
         scales: Array::from_slice(&scales, &[args.rows, groups]),
         biases: Array::from_slice(&biases, &[args.rows, groups]),
+        bits: 8,
     };
     let input = (0..args.tokens * args.inputs)
         .map(|index| bf16::from_f32((index % 29) as f32 * 0.03125 - 0.4375))
