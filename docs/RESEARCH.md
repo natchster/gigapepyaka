@@ -937,3 +937,12 @@ The next long-context work must therefore address the combined QK/score/attentio
 The neutral-path inventory left one plausible new short-prefill cell: fused GDN preparation plus Q4 offset-all at warm 1K. Two ABBA rounds improve every pair, and final unforced defaults reach 759.2 tok/s / 1.35 s TTFT versus applerum's 750.9/1.36. This closes Q4 warm 1K after the separate prepare/offset campaigns were mixed.
 
 The result is promoted only as a combined dispatch policy. No additive gain or independent promotion is inferred from the individual screens. Q4 now leads every measured warm-prefill size; cold 2K and long-context work remain separate.
+
+
+## 37. Backend isolation and Q6 grouped-kernel boundary
+
+A same-model, same-applerum-code ABBA comparison isolates MLX 0.32.2 from 0.32.5. The newer backend improves warm 512 by 7.6%/10.3% in two rounds but regresses cold single-chunk 2K in both. Shape-aware op profiles assign the warm gain almost entirely to grouped gate/up/down: 0.44 s with 0.32.2 versus 0.38 s with 0.32.5, while attention, routing, and LM head remain unchanged. This is stronger evidence than comparing Rust and Python totals across backends.
+
+The obvious targeted remedy did not qualify. A separate native offset symbol using 0.32.5's stock block loader and expert scheduling preserves the real Q6 512 hash on pinned 0.32.2, but its two ABBA rounds reverse. A custom-JIT version cannot include the Steel headers through the runtime include path, so that route was removed rather than papered over with absolute host paths. Generated native changes were restored, the stock library rebuilt, and the final executable explicitly relinked; merely running Cargo after restoring native sources did not relink an unchanged Rust target.
+
+Future backend work must stay cell-specific. The newer grouped scheduler is a warm-prefill candidate, not a cold or global improvement. Cross-seed no-regression remains mandatory after both the custom BM24 tiles and the native stock-derived kernel reversed across rounds. Raw evidence and exact values are in `docs/BENCHMARKS.md`.

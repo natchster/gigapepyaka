@@ -2027,6 +2027,12 @@ Q6 warm-512 offset BM16 regresses in both clean ABBA rounds: control/candidate m
 
 Cold Q6 single-chunk 2K also fails tile qualification. Seed-zero BM16/BM24 means are 597.0/603.5 tok/s over the initial two pairs, but seed 1 gives 516.1/643.0 followed by 560.0/534.5 tok/s. BM32 likewise reverses on seed 0: 629.3/623.1 and 620.5/639.3 tok/s for BM16/BM32. BM8 reaches only 536.5 tok/s. All outputs retain the appropriate seed-zero or seed-1 hash. No cold tile default changes. Raw reports are `target/q6-cold2k-tiles-939017f/`.
 
+## 0.9.7 MLX backend isolation and native offset rejection
+
+An isolated Python package target runs the identical applerum benchmark and Q6 model with MLX 0.32.2 or 0.32.5, with no applerum environment replacement. Two warm-512 ABBA rounds measure old/new at 615.3/662.0 and 591.1/651.4 tok/s, with identical hashes. Cold single-chunk 2K instead favors the old backend in both rounds: 535.9/502.7 and 568.0/547.3 tok/s. Backend effects are regime-specific; neither result replaces an established engine row or justifies a wholesale upgrade. Raw reports are `target/mlx-backend-abba-q6/`.
+
+Corrected per-operation profiles attribute the warm difference to routed experts. Old/new grouped gate, up, and down totals are 0.44/0.38 s per 511-token prefill; GDN remains 0.24 s, MLA 0.10 s, routing 0.02 s, and the final LM head 0.05 s in both. A separately named native 0.32.5-style offset kernel was therefore tested on the pinned 0.32.2 backend at 4,096 sorted Q6 slots. The real hash matches, but ABBA reverses: control/candidate means are 531.2/579.9 then 618.2/564.9 tok/s, retaining the broad control and candidate ranges. No production source or default is retained. The generated native sources were restored, stock MLX rebuilt, the executable explicitly relinked, and the restored binary checked to contain neither experimental symbol. Raw reports are `target/native-q6-offset/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
