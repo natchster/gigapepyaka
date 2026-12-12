@@ -30,6 +30,8 @@ pub struct Router {
     pub weight: Array,
     pub e_score_correction_bias: Array,
     pub epsilon: RouterEpsilon,
+    fp32_weight: RefCell<Option<Array>>,
+    cache_fp32_weight: bool,
 }
 
 impl Router {
@@ -38,12 +40,38 @@ impl Router {
             weight,
             e_score_correction_bias,
             epsilon: RouterEpsilon::Legacy,
+            fp32_weight: RefCell::new(None),
+            cache_fp32_weight: true,
         }
+    }
+
+    pub(super) fn set_fp32_cast_cache(&mut self, enabled: bool) {
+        self.cache_fp32_weight = enabled;
+        self.fp32_weight.replace(None);
     }
 
     pub fn with_epsilon(mut self, epsilon: RouterEpsilon) -> Self {
         self.epsilon = epsilon;
         self
+    }
+
+    fn fp32_weight(&self) -> Result<Array> {
+        if !self.cache_fp32_weight {
+            return self.weight.as_dtype(Dtype::Float32);
+        }
+        static REPEAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *REPEAT.get_or_init(|| std::env::var("GIGA_MOE_ROUTER_CAST").as_deref() == Ok("repeat"))
+        {
+            return self.weight.as_dtype(Dtype::Float32);
+        }
+        let mut cached = self.fp32_weight.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(self.weight.as_dtype(Dtype::Float32)?);
+        }
+        Ok(cached
+            .as_ref()
+            .expect("router weight cache initialized")
+            .clone())
     }
 
     /// Routes one token, retaining both device IDs and unmodified sigmoid scores.
@@ -63,7 +91,7 @@ impl Router {
     fn route_impl(&self, x: &Array, fused_normalization: bool) -> Result<Routing> {
         let logits = x
             .as_dtype(Dtype::Float32)?
-            .matmul(self.weight.as_dtype(Dtype::Float32)?.t())?;
+            .matmul(self.fp32_weight()?.t())?;
         let scores = nn::sigmoid(logits)?;
         let scores_for_choice =
             scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;
@@ -99,7 +127,7 @@ impl Router {
         }
         let logits = x
             .as_dtype(Dtype::Float32)?
-            .matmul(self.weight.as_dtype(Dtype::Float32)?.t())?;
+            .matmul(self.fp32_weight()?.t())?;
         let scores = nn::sigmoid(logits)?;
         let scores_for_choice =
             scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;

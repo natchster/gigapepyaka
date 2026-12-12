@@ -7,7 +7,11 @@ use router::compiled_prefill_router_enabled;
 use router::{RouteStats, route_stats};
 pub use router::{Router, RouterEpsilon, Routing};
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 use mlx_rs::{
     Array, Device, Dtype, Stream,
@@ -25,6 +29,29 @@ use crate::ops::{Linear, Mlp, clipped_swiglu, clipped_swiglu_graph, q8_mlp_graph
 pub const EXPERTS_PER_TOKEN: usize = 8;
 pub const ROUTED_SCALING_FACTOR: f32 = 2.5;
 pub const OFFICIAL_ROUTER_EPSILON: f32 = 1e-20;
+static MOE_PROFILE_CALL: AtomicU64 = AtomicU64::new(0);
+
+fn profile_moe_phase(
+    call: Option<u64>,
+    phase: &str,
+    values: &[&Array],
+    start: Instant,
+) -> Result<Instant> {
+    if let Some(call) = call {
+        transforms::eval(values.iter().copied())?;
+        eprintln!(
+            "GIGA_MOE_DETAIL call={} phase={} seconds={:.6}",
+            call,
+            phase,
+            start.elapsed().as_secs_f64()
+        );
+    }
+    Ok(if call.is_some() {
+        Instant::now()
+    } else {
+        start
+    })
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum MoeBackend {
@@ -1860,7 +1887,8 @@ pub struct Moe {
 }
 
 impl Moe {
-    pub fn new(router: Router, experts: Vec<Mlp>, shared_expert: Mlp) -> Self {
+    pub fn new(mut router: Router, experts: Vec<Mlp>, shared_expert: Mlp) -> Self {
+        router.set_fp32_cast_cache(shared_expert.gate_proj.bits() == 6);
         Self {
             router,
             experts: RoutedExperts::new(experts),
@@ -1871,7 +1899,8 @@ impl Moe {
         }
     }
 
-    pub fn new_grouped(router: Router, experts: Vec<Mlp>, shared_expert: Mlp) -> Result<Self> {
+    pub fn new_grouped(mut router: Router, experts: Vec<Mlp>, shared_expert: Mlp) -> Result<Self> {
+        router.set_fp32_cast_cache(shared_expert.gate_proj.bits() == 6);
         Ok(Self {
             router,
             experts: RoutedExperts::new_grouped(experts)?,
@@ -2000,6 +2029,10 @@ impl Moe {
     }
 
     fn forward_chunk_with_shared_async(&self, x: &Array, async_shared: bool) -> Result<Array> {
+        let profile_call = std::env::var_os("GIGA_PROFILE_MOE")
+            .map(|_| MOE_PROFILE_CALL.fetch_add(1, Ordering::Relaxed));
+        let total_start = Instant::now();
+        let mut phase_start = total_start;
         let (shared, _shared_stream) = if async_shared {
             let stream = Stream::new_with_device(&Device::gpu());
             let shared = with_stream(&stream, || self.shared_expert.forward(x))?;
@@ -2015,6 +2048,12 @@ impl Moe {
         } else {
             self.router.route_chunk(x)?
         };
+        phase_start = profile_moe_phase(
+            profile_call,
+            "routing",
+            &[&routing.ids, &routing.weights],
+            phase_start,
+        )?;
         let tokens = x.shape()[0];
         let (experts, restore) = match self.backend {
             MoeBackend::Legacy => {
@@ -2039,6 +2078,7 @@ impl Moe {
                     .forward_gather_chunk(x, &routing.ids, warm_prefill)?
             }
         };
+        phase_start = profile_moe_phase(profile_call, "grouped_experts", &[&experts], phase_start)?;
         let routed = match restore {
             Some(restore) => reduce_sorted_experts(&experts, &restore, &routing.weights, tokens)?,
             None => experts
@@ -2047,11 +2087,14 @@ impl Moe {
                 .sum_axis(1, false)?
                 .as_dtype(Dtype::Bfloat16)?,
         };
+        phase_start = profile_moe_phase(profile_call, "routed_reduction", &[&routed], phase_start)?;
         let shared = match shared {
             Some(shared) => shared,
             None => self.shared_expert.forward(x)?,
         };
+        profile_moe_phase(profile_call, "shared_expert", &[&shared], phase_start)?;
         let output = routed.add(shared)?;
+        profile_moe_phase(profile_call, "total", &[&output], total_start)?;
         self.prefill_warm.set(true);
         Ok(output)
     }

@@ -15,7 +15,7 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses stock sorted-RHS expert projections. Decode and longer prompts retain the original convolution. Joint all-weight evaluation and load-time MLX cache cleanup are now default. All four rows were refreshed together after that promotion: two fresh default processes per size give ten warm measurements with five warmups and five samples each, plus two cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports are under `target/promoted-joint-clear-default/`; the earlier matched `55a032d` campaign and subsequent promotions remain historical evidence.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses custom offset-all projections after the sorted-RHS gather. Decode and longer prompts retain the original convolution. Joint all-weight evaluation and load-time MLX cache cleanup are now default. All four rows were refreshed together after that promotion: two fresh default processes per size give ten warm measurements with five warmups and five samples each, plus two cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports are under `target/promoted-joint-clear-default/`; the earlier matched `55a032d` campaign and subsequent promotions remain historical evidence.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -1652,8 +1652,8 @@ The earlier matched cold campaign at `29268cb` used two fresh-process ABBA round
 | Ordinary decode, speculation off | 46.4 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 9.4% above ordinary Qwen4; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
-| 4K decode | 22.9 tok/s fixed64; 24.9 tok/s over 256 outputs | Not measured locally | Applerum comparison remains open |
-| 8K decode | 18.5 tok/s fixed64 | Not measured locally | Bounded completion established; applerum parity open |
+| 4K decode | Default 22.9 fixed64 / 24.9 over 256 outputs; opt-in graph 37.1 fixed64 | 41.6 fixed64 / 41.5 over 256 outputs, applerum | Opt-in decode remains behind; graph TTFT leads |
+| 8K decode | Default 18.5 fixed64; opt-in graph 32.1 | 40.8 fixed64, applerum | Exact 8K output matches; decode remains behind |
 
 ## Architecture-normalized interpretation
 
@@ -1871,9 +1871,9 @@ No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 447.1 | 681.5 | 678.5 | 661.2 |
-| Warm | Gigapepyaka | Prefill tok/s | 425.7 | 674.0 | 676.8 | **736.8** |
+| Warm | Gigapepyaka | Prefill tok/s | 425.7 | 674.0 | **695.4** | **736.8** |
 | Warm | applerum | TTFT s | 0.29 | 0.75 | 1.51 | 3.10 |
-| Warm | Gigapepyaka | TTFT s | 0.30 | 0.76 | **1.51** | **2.78** |
+| Warm | Gigapepyaka | TTFT s | 0.30 | 0.76 | **1.47** | **2.78** |
 | Cold | applerum | Prefill tok/s | 209.7 | 482.6 | 579.7 | **673.5** |
 | Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | 573.4 |
 | Cold | applerum | TTFT s | 0.61 | 1.06 | 1.77 | **3.04** |
@@ -1989,11 +1989,21 @@ The goal permits 0.9.5 only when every applerum comparison is better. That condi
 
 Remaining losing or unresolved comparisons include:
 
-- Q4: warm 1K prefill/TTFT, cold 2K prefill/TTFT, and 16K TTFT (42.75 s versus 37.84 s in the documented wired run).
-- Q6: warm 128/512 and the narrow warm 1K prefill differences, cold 2K, 4K/8K opt-in TTFT and decode, and current 16K TTFT/decode (52.60 s / 26.0 tok/s versus 39.90/43.0). The historical 16K TTFT win did not reproduce.
+- Q4: warm 1K prefill/TTFT, cold 2K prefill/TTFT, and 16K TTFT (42.75 s versus 37.84 s in the documented wired run). Q4 4K/8K applerum cells remain unmeasured and are not counted as wins.
+- Q6: warm 128/512 differences, cold 2K, 4K/8K opt-in TTFT and decode, and current 16K TTFT/decode (52.60 s / 26.0 tok/s versus 39.90/43.0). The historical 16K TTFT win did not reproduce.
 - Q8: 4K decode (37.1 versus 41.6 tok/s), 8K decode (32.1 versus 40.8), 8K TTFT stability, and 16K TTFT/decode (40.67 s / 18.5 tok/s versus 37.92/39.9).
 
 Cold Q6 fixed64 now wins its fresh matched comparison, and Q4 cold 1K plus Q4/Q6 long-prefill improvements remain real. Those gains do not satisfy universal parity. Future work needs new exact fused DSA/absorbed-attention and lower-bit warm-prefill schedules; the tested flags and native/runtime patches are insufficient.
+
+## 0.9.5 op-for-op instrumentation and Q6 warm-1K promotion
+
+The ignored `target/applerum_op_profile.py` harness maps module objects to qualified model paths and explicitly evaluates linear, grouped-QMM, norm, convolution, DSA, and SDPA operations. `GIGA_PROFILE_MOE=1` adds matching synchronized Rust routing/expert/reduction/shared/total timing. These are attribution tools: nested Python parent/child times are never added, and instrumented runs do not replace production throughput.
+
+Q4 warm 1K's instrumented Rust MoE phases total 4.63 s: routing 2.20 s, grouped experts 2.14 s, routed reduction 0.04 s, and shared expert 0.22 s. Q6 cold single-chunk 2K totals 5.66 s: routing 1.61 s, grouped experts 3.86 s, reduction 0.02 s, and shared expert 0.15 s. Applerum's op harness separately records direct `gather_qmm`, quantized projections, router, and SDPA rather than treating feedforward as one opaque phase. Outputs match their expected fixture IDs. Raw reports are `target/applerum-op-{q4-1024,q6-2048}.json` and `target/rust-op-profile/`.
+
+A numerically neutral change caches each Q6 router's lazy BF16→FP32 weight conversion. Two same-binary warm-1K ABBA rounds use `GIGA_MOE_ROUTER_CAST=repeat` as control. Q6 control/candidate means are 614.1/658.7 and 616.8/640.9 tok/s; Q4 reverses from 653.8/651.8 to 628.2/645.7, so the cache is scoped to Q6 only. Two final unforced Q6 defaults reach 693.4/697.3 tok/s, pooling to **695.4 tok/s / 1.47 s TTFT** with a 684.2–708.6 tok/s range. This exceeds applerum's established 678.5/1.51 and current matched 680.7/1.50. Q6 fixed64 retains `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324`. Raw reports are `target/router-cast-cache/`.
+
+The comparison inventory was corrected to scope an old universal-lead sentence to Q8, record actual 4K/8K decode references, mark Q4 4K/8K unmeasured, update current offset dispatch, and remove the resolved Q6 warm-1K cell from the remaining list.
 
 ## Numerical and measurement limitations
 
