@@ -1837,9 +1837,9 @@ Warm rows use one warmup and three samples; cold rows are independent fresh proc
 | Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
 | Warm | Gigapepyaka | TTFT s | **0.22** | **0.69** | 1.46 | **2.69** |
 | Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
-| Cold | Gigapepyaka | Prefill tok/s | **503.4** | **701.4** | 700.6 | 456.9 |
+| Cold | Gigapepyaka | Prefill tok/s | **503.4** | **701.4** | **727.9** | 730.5 |
 | Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
-| Cold | Gigapepyaka | TTFT s | **0.26** | **0.73** | 1.46 | 4.48 |
+| Cold | Gigapepyaka | TTFT s | **0.26** | **0.73** | **1.41** | 2.80 |
 
 Two fresh-process ABBA rounds promote Metal GDN output norm for lower-bit warm single chunks at 128/512/1024. Candidate/control prefill is 445.7/444.0 at 128, 700.9/693.3 at 512, and 700.4/683.7 tok/s at 1024. Every pair improves and hashes remain exact. Router compilation is inconsistent at 1K (728.1/727.9 in round 0 and 710.6/730.1 in round 1) and is not promoted. Raw reports are `target/q4-candidate-matrix/` and `target/q4-abba/`.
 
@@ -1947,6 +1947,14 @@ The final Q4 core gains over the pre-campaign rows are 504.3→569.4 warm 128 (+
 The last runtime experiment backported MLX PR #4957's output/temporary allocation accounting onto the pinned native backend. It preserves Q4/Q6 fixed64 hashes and initial screens reach 63.3/54.7 decode tok/s. Saved-binary ABBA rejects it: Q4 rounds are 62.8/54.3 and 62.6/62.7 control/candidate tok/s, while Q6 rounds are 55.0/55.0 and 54.5/52.7. The severe Q4 first-round regression and Q6 second-round regression prevent promotion. The generated native changes were reverted and stock MLX rebuilt. Raw reports are `target/pr4957-results/`.
 
 The strongest remaining engineering direction is a new numerically qualified packed/MMA schedule, potentially informed by Splash's staged representation. Existing lower-bit QMV fusion, offset, two-launch, native-loop, and command-accounting experiments do not supply the requested multipliers. Host/runtime outliers must be controlled before attributing any residual gap to hardware.
+
+## 0.9.1 applerum gap campaign: cold Q4 1K/2K
+
+The cold-2K matrix first isolates GDN changes. Q4 control/shifted/prepare/combined screens are 666.4/701.2/675.6/691.3 tok/s; Q6 values are 558.1/563.3/575.7/575.0. Two cold ABBA rounds favor shifted Q4 in every pair (650.0/667.8 and 638.6/658.3 tok/s). Q6 fused preparation wins the first round under severe control tails but reverses one pair in round 2, so it is not promoted.
+
+Adding sorted-RHS offset experts is shape-specific. Q4's shifted control/candidate screen is 636.7/719.3 tok/s, followed by cold ABBA means of 689.2/717.3 and 690.1/713.3. The Q6 offset combination instead regresses from 572.9 to 561.6 tok/s. BM24/32 regress at Q4 2K. Metal output norm adds a further paired gain: 706.4/717.2 and 692.2/698.0 tok/s in two rounds. Residual fusion, final-row pruning, compiled routing, and their combination all regress and remain excluded.
+
+The promoted Q4 bundle applies shifted convolution, sorted-RHS BM16 offset experts, and Metal output norm to cold 1024- and 2048-token execution. Four fresh cold 1K defaults average **727.9 tok/s / 1.41 s TTFT**, exceeding applerum's 719.0/1.42 with exact hash `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b`. Four chunked cold 2K defaults average 703.5 tok/s; single-chunk cold 2K improves this to **730.5 tok/s / 2.80 s TTFT**, still behind applerum's 734.8/2.79. Two earlier flagged single-chunk rounds reached 736.6/740.2 tok/s, but a final flagged check and the unforced defaults are slower, so no narrow win is claimed. All output hashes match. Raw reports are `target/cold2k-matrix/`.
 
 ## Numerical and measurement limitations
 

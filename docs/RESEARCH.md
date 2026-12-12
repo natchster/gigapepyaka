@@ -883,3 +883,11 @@ The campaign establishes real gains without proving the full multipliers. Q4 war
 - Repeated host/runtime outliers limit resolution of small native gains. Future native work needs isolated kernel timing plus clean end-to-end ABBA and command-buffer counts.
 
 PR #4957 was restored after Q4 round means of 62.8/54.3 and 62.6/62.7 control/candidate tok/s and a Q6 second-round regression. The final release retains only exact, repeatable promotions and documents the unmet targets rather than relabeling them as physically impossible.
+
+## 30. Applerum gap campaign: cold lower-bit prefill
+
+The largest remaining short-context gaps are cold Q4/Q6 2K. An initial GDN matrix finds Q4 shifted convolution and Q6 fused preparation gains, but only shifted Q4 survives its independent ABBA rounds. Adding sorted-RHS BM16 offset experts improves Q4 again; the same Q6 combination regresses. Metal output norm adds a final paired Q4 gain, whereas residual fusion, final-row pruning, compiled routing, and their combination all regress.
+
+The resulting cold Q4 bundle is enabled at 1024/2048 tokens. Cold 1K reaches 727.9 tok/s and 1.41 s TTFT, narrowly beating applerum's 719.0/1.42. Cold single-chunk 2K reaches 730.5 tok/s and 2.80 s across four unforced defaults, still behind 734.8/2.79. Earlier flagged rounds above 734.8 are retained but are not presented as a stable win. Q6 cold 2K and its preparation/offset candidates remain open.
+
+This campaign also caught a benchmark-policy trap: an explicit 1024 chunk size splits a 2048 prompt into two chunks, so tokens==2048 policy predicates never execute. Logging the dispatch exposed the mismatch before promotion. Future comparisons must record both total prompt and current chunk and test the automatic single-chunk path separately.

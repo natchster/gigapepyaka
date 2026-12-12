@@ -1331,7 +1331,10 @@ impl GroupedExperts {
             x,
             ids,
             sorted,
-            gather_rhs_enabled(x.shape()[0], warm_prefill),
+            gather_rhs_enabled(x.shape()[0], warm_prefill)
+                || (self.gate_proj.bits == 4
+                    && matches!(x.shape()[0], 1024 | 2048)
+                    && !warm_prefill),
             warm_prefill,
         )
     }
@@ -1347,9 +1350,15 @@ impl GroupedExperts {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
-        let q4_offset_all = self.gate_proj.bits == 4 && (tokens == 512 || q4_offset_all_enabled());
+        let q4_offset_all = self.gate_proj.bits == 4
+            && (tokens == 512
+                || (matches!(tokens, 1024 | 2048) && !warm_prefill)
+                || q4_offset_all_enabled());
         let q6_offset_all = self.gate_proj.bits == 6 && q6_offset_all_enabled();
-        let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens, warm_prefill);
+        let stock_rhs = sorted
+            && gather_rhs
+            && (prefer_stock_rhs(tokens, warm_prefill)
+                || (tokens == 2048 && (q4_offset_all || q6_offset_all)));
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
         let token_indices = Array::arange::<_, u32>(None, tokens, None)?;

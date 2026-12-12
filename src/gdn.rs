@@ -399,6 +399,7 @@ impl GatedDeltaNet {
                     &mixed,
                     &self.weights.conv1d_weight,
                     self.prefill_warm.get(),
+                    self.weights.in_proj_qkvz.bits(),
                 )?
             };
             (conv, history, z)
@@ -633,9 +634,10 @@ fn metal_output_norm_enabled(
     let forced =
         *FORCED.get_or_init(|| std::env::var("GIGA_GDN_OUTNORM").as_deref() == Ok("metal"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_OUTNORM").is_none());
-    forced
+    let enabled = forced
         || (automatic
-            && metal_output_norm_default(tokens, prompt_tokens, warm_prefill, quantization_bits))
+            && metal_output_norm_default(tokens, prompt_tokens, warm_prefill, quantization_bits));
+    enabled
 }
 
 fn metal_output_norm_default(
@@ -652,7 +654,7 @@ fn metal_output_norm_default(
             && matches!(tokens, 128 | 512 | 1024))
         || (!warm_prefill
             && tokens == prompt_tokens
-            && ((quantization_bits == 4 && matches!(tokens, 128 | 512))
+            && ((quantization_bits == 4 && matches!(tokens, 128 | 512 | 1024 | 2048))
                 || (quantization_bits == 6 && tokens == 128)))
 }
 
@@ -661,12 +663,16 @@ fn legacy_convolution_enabled() -> bool {
     *LEGACY.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("legacy"))
 }
 
-fn shifted_convolution_enabled(tokens: usize, warm_prefill: bool) -> bool {
+fn shifted_convolution_enabled(tokens: usize, warm_prefill: bool, quantization_bits: u8) -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static AUTOMATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("shifted"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_CONV").is_none());
-    forced || (automatic && warm_prefill && tokens == 2048)
+    let enabled = forced
+        || (automatic
+            && ((warm_prefill && tokens == 2048)
+                || (!warm_prefill && quantization_bits == 4 && matches!(tokens, 1024 | 2048))));
+    enabled
 }
 
 fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
@@ -725,7 +731,7 @@ fn convolution_chunk(
     mixed: &Array,
     conv1d_weight: &Array,
 ) -> Result<(Array, Array)> {
-    convolution_chunk_with_regime(history, mixed, conv1d_weight, false)
+    convolution_chunk_with_regime(history, mixed, conv1d_weight, false, 8)
 }
 
 fn convolution_chunk_with_regime(
@@ -733,9 +739,10 @@ fn convolution_chunk_with_regime(
     mixed: &Array,
     conv1d_weight: &Array,
     warm_prefill: bool,
+    quantization_bits: u8,
 ) -> Result<(Array, Array)> {
     let tokens = mixed.shape()[0];
-    if shifted_convolution_enabled(tokens as usize, warm_prefill) {
+    if shifted_convolution_enabled(tokens as usize, warm_prefill, quantization_bits) {
         return shifted_convolution_chunk(history, mixed, conv1d_weight);
     }
     let mixed_size = mixed.shape()[1];

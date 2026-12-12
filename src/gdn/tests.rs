@@ -395,10 +395,17 @@ fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
 }
 
 #[test]
-fn shifted_convolution_default_is_warm_single_chunk_2048_only() {
-    assert!(shifted_convolution_enabled(2048, true));
-    for (tokens, warm_prefill) in [(2048, false), (1024, true), (19, false)] {
-        assert!(!shifted_convolution_enabled(tokens, warm_prefill));
+fn shifted_convolution_default_is_warm_or_cold_q4_2048_only() {
+    assert!(shifted_convolution_enabled(2048, true, 8));
+    assert!(shifted_convolution_enabled(1024, false, 4));
+    assert!(shifted_convolution_enabled(2048, false, 4));
+    for (tokens, warm_prefill, bits) in [
+        (2048, false, 6),
+        (2048, false, 8),
+        (1024, true, 4),
+        (19, false, 4),
+    ] {
+        assert!(!shifted_convolution_enabled(tokens, warm_prefill, bits));
     }
 }
 
@@ -513,7 +520,7 @@ fn metal_output_norm_default_covers_lower_bit_warm_single_chunks() {
         }
         for tokens in [128, 512, 1024, 2048] {
             let expected = if bits == 4 {
-                matches!(tokens, 128 | 512)
+                matches!(tokens, 128 | 512 | 1024 | 2048)
             } else {
                 tokens == 128
             };
