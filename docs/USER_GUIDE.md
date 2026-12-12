@@ -4,11 +4,12 @@ This guide is the detailed operating reference. The README contains only the pro
 
 ## Model and license
 
-Gigapepyaka targets **GigaChat4-37B-A4B-MLX** on Apple Silicon, with verified Q4/Q8 support and Q6 support under active validation. Affine checkpoints use 64-element quantization groups. Q4/Q6 execute through stock MLX quantized projections; custom Metal paths that assume Q8 packing are restricted to Q8.
+Gigapepyaka targets **GigaChat4-37B-A4B-MLX** on Apple Silicon, with verified Q4/Q6/Q8 support. Affine checkpoints use 64-element quantization groups. Q4/Q6 execute through stock MLX quantized projections; custom Metal paths that assume Q8 packing are restricted to Q8.
 
 - [Original GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)
 - [Q8 checkpoint used by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8)
 - [Q4 checkpoint supported by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q4)
+- [Official Q6_K GGUF used for the local Q6 conversion](https://huggingface.co/ai-sage/GigaChat4-37B-A4B-GGUF/tree/main/GigaChat4-37B-A4B-Q6_K)
 
 The upstream model uses the *Noncommercial License 1.0*. Individuals and organizations may use it only for noncommercial purposes. Commercial use, including commercially generating outputs, is prohibited. Read the upstream license and the terms distributed with the Q8 checkpoint before using, modifying, or redistributing the model. Engine code and model weights have separate licenses.
 
@@ -57,7 +58,20 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
 target/release/giga inspect --model-dir "$MODEL"
 ```
 
-Inspection validates configuration, index relationships, SafeTensors headers, offsets, tensor shapes/dtypes, and Q8 triplets using retained local memory maps. It reports shard, tensor, and Q8-weight counts without downloading or converting model weights.
+Inspection validates configuration, index relationships, SafeTensors headers, offsets, tensor shapes/dtypes, and affine quantization triplets using retained local memory maps. It reports shard, tensor, and quantized-weight counts without downloading or converting model weights.
+
+### Optional local Q6 conversion
+
+No published MLX Q6 checkpoint was found, so the verified local Q6 package was converted once from the official Q6_K GGUF. The converter requires Python packages `mlx` and `gguf`, uses the Q8 package only as a schema/tokenizer reference, and never downloads anything automatically:
+
+```bash
+python tools/convert_q6_gguf_to_mlx.py \
+  "$HOME/.lmstudio/models/ai-sage/GigaChat4-37B-A4B-GGUF/GigaChat4-37B-A4B-Q6_K/GigaChat4-37B-A4B-Q6_K.gguf" \
+  "$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8" \
+  "$HOME/.lmstudio/models/local/GigaChat4-37B-A4B-MLX-Q6"
+```
+
+The tool validates all 54,898 output tensors and all 1,036 GGUF source tensors, writes 34 shards, and records exact source provenance in `CONVERSION.json`. It is a one-time offline conversion, not part of engine startup.
 
 ## Generate text
 
@@ -300,7 +314,7 @@ The following environment variables select diagnostic fallbacks or experiments; 
 - `GIGA_MOE_ROUTER=compiled`: compile chunk-level sigmoid/top-k/score normalization. Synthetic scores, IDs, and weights match eager bitwise, but long-prompt throughput regresses; this remains an unpromoted diagnostic.
 - `GIGA_GDN_PROJECTION=packed`: concatenate QKVZ and BA Q8 weights/scales/biases at load and use one projection. Row outputs match separate projections bitwise, but 1K/2K regress; this remains an unpromoted diagnostic.
 - `GIGA_MOE_SHARED_ASYNC=on`: schedule the independent shared-expert MLP on a separate GPU stream before routed-expert execution. Synthetic output and real 2048 hashes match, but paired warm ABBA directions reverse and the mapped-convolution combination regresses. This remains an unpromoted diagnostic; leave it unset for normal use.
-- `GIGA_GDN_OUTNORM=metal`: use a custom RMSNorm/sigmoid-gate kernel that reads Z through its actual strides. Focused and real hashes match, with precise FP32 exponential required for parity. It is automatic for cold single-chunk 19-token prefill and for warm single-chunk 2048 as part of the promoted BM24/shifted-convolution combination. Other shapes retain the existing graph unless explicitly forced for diagnostics.
+- `GIGA_GDN_OUTNORM=metal`: use a custom RMSNorm/sigmoid-gate kernel that reads Z through its actual strides. Focused and real hashes match, with precise FP32 exponential required for parity. It is automatic for cold single-chunk 19-token prefill, warm single-chunk 2048 as part of the promoted BM24/shifted-convolution combination, and lower-bit warm single chunks at 128/512/1024 after paired Q4 improvements. Other shapes retain the existing graph unless explicitly forced for diagnostics.
 - `GIGA_GDN_PREWORK=on`: use the experimental one-token GDN pre-work kernel adapted from oMLX. It fuses packed-QKVZ convolution/history, FP32 Q/K normalization and repetition, and V/Z extraction while leaving recurrence/output unchanged. Real-shape output/state and fixed64 hashes match bitwise, but outlier-heavy timing campaigns do not yet justify promotion.
 - `GIGA_MOE_GATE_UP=off`: disable the default warm-generation routed Q8 gate/up/clipped-SwiGLU fusion. The default engages only after a warm prefill and retains stock down/reduction; cold-generation decode uses the entire stock routed path. `fused` explicitly selects the default, while `two-launch` also fuses down/combine and remains a slower diagnostic. `two-launch` also fuses down/combine; it is exact but much slower and diagnostic only.
 - `GIGA_GDN_PREPARE=fused`: force the GigaChat-shaped Metal prefill prologue for repeated FP32 Q/K, FP32 decay, and BF16 beta at other sizes. It is the default for 96–176 and 256–384-token chunks for a single 512-token C=8 prompt, and for warm single-chunk 2048 as part of the validated combinations; use `GIGA_GDN_PREPARE=unfused` to restore separate preparation. It preserves the exact serial recurrence, tested arrays/state, and real hashes and does not change decode. With C=8, the forced mode supplies FP32 log-decay directly and also passes bitwise recurrent tests; its default use is shape-limited by the benchmark evidence.

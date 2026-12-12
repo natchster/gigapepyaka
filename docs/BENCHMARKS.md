@@ -1791,13 +1791,15 @@ Warm rows use one warmup and three samples; cold rows are independent fresh proc
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 474.8 | 715.3 | 750.9 | 748.3 |
-| Warm | Gigapepyaka | Prefill tok/s | 442.7 | 695.5 | 708.8 | **762.5** |
+| Warm | Gigapepyaka | Prefill tok/s | 445.7 | 700.9 | 700.4 | **762.5** |
 | Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
-| Warm | Gigapepyaka | TTFT s | 0.29 | 0.74 | 1.44 | **2.69** |
+| Warm | Gigapepyaka | TTFT s | 0.29 | 0.73 | 1.46 | **2.69** |
 | Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
 | Cold | Gigapepyaka | Prefill tok/s | 404.7 | 655.2 | 700.6 | 456.9 |
 | Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
 | Cold | Gigapepyaka | TTFT s | 0.32 | 0.78 | 1.46 | 4.48 |
+
+Two fresh-process ABBA rounds promote Metal GDN output norm for lower-bit warm single chunks at 128/512/1024. Candidate/control prefill is 445.7/444.0 at 128, 700.9/693.3 at 512, and 700.4/683.7 tok/s at 1024. Every pair improves and hashes remain exact. Router compilation is inconsistent at 1K (728.1/727.9 in round 0 and 710.6/730.1 in round 1) and is not promoted. Raw reports are `target/q4-candidate-matrix/` and `target/q4-abba/`.
 
 | Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
 |---|---|---:|---:|---|
@@ -1809,6 +1811,30 @@ Warm rows use one warmup and three samples; cold rows are independent fresh proc
 Warm peaks are 21.05 GiB for Gigapepyaka and 20.26 GiB for applerum. Every measured sample and warmup is internally repeatable. The engines have different fixed64 hashes despite identical seven-token acceptance IDs; cross-engine comparison therefore records, but does not assume, universal token equivalence.
 
 A lower-precision compiled-MLP experiment preserves those hashes but is not promoted. Candidate/control prefill is 444.5/442.7 at 128, 676.7/695.5 at 512, and 691.5/708.8 tok/s at 1024; fixed64 is effectively neutral at 63.0/63.1 tok/s. The 512 and 1K regressions outweigh the slight 128 gain. Raw reports are `target/q4-mlp-compile/`.
+
+## Q6 conversion and baseline
+
+No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4B-GGUF` Q6_K file at revision `833bd9ec0f37a08bb16f142a915092cc27f8df72` is downloaded once and converted locally with `tools/convert_q6_gguf_to_mlx.py`. The converter checks all 1,036 GGUF tensors and writes all 54,898 expected MLX tensors in 34 shards plus the DFlash draft, using affine 6-bit groups of 64 with BF16 embeddings, routers, norms, and small projections. Source provenance is recorded in `CONVERSION.json`. `giga inspect` validates the package and both engines produce the same seven-token Russian IDs. Raw reports are `target/q6-baseline/`.
+
+| Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
+|---|---|---|---:|---:|---:|---:|
+| Warm | applerum | Prefill tok/s | 447.1 | 681.5 | 678.5 | 661.2 |
+| Warm | Gigapepyaka | Prefill tok/s | 425.7 | 674.0 | 676.8 | **736.8** |
+| Warm | applerum | TTFT s | 0.29 | 0.75 | 1.51 | 3.10 |
+| Warm | Gigapepyaka | TTFT s | 0.30 | 0.76 | **1.51** | **2.78** |
+| Cold | applerum | Prefill tok/s | 209.7 | 482.6 | 579.7 | **673.5** |
+| Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | 324.0 |
+| Cold | applerum | TTFT s | 0.61 | 1.06 | 1.77 | **3.04** |
+| Cold | Gigapepyaka | TTFT s | **0.55** | **1.04** | **1.62** | 6.32 |
+
+| Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
+|---|---|---:|---:|---|
+| Warm | applerum | 52.8 | 48.3 | `168d71cbb9aef656aed8395bbd3e18a82427269b855a81f45526a6d0daef55ae` |
+| Warm | Gigapepyaka | **53.7** | **50.2** | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
+| Cold | applerum | 52.6 | **36.5** | `168d71cbb9aef656aed8395bbd3e18a82427269b855a81f45526a6d0daef55ae` |
+| Cold | Gigapepyaka | **54.1** | 35.3 | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
+
+Warm peaks are 29.80 GiB for Gigapepyaka and 28.89 GiB for applerum. The warm-2K output hash is the established `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. Every measured run is internally repeatable. The 2K cold regression is retained and not replaced by the much faster warm result.
 
 ## Numerical and measurement limitations
 

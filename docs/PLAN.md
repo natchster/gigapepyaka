@@ -120,7 +120,9 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | 2K prefill | 755.2 tok/s warm mean; 755.8 tok/s median; 391.4 tok/s cold | 1011.9 tok/s, Splash Q8 | Preserve the promoted distribution and retain future tails |
 | 2K TTFT / memory | 2.71 s warm mean; 2.71 s median; 5.23 s cold; 40.80 GiB warm peak | 2.02 s, Splash Q8 HTTP | Preserve variability and 2048/2049 hash coverage |
 | Q4 fixed64 | 63.1 warm decode / 59.2 round-trip tok/s | 61.6 / 56.7 tok/s, applerum | Retain the Q4 lead |
-| Q4 prefill | 442.7/695.5/708.8/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | Close short-prefill and cold-2K gaps; retain warm-2K lead |
+| Q4 prefill | 445.7/700.9/700.4/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | Close short-prefill and cold-2K gaps; retain warm-2K lead |
+| Q6 fixed64 | 53.7 warm decode / 50.2 round-trip tok/s | 52.8 / 48.3 tok/s, applerum | Retain the Q6 lead |
+| Q6 prefill | 425.7/674.0/676.8/736.8 tok/s at 128/512/1K/2K | 447.1/681.5/678.5/661.2 tok/s, applerum | Close the 128 gap and retain warm-2K/cold-short leads |
 | 4K prefill / decode | 28.74 s final default TTFT, 142.5 prefill tok/s; 22.9 decode tok/s; 24.9 tok/s over 256 output tokens | 9.80 s TTFT, 417.9 prefill tok/s, 41.6 decode tok/s, applerum | Compressed/latent cache and exact long-context attention work remain necessary |
 | 8K prefill / decode | Completed with repeatable hashes: 110.27 s TTFT, 74.3 prefill tok/s, 18.5 decode tok/s, 42.14 GiB peak | 16.84 s TTFT, 486.6 prefill tok/s, 40.8 decode tok/s, applerum | Preserve bounded completion; parity remains open |
 | Warm-run variability | Current 128/512/1K/2K ranges 0.37–0.41/0.93–1.00/1.73–2.03/2.64–2.85 s; CV is 2.1%/2.1%/4.5%/2.6%; earlier fresh 1K/2K CV was 30.3%/36.2% | — | <=5% CV in two clean rounds |

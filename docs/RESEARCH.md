@@ -797,3 +797,11 @@ The real lesa80 Q4 package validates completely and produces the same seven-toke
 A Q8-only offset-down branch initially escaped the non-Q8 gather guard and failed the real 512 run. The corrected dispatch requires 8-bit weights for every custom whole-expert, paired, ordered-offset, and offset-down branch; lower-bit sorted and unsorted chunks use stock GatherQMM. This is a required correctness fix, not an optimization assumption.
 
 Compiling the complete MLP graph with explicit Q4/Q6 bit widths is not a general answer. It is neutral at 128 and fixed64 but regresses 512 and 1K by about 2–3%, so it is removed. Further Q4 work should target measured cold/warm dispatch differences and memory behavior rather than enabling every existing Q8 optimization by analogy.
+
+## 21. Q6 conversion and lower-bit output-norm promotion
+
+The official Q6_K GGUF is the only located Q6 source; no MLX Q6 checkpoint was published. The local converter maps all 1,036 source tensors into the 54,898-tensor MLX schema, including packed experts, NextN, GDN QKVZ/BA layouts, and split MLA key/value projections. Real inspection caught and fixed the convolution shape before any benchmark. Both engines produce the same seven-token acceptance IDs, but universal fixed64 equivalence is not assumed.
+
+Metal GDN output norm is numerically identical to the original BF16/FP32 graph and benefits Q4 warm prefill in every ABBA pair: 445.7/444.0 at 128, 700.9/693.3 at 512, and 700.4/683.7 tok/s at 1024. It is therefore enabled automatically only for lower-bit warm single chunks at those sizes. Q8 behavior and lower-bit cold behavior remain unchanged. Router compilation has opposing 1K pair directions and is not promoted.
+
+Q6 reaches 736.8 versus 661.2 warm-2K prefill tok/s and 53.7 versus 52.8 fixed64 decode tok/s. Cold 128/512/1K also leads applerum, while cold 2K regresses to 324.0 versus 673.5 tok/s. The repeated cold-2K regression across Q4/Q6 is now the clearest short-prefill target; it must not be hidden by the stronger warm or fixed64 results.

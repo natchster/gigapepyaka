@@ -484,8 +484,8 @@ fn mapped_convolution_default_is_cold_single_chunk_19_or_512_only() {
 
 #[test]
 fn metal_output_norm_default_covers_cold_19_and_warm_single_chunk_2048() {
-    assert!(metal_output_norm_default(19, 19, false));
-    assert!(metal_output_norm_default(2048, 2048, true));
+    assert!(metal_output_norm_default(19, 19, false, 8));
+    assert!(metal_output_norm_default(2048, 2048, true, 8));
     for (tokens, prompt_tokens, warm_prefill) in [
         (19, 19, true),
         (18, 18, false),
@@ -499,8 +499,24 @@ fn metal_output_norm_default_covers_cold_19_and_warm_single_chunk_2048() {
         assert!(!metal_output_norm_default(
             tokens,
             prompt_tokens,
-            warm_prefill
+            warm_prefill,
+            8
         ));
+    }
+}
+
+#[test]
+fn metal_output_norm_default_covers_lower_bit_warm_single_chunks() {
+    for bits in [4, 6] {
+        for tokens in [128, 512, 1024] {
+            assert!(metal_output_norm_default(tokens, tokens, true, bits));
+            assert!(!metal_output_norm_default(tokens, tokens, false, bits));
+        }
+        assert!(!metal_output_norm_default(1024, 2048, true, bits));
+        assert!(!metal_output_norm_default(2048, 1024, true, bits));
+    }
+    for tokens in [128, 512, 1024] {
+        assert!(!metal_output_norm_default(tokens, tokens, true, 8));
     }
 }
 

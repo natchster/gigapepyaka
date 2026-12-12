@@ -558,21 +558,25 @@ impl GatedDeltaNet {
         };
         phase = profile_gdn_phase(detail, "recurrence", &[&recurrent_state, &out], phase)?;
 
-        let gated =
-            if metal_output_norm_enabled(tokens as usize, prompt_tokens, self.prefill_warm.get()) {
-                metal_gated_output_norm(&out, &z, &self.weights.norm_weight, &self.shape)?
-            } else {
-                let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
-                let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
-                let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
-                let z = z
-                    .reshape(&[tokens, self.shape.num_value_heads, self.shape.head_dim])?
-                    .as_dtype(Dtype::Float32)?;
-                (out * 2.0)
-                    .multiply(nn::sigmoid(z)?)?
-                    .as_dtype(Dtype::Bfloat16)?
-                    .reshape(&[tokens, self.shape.value_size()])?
-            };
+        let gated = if metal_output_norm_enabled(
+            tokens as usize,
+            prompt_tokens,
+            self.prefill_warm.get(),
+            self.weights.in_proj_qkvz.bits(),
+        ) {
+            metal_gated_output_norm(&out, &z, &self.weights.norm_weight, &self.shape)?
+        } else {
+            let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
+            let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
+            let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
+            let z = z
+                .reshape(&[tokens, self.shape.num_value_heads, self.shape.head_dim])?
+                .as_dtype(Dtype::Float32)?;
+            (out * 2.0)
+                .multiply(nn::sigmoid(z)?)?
+                .as_dtype(Dtype::Bfloat16)?
+                .reshape(&[tokens, self.shape.value_size()])?
+        };
         phase = profile_gdn_phase(detail, "output_norm", &[&gated], phase)?;
         let output = self.weights.out_proj.forward(&gated)?;
         profile_gdn_phase(detail, "output_projection", &[&output], phase)?;
@@ -618,18 +622,34 @@ fn assert_linear_shape(name: &str, linear: &Linear, outputs: i32, inputs: i32) {
     assert_eq!(actual, [outputs, inputs], "invalid shape for {name}");
 }
 
-fn metal_output_norm_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
+fn metal_output_norm_enabled(
+    tokens: usize,
+    prompt_tokens: usize,
+    warm_prefill: bool,
+    quantization_bits: u8,
+) -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static AUTOMATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced =
         *FORCED.get_or_init(|| std::env::var("GIGA_GDN_OUTNORM").as_deref() == Ok("metal"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_OUTNORM").is_none());
-    forced || (automatic && metal_output_norm_default(tokens, prompt_tokens, warm_prefill))
+    forced
+        || (automatic
+            && metal_output_norm_default(tokens, prompt_tokens, warm_prefill, quantization_bits))
 }
 
-fn metal_output_norm_default(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
+fn metal_output_norm_default(
+    tokens: usize,
+    prompt_tokens: usize,
+    warm_prefill: bool,
+    quantization_bits: u8,
+) -> bool {
     (!warm_prefill && tokens == 19 && prompt_tokens == 19)
         || (warm_prefill && tokens == 2048 && prompt_tokens == 2048)
+        || (warm_prefill
+            && quantization_bits != 8
+            && tokens == prompt_tokens
+            && matches!(tokens, 128 | 512 | 1024))
 }
 
 fn legacy_convolution_enabled() -> bool {
