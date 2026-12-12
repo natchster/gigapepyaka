@@ -566,7 +566,7 @@ fn offset_down_tile_rows() -> i32 {
     })
 }
 
-fn stock_offset_tile_rows(tokens: i32, warm_prefill: bool) -> i32 {
+fn stock_offset_tile_rows(bits: u8, tokens: i32, warm_prefill: bool) -> i32 {
     static OVERRIDE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     let override_rows =
         *OVERRIDE.get_or_init(|| match std::env::var("GIGA_MOE_Q8_OFFSET_BM").as_deref() {
@@ -576,11 +576,13 @@ fn stock_offset_tile_rows(tokens: i32, warm_prefill: bool) -> i32 {
             Ok("32") => Some(32),
             _ => None,
         });
-    override_rows.unwrap_or(if warm_prefill && tokens == 2048 {
-        24
-    } else {
-        16
-    })
+    override_rows.unwrap_or(
+        if warm_prefill && (tokens == 2048 || (bits == 6 && tokens == 512)) {
+            24
+        } else {
+            16
+        },
+    )
 }
 
 fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
@@ -598,7 +600,7 @@ fn q6_offset_all_enabled() -> bool {
 }
 
 fn q6_offset_all_for_shape(tokens: i32, warm_prefill: bool) -> bool {
-    (warm_prefill && tokens == 128) || (!warm_prefill && tokens == 2048)
+    (warm_prefill && matches!(tokens, 128 | 512)) || (!warm_prefill && tokens == 2048)
 }
 
 fn offset_all_enabled() -> bool {
@@ -793,7 +795,8 @@ impl GroupedExperts {
                         || q4_offset_all
                         || q6_offset_all)
                 {
-                    let tile_rows = stock_offset_tile_rows(tokens, warm_prefill);
+                    let tile_rows =
+                        stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
                     (
                         self.gate_proj
                             .gather_offset_down_with_tile_rows(&gathered, &ids, tile_rows)?,
@@ -834,7 +837,7 @@ impl GroupedExperts {
             self.down_proj.gather_offset_down_with_tile_rows(
                 &hidden,
                 &ids,
-                stock_offset_tile_rows(tokens, warm_prefill),
+                stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill),
             )?
         } else if stock_rhs {
             self.down_proj.gather_mlx(&hidden, &ids, None, true)?

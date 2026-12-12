@@ -1029,11 +1029,14 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     }
     assert!(q6_offset_all_for_shape(128, true));
     assert!(!q6_offset_all_for_shape(128, false));
+    assert!(q6_offset_all_for_shape(512, true));
+    assert!(!q6_offset_all_for_shape(512, false));
     assert!(q6_offset_all_for_shape(2048, false));
-    assert!(!q6_offset_all_for_shape(512, true));
-    assert_eq!(stock_offset_tile_rows(2048, true), 24);
+    assert_eq!(stock_offset_tile_rows(8, 2048, true), 24);
+    assert_eq!(stock_offset_tile_rows(6, 512, true), 24);
+    assert_eq!(stock_offset_tile_rows(6, 512, false), 16);
     for (tokens, warm_prefill) in [(2048, false), (1024, true), (2047, true)] {
-        assert_eq!(stock_offset_tile_rows(tokens, warm_prefill), 16);
+        assert_eq!(stock_offset_tile_rows(8, tokens, warm_prefill), 16);
     }
     for rows in [768, 1024, 1535] {
         assert!(offset_down_eligible(rows, 192), "rows={rows}");

@@ -962,3 +962,10 @@ The retained profiling controls are `GIGA_PROFILE_DECODE_SKIP` and `GIGA_PROFILE
 The previously host-sensitive Q6 BM16 offset path reproduces as a clean win on the current tree: two ABBA rounds on each of two seeds all improve, followed by two unforced defaults at 444.1 tok/s and 0.29 s TTFT. BM8 is slower at 432.9 and BM24 at 411.9, so this is a specific BM16/warm-128 result rather than a general offset-tile conclusion. The current evidence supersedes the old reversal only for this exact dispatch cell; warm 512 and cold 2K retain their separate rejections.
 
 The promotion also demonstrates why flagged candidate timings are insufficient. The shape predicate alone left unforced throughput at 425.8 tok/s because gate/up had not entered the offset branch. Adding the corresponding sorted-RHS gate produced the expected 444.1 tok/s. Every future shape promotion should include an unforced dispatch assertion or profile before recording its number.
+
+
+## 40. Q6 warm-512 tile requalification
+
+Quiet-host requalification changes the disposition of warm Q6 512 BM24: both seeds now improve in both ABBA rounds, and final unforced defaults reach 680.8 tok/s / 0.75 s TTFT. This is a 1.0% improvement over the previous 674.0 core row and a displayed TTFT tie with applerum, but not a prefill lead over 681.5. BM24 remains restricted to this exact warm shape; the mixed cold-2K and earlier host-sensitive results are not erased.
+
+The warm-128 offset winner does not benefit from more graph flags. Residual fusion is neutral at 444.3 versus 444.2 tok/s, compiled routing reaches 443.1, and their combination reaches 442.8. No combination is promoted. These results close those neutral combinations and leave the remaining small Q6 warm gaps to genuinely different expert or attention mechanisms.
