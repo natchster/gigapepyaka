@@ -955,3 +955,10 @@ A controlled Q8 4K applerum comparison gives 41.7 decode tok/s on both MLX 0.32.
 Removing expanded decode K/V is not automatically an optimization. The operation can remain lazy when absorbed attention never consumes it, and the retained state/capacity changes reversed across ABBA rounds. A fused ReLU/head-reduction kernel preserved focused indices and real hashes but collapsed on the second seed. A logical-length latent-history correction likewise had a severe retained outlier. All three were removed; the source of the long-context bimodality remains unresolved and must not be attributed to the tested kernel without recurrence.
 
 The retained profiling controls are `GIGA_PROFILE_DECODE_SKIP` and `GIGA_PROFILE_MLA{,_SKIP}`. Applerum's multiply-plus-axis-sum DSA reduction preserves real hashes and improves seed 0, but its seed-1 rounds reverse; it is rejected rather than promoted. Future work should reproduce the slow state with profiling off, then compare DSA and absorbed phases under matched warmup/layer-boundary conditions. A combined exact DSA scoring/attention implementation remains the relevant direction; isolated SDPA, reduction-graph, or backend replacement is not supported by these measurements.
+
+
+## 39. Q6 warm-128 requalification
+
+The previously host-sensitive Q6 BM16 offset path reproduces as a clean win on the current tree: two ABBA rounds on each of two seeds all improve, followed by two unforced defaults at 444.1 tok/s and 0.29 s TTFT. BM8 is slower at 432.9 and BM24 at 411.9, so this is a specific BM16/warm-128 result rather than a general offset-tile conclusion. The current evidence supersedes the old reversal only for this exact dispatch cell; warm 512 and cold 2K retain their separate rejections.
+
+The promotion also demonstrates why flagged candidate timings are insufficient. The shape predicate alone left unforced throughput at 425.8 tok/s because gate/up had not entered the offset branch. Adding the corresponding sorted-RHS gate produced the expected 444.1 tok/s. Every future shape promotion should include an unforced dispatch assertion or profile before recording its number.

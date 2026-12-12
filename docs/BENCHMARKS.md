@@ -1871,9 +1871,9 @@ No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 447.1 | 681.5 | 678.5 | 661.2 |
-| Warm | Gigapepyaka | Prefill tok/s | 425.7 | 674.0 | **695.4** | **736.8** |
+| Warm | Gigapepyaka | Prefill tok/s | 444.1 | 674.0 | **695.4** | **736.8** |
 | Warm | applerum | TTFT s | 0.29 | 0.75 | 1.51 | 3.10 |
-| Warm | Gigapepyaka | TTFT s | 0.30 | 0.76 | **1.47** | **2.78** |
+| Warm | Gigapepyaka | TTFT s | **0.29** | 0.76 | **1.47** | **2.78** |
 | Cold | applerum | Prefill tok/s | 209.7 | 482.6 | 579.7 | **673.5** |
 | Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | 573.4 |
 | Cold | applerum | TTFT s | 0.61 | 1.06 | 1.77 | **3.04** |
@@ -2042,6 +2042,12 @@ New opt-in Rust profiling can skip warmups at token and per-MLA-call granularity
 Three absorbed-path candidates were tested and removed. Skipping expanded decode K/V preserves the golden hash but control/candidate decode means are 36.9/34.5 and 35.0/35.4 tok/s, with no repeatable gain. A fused ReLU/head-reduction Metal kernel passes focused score/index checks and real hashes, but seed-0 wins of 32.0/34.3 and 35.1/35.5 tok/s reverse on seed 1 to 35.4/35.2 and 33.8/19.6 tok/s. A logical-length latent-history correction also preserves the golden hash but reverses from 34.7/35.0 to 34.8/26.0 tok/s, retaining a 17.9 tok/s candidate outlier. None is promoted or exposed as a retained runtime mode; no established long-context numerical behavior changes. Raw reports are `target/absorbed-history-fix/`.
 
 A fourth candidate replaces the FP32 DSA matrix-vector product with applerum's multiply-plus-axis-sum graph. Focused scores/selection and both real Q8 4K seeds retain their hashes. Seed-0 control/candidate means improve from 33.4/33.6 to 36.8/36.8 tok/s, but seed 1 reverses across rounds: 37.3/36.7 and 35.2/36.2 tok/s. The initial failed control-path harness is excluded as a configuration error; clean second-seed reports are separate. The candidate is reverted because cross-seed no-regression fails. Raw reports are `target/dsa-weighted-sum/` and `target/dsa-weighted-sum-seed1/`.
+
+## 0.9.8 Q6 warm-128 offset promotion
+
+A current-tree warm-128 screen measures stock/BM8/BM16/BM24 at 426.2/432.9/444.2/411.9 tok/s. BM16 is therefore the only qualification candidate. Two fresh-process ABBA rounds improve every seed-0 pair: control/candidate means are 425.8/444.4 and 425.9/444.0 tok/s. Seed 1 also improves both rounds: 421.3/441.9 and 421.6/441.4 tok/s. All warmups and samples retain `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61` on seed 0 and `835fffb424ecd8ce58b25232dd5a9957ba754c6ed92ad0e48261ba95466cd059` on seed 1. The earlier host-sensitive BM16 reversal did not reproduce in this campaign; it remains historical evidence rather than a permanent rejection of the current tree.
+
+The production gate requires both the shape predicate and sorted-RHS dispatch. An initial unforced run with only the predicate remained at 425.8 tok/s and exposed the missed gate; it was not reported as a promotion. After routing warm Q6 128 through the offset branch, two final unforced processes pool to **444.1 tok/s / 0.29 s TTFT**, with a 443.6–444.7 tok/s range. Cold and all other Q6 shapes retain their previous paths. Raw reports are `target/q6-warm128-tiles-b6e0fb7/`.
 
 ## Numerical and measurement limitations
 

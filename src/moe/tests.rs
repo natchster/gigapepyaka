@@ -1027,6 +1027,10 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
             "tokens={tokens}"
         );
     }
+    assert!(q6_offset_all_for_shape(128, true));
+    assert!(!q6_offset_all_for_shape(128, false));
+    assert!(q6_offset_all_for_shape(2048, false));
+    assert!(!q6_offset_all_for_shape(512, true));
     assert_eq!(stock_offset_tile_rows(2048, true), 24);
     for (tokens, warm_prefill) in [(2048, false), (1024, true), (2047, true)] {
         assert_eq!(stock_offset_tile_rows(tokens, warm_prefill), 16);

@@ -597,6 +597,10 @@ fn q6_offset_all_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q6_OFFSETS").as_deref() == Ok("all"))
 }
 
+fn q6_offset_all_for_shape(tokens: i32, warm_prefill: bool) -> bool {
+    (warm_prefill && tokens == 128) || (!warm_prefill && tokens == 2048)
+}
+
 fn offset_all_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("all"))
@@ -745,12 +749,14 @@ impl GroupedExperts {
                 || (tokens == 2048 && !warm_prefill)
                 || q4_offset_all_enabled());
         let q6_offset_all = self.gate_proj.bits == 6
-            && ((tokens == 2048 && !warm_prefill) || q6_offset_all_enabled());
+            && (q6_offset_all_for_shape(tokens, warm_prefill) || q6_offset_all_enabled());
         let q6_cold_rhs = self.gate_proj.bits == 6 && tokens == 2048 && !warm_prefill;
+        let q6_warm_rhs = self.gate_proj.bits == 6 && tokens == 128 && warm_prefill;
         let stock_rhs = sorted
             && gather_rhs
             && (prefer_stock_rhs(tokens, warm_prefill)
                 || q6_cold_rhs
+                || q6_warm_rhs
                 || (tokens == 2048 && (q4_offset_all || q6_offset_all)));
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
