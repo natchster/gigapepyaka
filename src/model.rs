@@ -500,14 +500,17 @@ mod tests {
 
         let error = ModelPackage::load(temp.path()).unwrap_err();
 
-        assert!(matches!(
-            error,
-            ModelPackageError::QuantizationTensorMismatch {
-                expected: 4,
-                actual: 8,
-                ..
-            }
-        ), "{error:?}");
+        assert!(
+            matches!(
+                error,
+                ModelPackageError::QuantizationTensorMismatch {
+                    expected: 4,
+                    actual: 8,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]
