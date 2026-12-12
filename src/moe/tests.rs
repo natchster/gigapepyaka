@@ -498,7 +498,7 @@ fn moe_output_matches_cpu_reference_for_routed_and_shared_combine() {
 
 fn assert_offset_down_matches_mlx(linear: &GroupedLinear, ids: &[u32]) {
     let rows = ids.len() as i32;
-    let inputs = linear.weight.shape()[2] * 4;
+    let inputs = linear.weight.shape()[2] * 32 / i32::from(linear.bits);
     let values = (0..rows as usize * inputs as usize)
         .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
         .collect::<Vec<_>>();
@@ -657,10 +657,12 @@ fn expert_offset_down_matches_stock_bitwise_at_gigachat_shape() {
         .flat_map(|(expert, &count)| std::iter::repeat_n(expert as u32, count as usize))
         .collect::<Vec<_>>();
     assert_eq!(ids.len(), 1024);
-    let linear = grouped_q8_linear(192, 2560, 768);
-    assert_offset_down_matches_mlx(&linear, &ids);
-    let gate_up = grouped_q8_linear(192, 768, 2560);
-    assert_offset_down_matches_mlx(&gate_up, &ids);
+    for bits in [4, 8] {
+        let linear = grouped_affine_linear_with_seed(192, 2560, 768, bits, 0);
+        assert_offset_down_matches_mlx(&linear, &ids);
+        let gate_up = grouped_affine_linear_with_seed(192, 768, 2560, bits, 0);
+        assert_offset_down_matches_mlx(&gate_up, &ids);
+    }
 }
 
 #[test]

@@ -1812,7 +1812,7 @@ Exact per-head batched DSA preserves the Q8 4K hash but regresses TTFT to 16.49 
 
 Q6 16K reaches **36.99 s TTFT**, slightly ahead of applerum's **37.35 s**, with 29.7 decode tok/s and the same output hash. Q4 16K reaches **49.9 decode tok/s**, ahead of applerum's **44.3 tok/s**, with the same output hash; its TTFT is 42.75 s versus 37.84 s. These are workload-specific wins, not blanket long-context parity. Raw reports are `wired48-q{4,6,8}-16384.json`, `wired56-q8-16384.json`, and `applerum-q4-16384.json`.
 
-Q4/Q6 custom packed-tile and unsorted probes were rejected before promotion. The Q4 tile changed outputs and regressed prefill, unsorted dispatch collapsed throughput, and packed gate/up reduced fixed64 decode. Q4 retains stock lower-bit GatherQMM; Q6 now also uses the qualified native-arithmetic M=1 gate/up path documented below. Both retain the qualified output-norm and wired-memory paths.
+Q4/Q6 custom packed-tile and unsorted probes were rejected before promotion. The Q4 tile changed outputs and regressed prefill, unsorted dispatch collapsed throughput, and packed gate/up reduced fixed64 decode. Q4 decode retains stock lower-bit gather-QMV and its 128-token prefill uses the qualified offset path below; Q6 now also uses the qualified native-arithmetic M=1 gate/up path documented below. Both retain the qualified output-norm and wired-memory paths.
 
 An earlier FP32 masked-attention attempt reached 55.01 s at Q6 4K and changed the hash, so it was removed. Correcting RoPE scaling to multiply Q before the BF16 matmul was essential: it increased applerum agreement from 9 to 32 initial output IDs. Absorbed latent decode then raised Q6 decode from 28.1 to 44.1 tok/s. The remaining Q6 output difference is documented rather than hidden.
 
@@ -1825,15 +1825,19 @@ Warm rows use one warmup and three samples; cold rows are independent fresh proc
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 474.8 | 715.3 | 750.9 | 748.3 |
-| Warm | Gigapepyaka | Prefill tok/s | 445.7 | 700.9 | 700.4 | **762.5** |
+| Warm | Gigapepyaka | Prefill tok/s | **504.3** | 700.9 | 700.4 | **762.5** |
 | Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
-| Warm | Gigapepyaka | TTFT s | 0.29 | 0.73 | 1.46 | **2.69** |
+| Warm | Gigapepyaka | TTFT s | **0.25** | 0.73 | 1.46 | **2.69** |
 | Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
-| Cold | Gigapepyaka | Prefill tok/s | 404.7 | 655.2 | 700.6 | 456.9 |
+| Cold | Gigapepyaka | Prefill tok/s | **456.0** | 655.2 | 700.6 | 456.9 |
 | Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
-| Cold | Gigapepyaka | TTFT s | 0.32 | 0.78 | 1.46 | 4.48 |
+| Cold | Gigapepyaka | TTFT s | **0.28** | 0.78 | 1.46 | 4.48 |
 
 Two fresh-process ABBA rounds promote Metal GDN output norm for lower-bit warm single chunks at 128/512/1024. Candidate/control prefill is 445.7/444.0 at 128, 700.9/693.3 at 512, and 700.4/683.7 tok/s at 1024. Every pair improves and hashes remain exact. Router compilation is inconsistent at 1K (728.1/727.9 in round 0 and 710.6/730.1 in round 1) and is not promoted. Raw reports are `target/q4-candidate-matrix/` and `target/q4-abba/`.
+
+Q4 128-token prefill now uses the expert-offset BM16 scheduler for gate/up and down. Its packed row stride and high-nibble `scale / 16` expression follow MLX's BF16 tile dequantizer; the existing simdgroup matrix arithmetic is unchanged. Focused tests match stock GatherQMM bitwise at gate/up `(E=192,N=768,K=2560)` and down `(192,2560,768)`, across BM=8/16/24/32 and the measured 1,024-route histogram. Q8 retains its existing bitwise results. The default is scoped to exactly 1,024 sorted slots; other Q4 shapes retain their prior paths.
+
+The first warm ABBA round gives control/candidate means of **424.1/491.7 tok/s**. Its closing processes slow within-run, so they are retained rather than used for the core row. The independent seven-warmup round is clean: control/candidate means are **444.1/504.3 tok/s**, with TTFT **0.29/0.25 s**, candidate range 501.1–506.5 tok/s, and improvement in every pair. Cold fresh-process ABBA gives **410.4/456.0 tok/s** and **0.31/0.28 s** TTFT. Seed-1 warm ABBA gives **441.7/502.0 tok/s**. Every warmup and sample retains `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61`; the clean second-round candidate mean supplies the README row. Raw reports are `target/q4-offset-m1/`.
 
 | Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
 |---|---|---:|---:|---|

@@ -166,6 +166,15 @@ impl GroupedLinear {
         lhs_indices: Option<&Array>,
         sorted: bool,
     ) -> Result<Array> {
+        if self.bits == 4
+            && ids.shape()[0] == 128 * EXPERTS_PER_TOKEN as i32
+            && sorted
+            && lhs_indices.is_none()
+            && offset_down_enabled(ids.shape()[0])
+            && offset_down_eligible(ids.shape()[0], self.weight.shape()[0])
+        {
+            return self.gather_offset_down(x, ids);
+        }
         if self.bits != 8 {
             return self.gather_mlx(x, ids, lhs_indices, sorted);
         }
@@ -209,7 +218,7 @@ impl GroupedLinear {
             || x.dtype() != Dtype::Bfloat16
             || ids.ndim() != 1
             || ids.dtype() != Dtype::Uint32
-            || self.weight.shape() != [experts, outputs, inputs / 4]
+            || self.weight.shape() != [experts, outputs, inputs * i32::from(self.bits) / 32]
             || self.scales.shape() != [experts, outputs, inputs / 64]
             || self.biases.shape() != self.scales.shape()
             || self.scales.dtype() != Dtype::Bfloat16
@@ -219,7 +228,7 @@ impl GroupedLinear {
             || outputs % 32 != 0
         {
             return Err(Exception::custom(
-                "expert-offset down requires sorted BF16 rows and aligned affine Q8 shapes",
+                "expert-offset down requires sorted BF16 rows and aligned affine shapes",
             ));
         }
         let offsets = expert_offsets(ids, experts)?;
@@ -253,6 +262,7 @@ impl GroupedLinear {
                 fast::MetalKernelApplyOptions {
                     template_args: vec![
                         ("BM".into(), TemplateArg::Int(tile_rows)),
+                        ("BITS".into(), TemplateArg::Int(i32::from(self.bits))),
                         ("K".into(), TemplateArg::Int(inputs)),
                         ("N".into(), TemplateArg::Int(outputs)),
                         ("M".into(), TemplateArg::Int(rows)),

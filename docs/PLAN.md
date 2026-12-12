@@ -120,7 +120,7 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | 2K prefill | 755.2 tok/s warm mean; 755.8 tok/s median; 391.4 tok/s cold | 1011.9 tok/s, Splash Q8 | Preserve the promoted distribution and retain future tails |
 | 2K TTFT / memory | 2.71 s warm mean; 2.71 s median; 5.23 s cold; 40.80 GiB warm peak | 2.02 s, Splash Q8 HTTP | Preserve variability and 2048/2049 hash coverage |
 | Q4 fixed64 | 63.1 warm decode / 59.2 round-trip tok/s | 61.6 / 56.7 tok/s, applerum | Retain the Q4 lead |
-| Q4 prefill | 445.7/700.9/700.4/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | Close short-prefill and cold-2K gaps; retain warm-2K lead |
+| Q4 prefill | 504.3/700.9/700.4/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | Close 512/1K and cold-2K gaps; retain 128/warm-2K leads |
 | Q6 fixed64 | 55.1 warm decode / 51.3 round-trip tok/s | 52.8 / 48.3 tok/s, applerum | Retain the Q6 lead and recheck tails |
 | Q6 prefill | 425.7/674.0/676.8/736.8 tok/s at 128/512/1K/2K | 447.1/681.5/678.5/661.2 tok/s, applerum | Close the 128 gap and retain warm-2K/cold-short leads |
 | 4K prefill / decode | Default 28.74 s / 22.9 tok/s; opt-in graph 7.31 s / 37.1 tok/s | 9.80 s / 41.6 tok/s, applerum | Q8 opt-in graph leads TTFT with exact hash; absorbed-decode gap remains |

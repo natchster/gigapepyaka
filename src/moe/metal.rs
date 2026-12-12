@@ -61,7 +61,7 @@ const int w_row = tid / 2;
 const int w_pack = (tid % 2) * 4;
 device const bfloat* x_tile = x + size_t(y_row + x_row) * K + x_col;
 device const uint8_t* w_tile = (device const uint8_t*)w +
-    (size_t(group) * N + n0 + w_row) * K + w_pack * 4;
+    (size_t(group) * N + n0 + w_row) * (K * BITS / 8) + w_pack * BITS / 2;
 device const bfloat* scale_tile = scales + (size_t(group) * N + n0 + w_row) * (K / 64);
 device const bfloat* bias_tile = biases + (size_t(group) * N + n0 + w_row) * (K / 64);
 threadgroup bfloat* x_dst = Xs + x_row * LDS + x_col;
@@ -94,7 +94,15 @@ for (int k0 = 0; k0 < K; k0 += BK) {
     float bias = float(bias_tile[(k0 / 64)]);
 #pragma clang loop unroll(full)
     for (int i = 0; i < 16; ++i) {
-        w_dst[i] = bfloat(scale * w_tile[k0 + i] + bias);
+        const int k = k0 + i;
+        if (BITS == 4) {
+            const uint8_t packed = w_tile[k / 2];
+            w_dst[i] = (k % 2) == 0
+                ? bfloat(scale * (packed & 0x0f) + bias)
+                : bfloat((scale / 16.0f) * (packed & 0xf0) + bias);
+        } else {
+            w_dst[i] = bfloat(scale * w_tile[k] + bias);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const threadgroup bfloat* a_base = Xs + fm * LDS + fn;
