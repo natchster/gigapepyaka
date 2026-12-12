@@ -871,3 +871,15 @@ The oMLX-style two-launch Q6 experiment adds exact down/combine to the already p
 Forcing the existing bitwise Metal GDN output norm on cold lower-bit prefill exposes a useful but narrow regime. Q4 128/512 and Q6 128 improve every pair in two fresh-process campaigns and are now automatic. Q4 1K regresses on second-round mean; Q6 1K has severe tails and opposing paired directions; 2K does not improve. Q6 512 also reverses direction. These exclusions are deliberate and the established README numbers are unchanged because the fresh pooled rates do not exceed them.
 
 The next higher-upside Q4 candidate is MLX-LM's `switch_glu_batch.py` at `4ce871854c0b4ccfadbb43b69eec811d253aecfa`. Its small-tile gate/up kernel uses one/two-slot GEMV and 3–8-slot simdgroup matrices, shares packed-weight decoding, and fuses the activation; down has a separate lanes-per-row heuristic. The reference's O(n²) tile map and ordinary SiLU are not adopted as defaults. The local port uses existing route organization, preserves clipped SwiGLU and route reduction, and passes the real 128 fixed64 hash. Two warm rounds plus final defaults reach 569.4 tok/s, and two cold rounds pool to 503.4 tok/s, so it is now the Q4 128 default. At 512 it regresses and changes fixed64, which independently rejects promotion there. The external 8–20% M4 Pro result transferred approximately 12.9% over the prior 128 core row, but does not establish the requested 50%.
+
+## 29. Final 0.9.0 assessment
+
+The campaign establishes real gains without proving the full multipliers. Q4 warm/cold 128 improves 12.9%/10.4%; warm/cold 512 improves 5.8%/7.1%. Q4 1K/2K and decode remain below +50%, and Q6 has no established core-row gain toward +30%. No fundamental limitation for every workload was found: the byte roofline permits the decode targets and cold 2K has measured external headroom. The blockers are currently implementation-specific.
+
+- Q4 custom QMV fusion changes real outputs; the native final-block fix and PR #4957 accounting have opposing ABBA rounds under host tails.
+- Q6 offset paths reverse across rounds, and exact two-launch down/combine regresses to 42.8 tok/s from 55.1.
+- Existing stock dense/QMM and grouped tiles leave compute/occupancy inefficiency, but the rejected variants do not prove a hardware ceiling.
+- Splash's packed double-buffered representation remains a substantial future implementation, with BF16 rounding and reduction-order requalification required. It is not a guaranteed or quick remedy.
+- Repeated host/runtime outliers limit resolution of small native gains. Future native work needs isolated kernel timing plus clean end-to-end ABBA and command-buffer counts.
+
+PR #4957 was restored after Q4 round means of 62.8/54.3 and 62.6/62.7 control/candidate tok/s and a Q6 second-round regression. The final release retains only exact, repeatable promotions and documents the unmet targets rather than relabeling them as physically impossible.

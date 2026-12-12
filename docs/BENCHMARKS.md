@@ -1940,6 +1940,14 @@ Two warm ABBA rounds improve every 128 pair, pooling to **506.3 control / 569.6 
 
 At 512 the same kernel regresses from 748.7 to 731.0 tok/s and changes fixed64 from `c1bec16fccaa204da3ec460ce2a993c664fd98a4d1b2ee932686b77389902aff` to `f000ea5e12aa8346e86cd22f09137b55323eadde3b3dc615011699a81d844db6` at output token 6. It remains excluded from defaults; `GIGA_MOE_Q4_BATCH=on` retains it only as a diagnostic. The exact offset path remains the 512 default.
 
+## 0.9.0 target audit and command-accounting rejection
+
+The final Q4 core gains over the pre-campaign rows are 504.3→569.4 warm 128 (+12.9%), 456.0→503.4 cold 128 (+10.4%), 700.9→741.3 warm 512 (+5.8%), and 655.2→701.4 cold 512 (+7.1%). Q4 1K/2K and fixed64 do not meet +50%; Q6 does not meet +30% in any established core row. These are target misses, not evidence of a fundamental hardware ceiling.
+
+The last runtime experiment backported MLX PR #4957's output/temporary allocation accounting onto the pinned native backend. It preserves Q4/Q6 fixed64 hashes and initial screens reach 63.3/54.7 decode tok/s. Saved-binary ABBA rejects it: Q4 rounds are 62.8/54.3 and 62.6/62.7 control/candidate tok/s, while Q6 rounds are 55.0/55.0 and 54.5/52.7. The severe Q4 first-round regression and Q6 second-round regression prevent promotion. The generated native changes were reverted and stock MLX rebuilt. Raw reports are `target/pr4957-results/`.
+
+The strongest remaining engineering direction is a new numerically qualified packed/MMA schedule, potentially informed by Splash's staged representation. Existing lower-bit QMV fusion, offset, two-launch, native-loop, and command-accounting experiments do not supply the requested multipliers. Host/runtime outliers must be controlled before attributing any residual gap to hardware.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
