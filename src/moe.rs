@@ -1076,6 +1076,11 @@ fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
     offset_down_enabled(rows) || (warm_prefill && rows == 4096)
 }
 
+fn q4_offset_all_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q4_OFFSETS").as_deref() == Ok("all"))
+}
+
 fn offset_all_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("all"))
@@ -1323,6 +1328,7 @@ impl GroupedExperts {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
+        let q4_offset_all = self.gate_proj.bits == 4 && q4_offset_all_enabled();
         let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens, warm_prefill);
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
@@ -1392,28 +1398,30 @@ impl GroupedExperts {
                     }
                     None if gather_rhs && sorted => {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
-                        let (gate, up) =
-                            if q8 && stock_rhs && stock_offset_all_enabled(tokens, warm_prefill) {
-                                let tile_rows = stock_offset_tile_rows(tokens, warm_prefill);
-                                (
-                                    self.gate_proj.gather_offset_down_with_tile_rows(
-                                        &gathered, &ids, tile_rows,
-                                    )?,
-                                    self.up_proj.gather_offset_down_with_tile_rows(
-                                        &gathered, &ids, tile_rows,
-                                    )?,
-                                )
-                            } else if stock_rhs {
-                                (
-                                    self.gate_proj.gather_mlx(&gathered, &ids, None, true)?,
-                                    self.up_proj.gather_mlx(&gathered, &ids, None, true)?,
-                                )
-                            } else {
-                                (
-                                    self.gate_proj.gather(&gathered, &ids, None, true)?,
-                                    self.up_proj.gather(&gathered, &ids, None, true)?,
-                                )
-                            };
+                        let (gate, up) = if stock_rhs
+                            && ((q8 && stock_offset_all_enabled(tokens, warm_prefill))
+                                || q4_offset_all)
+                        {
+                            let tile_rows = stock_offset_tile_rows(tokens, warm_prefill);
+                            (
+                                self.gate_proj.gather_offset_down_with_tile_rows(
+                                    &gathered, &ids, tile_rows,
+                                )?,
+                                self.up_proj.gather_offset_down_with_tile_rows(
+                                    &gathered, &ids, tile_rows,
+                                )?,
+                            )
+                        } else if stock_rhs {
+                            (
+                                self.gate_proj.gather_mlx(&gathered, &ids, None, true)?,
+                                self.up_proj.gather_mlx(&gathered, &ids, None, true)?,
+                            )
+                        } else {
+                            (
+                                self.gate_proj.gather(&gathered, &ids, None, true)?,
+                                self.up_proj.gather(&gathered, &ids, None, true)?,
+                            )
+                        };
                         (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?)
                     }
                     None => (
@@ -1429,10 +1437,11 @@ impl GroupedExperts {
             }
         };
         let hidden = hidden.reshape(&[slots, 1, -1])?;
-        let output = if q8
-            && stock_rhs
-            && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
-                || stock_offset_all_enabled(tokens, warm_prefill))
+        let output = if stock_rhs
+            && ((q8
+                && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
+                    || stock_offset_all_enabled(tokens, warm_prefill)))
+                || q4_offset_all)
         {
             self.down_proj.gather_offset_down_with_tile_rows(
                 &hidden,

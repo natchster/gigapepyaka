@@ -1888,6 +1888,21 @@ Warm-generation Q6 decode now fuses gate/up and clipped SwiGLU in one Metal laun
 
 Two fresh-process ABBA rounds retain the Q6 fixed64 hash in every warmup and sample. The clean first round gives control/candidate means of **53.5/55.1 decode tok/s** and **50.0/51.3 round-trip output tok/s**, with candidate ranges of 54.7–55.4 and 51.1–51.6 tok/s; every process pair improves. These clean candidate means supply the core row. The independent second round also improves every pair but has severe tails in both arms: control/candidate means are 39.3/51.2 decode and 37.3/47.9 round-trip tok/s, with ranges of 19.9–52.6/38.4–54.5 and 19.5–49.2/36.6–50.8 tok/s. Those depressed controls do not replace the established core distribution. Memory pressure was 93% free and `pmset` reported no thermal or performance warning after the campaign; the cause remains unresolved. Raw reports are `target/q6-lowbit-m1/`.
 
+## 0.8.6 lower-bit research baseline
+
+A fresh 0.8.5 campaign on the reference M4 Pro/64 GB used seed-zero prompts, five warmups/five samples for warm prefill, fresh no-warmup processes for cold prefill, and the standard Russian fixed64 fixture. All warmups/samples retained one hash per cell. Host throughput is below several established core rows, so these are paired experiment controls rather than replacements for the README distribution. Raw reports are `target/v086-baseline/`.
+
+| Model | Regime | 128 prefill | 512 prefill | 1024 prefill | 2048 prefill | Decode | Round trip |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Q4 | Warm | 494.2 | 649.2 | 623.2 | 631.9 | 55.4 | 52.4 |
+| Q4 | Cold | 418.0 | 602.6 | 636.4 | 638.6 | 60.9 | 55.2 |
+| Q6 | Warm | 388.9 | 570.2 | 670.1 | 574.1 | 53.5 | 49.9 |
+| Q6 | Cold | 97.7 | 384.1 | 547.7 | 567.5 | 51.9 | 31.9 |
+
+The opt-in `GIGA_MOE_Q4_OFFSETS=all` screen preserves every hash and gives 690.8→732.8 tok/s at warm 512, 645.4→639.5 at 1K, and 563.6→584.6 at 2K. BM24/32 regress at 512 and provide no convincing 1K/2K improvement over BM16, so only BM16 remains a qualification candidate. Reports are `target/q4-offset-all/`.
+
+Forcing stock sorted-RHS gate/up on cold 2K is exact but neutral. Q4 control/candidate process means are 685.7/688.5 and 673.1/665.5 tok/s; Q6 pairs are 554.8/557.9 and 564.0/558.3 tok/s. The candidate was removed rather than promoted as a layout remedy. Reports are `target/lower-cold-rhs/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
