@@ -1983,6 +1983,18 @@ A warm-1K screen tests fused prepare, residual fusion, compiled routing, and the
 
 The current Q6 16K wired graph produces applerum's exact hash but reaches **52.60 s TTFT / 26.0 decode tok/s**, versus applerum's **39.90/43.0**. The historical 36.99/37.35 TTFT win did not reproduce. Temporary synchronized decode instrumentation attributes about 2–3 ms per MLA layer to DSA selection and a similar amount to absorbed attention. Both require optimization; the instrumentation was removed. Raw evidence is `target/long-current/`.
 
+## 0.9.4 stopping audit
+
+The goal permits 0.9.5 only when every applerum comparison is better. That condition is not met. This release therefore stops at 0.9.4 with the remaining work explicit rather than hiding cells behind aggregate wins.
+
+Remaining losing or unresolved comparisons include:
+
+- Q4: warm 1K prefill/TTFT, cold 2K prefill/TTFT, and 16K TTFT (42.75 s versus 37.84 s in the documented wired run).
+- Q6: warm 128/512 and the narrow warm 1K prefill differences, cold 2K, 4K/8K opt-in TTFT and decode, and current 16K TTFT/decode (52.60 s / 26.0 tok/s versus 39.90/43.0). The historical 16K TTFT win did not reproduce.
+- Q8: 4K decode (37.1 versus 41.6 tok/s), 8K decode (32.1 versus 40.8), 8K TTFT stability, and 16K TTFT/decode (40.67 s / 18.5 tok/s versus 37.92/39.9).
+
+Cold Q6 fixed64 now wins its fresh matched comparison, and Q4 cold 1K plus Q4/Q6 long-prefill improvements remain real. Those gains do not satisfy universal parity. Future work needs new exact fused DSA/absorbed-attention and lower-bit warm-prefill schedules; the tested flags and native/runtime patches are insufficient.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

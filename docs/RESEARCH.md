@@ -907,3 +907,9 @@ Q6 cold fixed64 is the first closed cell in this phase: two matched rounds pool 
 The remaining prefill cells still trail after a measured-only current-host audit. Q4 warm 1K is 694.1 versus 711.0 tok/s; Q4 chunked cold 2K is 685.5 versus 719.7; Q6 warm 128/512/1K are 415.1/645.6/679.6 versus 439.1/662.3/680.7; Q6 chunked cold 2K is 614.1 versus 668.2. Fused Q4 preparation has one negative and one positive ABBA round, and all Q6 warm-1K candidates regress. None is promoted.
 
 Current Q6 16K output matches applerum, but Gigapepyaka reaches 52.60 s TTFT and 26.0 decode tok/s versus 39.90/43.0. Temporary per-MLA synchronization assigns approximately 2–3 ms to DSA selection and 2–3 ms to absorbed attention per layer. Both matter; there is no single dominant MoE-only remedy. The next viable long-context step is a custom exact fused DSA or absorbed-attention schedule with per-operation parity, not another short-prefill policy flag.
+
+## 33. 0.9.4 stop condition
+
+The campaign does not reach universal applerum parity. The largest gaps were attacked first: cold lower-bit 2K dispatch, Q4/Q6 small-batch experts, cold runtime policies, native QMV and command accounting, and long-context selection/attention. Q4 cold 1K and Q6 cold round trip now win, and Q4/Q6 cold 2K improved substantially, but other warm and long-context cells remain behind.
+
+Per the explicit stopping rule, this is 0.9.4 rather than 0.9.5. Remaining Q4 warm-1K/cold-2K/16K, Q6 warm/cold-2K and long-context, and Q8 long-decode/16K cells are listed in `docs/BENCHMARKS.md`. No hardware impossibility is asserted; the present implementations and tested candidates have not closed them. Future work should start with exact fused DSA/absorbed-attention kernels and a packed lower-bit MMA schedule, backed by quiet current-host matched measurements.
