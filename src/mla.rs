@@ -166,6 +166,11 @@ impl AttentionBackend {
     }
 }
 
+fn applerum_prefill_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MLA_GRAPH").as_deref() == Ok("applerum"))
+}
+
 /// Per-layer, per-sequence history with logical lengths independent of capacity.
 
 #[derive(Debug, Clone)]
@@ -177,6 +182,8 @@ pub struct MlaState {
     pub last_selected_indices: Option<Array>,
     history_len: i32,
     capacity_enabled: bool,
+    latent: Option<Array>,
+    rope: Option<Array>,
 }
 
 impl MlaState {
@@ -193,6 +200,8 @@ impl MlaState {
             last_selected_indices: None,
             history_len: 0,
             capacity_enabled: false,
+            latent: None,
+            rope: None,
         })
     }
 
@@ -270,6 +279,38 @@ impl MlaState {
         }
     }
 
+    fn append_latent_history(&mut self, latent: Array, rope: Array) -> Result<()> {
+        let previous_len = self.latent.as_ref().map_or(0, |array| array.shape()[0]);
+        let new_len = previous_len + latent.shape()[0];
+        let capacity =
+            (new_len + HISTORY_CAPACITY_STEP - 1) / HISTORY_CAPACITY_STEP * HISTORY_CAPACITY_STEP;
+        let grow = |array: &Array| -> Result<Array> {
+            if array.shape()[0] >= new_len {
+                Ok(array.clone())
+            } else {
+                pad_history(array, capacity)
+            }
+        };
+        self.latent = Some(grow(&match self.latent.take() {
+            Some(current) => ops::concatenate(&[&current, &latent], 0)?,
+            None => latent,
+        })?);
+        self.rope = Some(grow(&match self.rope.take() {
+            Some(current) => ops::concatenate(&[&current, &rope], 0)?,
+            None => rope,
+        })?);
+        Ok(())
+    }
+
+    fn latent_history(&self) -> Result<(Array, Array)> {
+        let Some(latent) = &self.latent else {
+            return Err(Exception::custom("absorbed MLA latent history is empty"));
+        };
+        let rope = self.rope.as_ref().expect("latent RoPE history");
+        let len = self.len();
+        Ok((latent.try_index(0..len)?, rope.try_index(0..len)?))
+    }
+
     fn validate(&self, config: &MlaConfig) -> Result<()> {
         let capacity = self.keys.shape()[0];
         if self.len() > capacity
@@ -295,7 +336,13 @@ impl MlaState {
             "state.index_keys",
             &self.index_keys,
             &[capacity, config.index_head_dim],
-        )
+        )?;
+        if applerum_prefill_enabled() && self.len() > 0 {
+            let (latent, rope) = self.latent_history()?;
+            validate_array("state.latent", &latent, &[self.len(), config.kv_lora_rank])?;
+            validate_array("state.rope", &rope, &[self.len(), config.qk_rope_head_dim])?;
+        }
+        Ok(())
     }
 }
 
@@ -367,6 +414,20 @@ impl SplitKvProjection {
             .swap_axes(0, 1)?;
         Ok((k, v))
     }
+
+    fn embed_query(&self, q_nope: &Array) -> Result<Array> {
+        q_nope
+            .expand_dims(1)?
+            .matmul(self.embed_q.swap_axes(-1, -2)?)?
+            .reshape(&[self.embed_q.shape()[0], self.embed_q.shape()[1]])
+    }
+
+    fn unembed_output(&self, attended: &Array) -> Result<Array> {
+        attended
+            .expand_dims(1)?
+            .matmul(self.unembed_out.swap_axes(-1, -2)?)?
+            .reshape(&[self.unembed_out.shape()[0], self.unembed_out.shape()[1]])
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -381,7 +442,9 @@ pub struct Mla {
 impl Mla {
     pub fn new(config: MlaConfig, weights: MlaWeights) -> Result<Self> {
         weights.validate(&config)?;
-        let split_kv_prefill = if std::env::var("GIGA_MLA_KV_B").as_deref() == Ok("bf16") {
+        let split_kv_prefill = if applerum_prefill_enabled()
+            || std::env::var("GIGA_MLA_KV_B").as_deref() == Ok("bf16")
+        {
             Some(SplitKvProjection::new(&weights.kv_b_proj, &config)?)
         } else {
             None
@@ -435,9 +498,8 @@ impl Mla {
         ])?;
         let k_nope = kv.try_index((.., 0..self.config.qk_nope_head_dim))?;
         let v = kv.try_index((.., self.config.qk_nope_head_dim..))?;
-        let k_rope = self
-            .rotary(&k_rope, position, true)?
-            .reshape(&[1, self.config.qk_rope_head_dim])?;
+        let k_rope_shared = self.rotary(&k_rope, position, true)?;
+        let k_rope = k_rope_shared.reshape(&[1, self.config.qk_rope_head_dim])?;
         let k_rope = ops::broadcast_to(
             k_rope,
             &[self.config.num_heads, self.config.qk_rope_head_dim],
@@ -456,6 +518,10 @@ impl Mla {
             v.expand_dims(0)?,
             index_key.expand_dims(0)?,
         )?;
+        if applerum_prefill_enabled() {
+            state
+                .append_latent_history(kv_latent.expand_dims(0)?, k_rope_shared.expand_dims(0)?)?;
+        }
         let history_len = state.len();
         let (keys, values, index_keys) = state.history()?;
 
@@ -473,18 +539,45 @@ impl Mla {
                 (keys.clone(), values.clone(), AttentionMode::Dense, None)
             };
 
-        let attended = attention_with_backend(
-            &selected_keys,
-            &selected_values,
-            &q,
-            attention_scale(self.config.num_heads, self.config.qk_head_dim()),
-            self.attention_backend,
-        )?;
+        let attended = if applerum_prefill_enabled() {
+            self.absorbed_decode_attention(&q_nope, &q_rope, state, selected_indices.as_ref())?
+        } else {
+            attention_with_backend(
+                &selected_keys,
+                &selected_values,
+                &q,
+                attention_scale(self.config.num_heads, self.config.qk_head_dim()),
+                self.attention_backend,
+            )?
+        };
         let output = self.gated_output(x, &attended)?;
 
         state.last_attention_mode = Some(mode);
         state.last_selected_indices = selected_indices;
         Ok(output)
+    }
+
+    fn absorbed_decode_attention(
+        &self,
+        q_nope: &Array,
+        q_rope: &Array,
+        state: &MlaState,
+        selected_indices: Option<&Array>,
+    ) -> Result<Array> {
+        let split = self
+            .split_kv_prefill
+            .as_ref()
+            .ok_or_else(|| Exception::custom("absorbed MLA requires split KV projections"))?;
+        let (latent, rope) = state.latent_history()?;
+        let (latent, rope) = if let Some(indices) = selected_indices {
+            (latent.take_axis(indices, 0)?, rope.take_axis(indices, 0)?)
+        } else {
+            (latent, rope)
+        };
+        let query = split.embed_query(q_nope)?;
+        let scale = attention_scale(self.config.num_heads, self.config.qk_head_dim());
+        let attended = absorbed_attention(&query, q_rope, &latent, &rope, scale)?;
+        split.unembed_output(&attended)?.reshape(&[-1])
     }
 
     /// Prefills a contiguous token chunk and returns one output per input row.
@@ -547,9 +640,8 @@ impl Mla {
                 kv.try_index((.., .., nope..))?,
             )
         };
-        let k_rope = self
-            .rotary_chunk(&k_rope, position, true)?
-            .reshape(&[tokens, 1, rope])?;
+        let k_rope_shared = self.rotary_chunk(&k_rope, position, true)?;
+        let k_rope = k_rope_shared.reshape(&[tokens, 1, rope])?;
         let k_rope = ops::broadcast_to(k_rope, &[tokens, heads, rope])?;
         let k = ops::concatenate(&[&k_nope, &k_rope], -1)?;
 
@@ -561,6 +653,9 @@ impl Mla {
         let index_key = self.rotary_prefix_chunk(&index_key, position)?;
 
         state.append_history(k, v, index_key)?;
+        if applerum_prefill_enabled() {
+            state.append_latent_history(kv_latent, k_rope_shared)?;
+        }
         let history_len = state.len();
         let (keys, values, index_keys) = state.history()?;
 
@@ -582,15 +677,27 @@ impl Mla {
                 .weights
                 .indexer
                 .weights_proj
-                .forward(&x.try_index(dense_tokens..)?)?
-                .as_dtype(Dtype::Float32)?;
+                .forward(&x.try_index(dense_tokens..)?)?;
+            let weights = if applerum_prefill_enabled() {
+                weights
+                    .multiply(array!(0.125).as_dtype(Dtype::Bfloat16)?)?
+                    .as_dtype(Dtype::Float32)?
+            } else {
+                weights.as_dtype(Dtype::Float32)?
+            };
             Some((query, weights))
         } else {
             None
         };
         let scale = attention_scale(heads, self.config.qk_head_dim());
         let dense = if dense_tokens > 0 {
-            Some(
+            let output = if applerum_prefill_enabled() {
+                let mask = ops::tril(
+                    ops::ones_dtype(&[dense_tokens, history_len], Dtype::Bool)?,
+                    position,
+                )?;
+                applerum_attention(&keys, &values, &q.try_index(0..dense_tokens)?, &mask, scale)?
+            } else {
                 causal_attention_with_backend(
                     &keys,
                     &values,
@@ -599,46 +706,86 @@ impl Mla {
                     scale,
                     self.attention_backend,
                 )?
-                .reshape(&[dense_tokens, self.config.attention_size()])?,
-            )
+            };
+            Some(output.reshape(&[dense_tokens, self.config.attention_size()])?)
         } else {
             None
         };
-        let mut attended = Vec::with_capacity(tokens as usize);
-        let mut last_mode = AttentionMode::Dense;
-        let mut last_selected = None;
-        for token in 0..tokens {
-            let inclusive_history = position + token + 1;
-            if inclusive_history > self.config.index_topk {
-                let prefix_keys = keys.try_index(0..inclusive_history)?;
-                let prefix_values = values.try_index(0..inclusive_history)?;
-                let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
-                let sparse_token = token - dense_tokens;
-                let (index_query, index_weights) = sparse_index.as_ref().unwrap();
-                let (selected_keys, selected_values, selected_indices) = sparse_history_from_index(
-                    &prefix_keys,
-                    &prefix_values,
-                    &prefix_index_keys,
-                    &index_query.try_index(sparse_token)?,
-                    &index_weights.try_index(sparse_token)?,
-                    self.config.index_topk,
-                )?;
-                attended.push(prefill_attention_with_backend(
-                    &selected_keys,
-                    &selected_values,
-                    &q.try_index(token)?,
-                    scale,
-                    self.attention_backend,
-                )?);
-                last_mode = AttentionMode::Sparse;
-                last_selected = Some(selected_indices);
+        let (attended, last_mode, last_selected) =
+            if dense_tokens < tokens && applerum_prefill_enabled() {
+                let sparse_tokens = tokens - dense_tokens;
+                let mut blocks = Vec::new();
+                if let Some(dense) = dense {
+                    blocks.push(dense);
+                }
+                let mut last_selected = None;
+                for block_start in (0..sparse_tokens).step_by(256) {
+                    let block_stop = (block_start + 256).min(sparse_tokens);
+                    let mut masks = Vec::with_capacity((block_stop - block_start) as usize);
+                    for sparse_token in block_start..block_stop {
+                        let token = dense_tokens + sparse_token;
+                        let inclusive_history = position + token + 1;
+                        let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
+                        let (index_query, index_weights) = sparse_index.as_ref().unwrap();
+                        let selected = sparse_indices_from_index_scaled(
+                            &prefix_index_keys,
+                            &index_query.try_index(sparse_token)?,
+                            &index_weights.try_index(sparse_token)?,
+                            self.config.index_topk,
+                            1.0 / (self.config.index_head_dim as f32).sqrt(),
+                        )?;
+                        let mask = ops::zeros_dtype(&[history_len], Dtype::Bool)?;
+                        masks.push(mask.put_along_axis(&selected, array!(true), 0)?);
+                        last_selected = Some(selected);
+                    }
+                    let mask = ops::stack(&masks, 0)?;
+                    let queries =
+                        q.try_index((dense_tokens + block_start)..(dense_tokens + block_stop))?;
+                    blocks.push(applerum_attention(&keys, &values, &queries, &mask, scale)?);
+                }
+                (
+                    ops::concatenate(&blocks, 0)?,
+                    AttentionMode::Sparse,
+                    last_selected,
+                )
             } else {
-                attended.push(dense.as_ref().unwrap().try_index(token)?);
-                last_mode = AttentionMode::Dense;
-                last_selected = None;
-            }
-        }
-        let attended = ops::stack(&attended, 0)?;
+                let mut attended = Vec::with_capacity(tokens as usize);
+                let mut last_mode = AttentionMode::Dense;
+                let mut last_selected = None;
+                for token in 0..tokens {
+                    let inclusive_history = position + token + 1;
+                    if inclusive_history > self.config.index_topk {
+                        let prefix_keys = keys.try_index(0..inclusive_history)?;
+                        let prefix_values = values.try_index(0..inclusive_history)?;
+                        let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
+                        let sparse_token = token - dense_tokens;
+                        let (index_query, index_weights) = sparse_index.as_ref().unwrap();
+                        let (selected_keys, selected_values, selected_indices) =
+                            sparse_history_from_index(
+                                &prefix_keys,
+                                &prefix_values,
+                                &prefix_index_keys,
+                                &index_query.try_index(sparse_token)?,
+                                &index_weights.try_index(sparse_token)?,
+                                self.config.index_topk,
+                            )?;
+                        attended.push(prefill_attention_with_backend(
+                            &selected_keys,
+                            &selected_values,
+                            &q.try_index(token)?,
+                            scale,
+                            self.attention_backend,
+                        )?);
+                        last_mode = AttentionMode::Sparse;
+                        last_selected = Some(selected_indices);
+                    } else {
+                        attended.push(dense.as_ref().unwrap().try_index(token)?);
+                        last_mode = AttentionMode::Dense;
+                        last_selected = None;
+                    }
+                }
+                (ops::stack(&attended, 0)?, last_mode, last_selected)
+            };
         let output = self.gated_output(x, &attended)?;
 
         debug_assert_eq!(history_len, position + tokens);
@@ -785,16 +932,35 @@ fn sparse_history_from_index(
     index_weights: &Array,
     top_k: i32,
 ) -> Result<(Array, Array, Array)> {
-    let relevance = index_keys.matmul(index_query.t())?;
-    let relevance = ops::maximum(relevance, array!(0.0).as_dtype(Dtype::Bfloat16)?)?
-        .as_dtype(Dtype::Float32)?;
-    let relevance = relevance.matmul(index_weights)?;
-    let selected = select_dsa_indices(&relevance, top_k)?;
+    let selected = sparse_indices_from_index(index_keys, index_query, index_weights, top_k)?;
     Ok((
         keys.take_axis(&selected, 0)?,
         values.take_axis(&selected, 0)?,
         selected,
     ))
+}
+
+fn sparse_indices_from_index(
+    index_keys: &Array,
+    index_query: &Array,
+    index_weights: &Array,
+    top_k: i32,
+) -> Result<Array> {
+    sparse_indices_from_index_scaled(index_keys, index_query, index_weights, top_k, 1.0)
+}
+
+fn sparse_indices_from_index_scaled(
+    index_keys: &Array,
+    index_query: &Array,
+    index_weights: &Array,
+    top_k: i32,
+    scale: f32,
+) -> Result<Array> {
+    let relevance = index_keys.matmul(index_query.t())?;
+    let relevance = ops::maximum(relevance, array!(0.0).as_dtype(Dtype::Bfloat16)?)?
+        .as_dtype(Dtype::Float32)?;
+    let relevance = relevance.matmul(index_weights)?.multiply(array!(scale))?;
+    select_dsa_indices(&relevance, top_k)
 }
 
 /// Applies legacy YaRN RoPE. Interleaved inputs are reordered to split-half
@@ -848,6 +1014,65 @@ pub fn select_dsa_indices(relevance: &Array, top_k: i32) -> Result<Array> {
     }
     let partitioned = ops::argpartition_axis(-relevance, top_k - 1, 0)?;
     partitioned.try_index(0..top_k)
+}
+
+fn absorbed_attention(
+    query: &Array,
+    query_rope: &Array,
+    latent: &Array,
+    rope: &Array,
+    scale: f32,
+) -> Result<Array> {
+    let heads = query.shape()[0];
+    let history_len = latent.shape()[0];
+    let query = query.reshape(&[1, heads, 1, latent.shape()[1]])?;
+    let query_rope = query_rope.reshape(&[1, heads, 1, rope.shape()[1]])?;
+    let latent = latent.reshape(&[1, 1, history_len, latent.shape()[1]])?;
+    let rope = rope.reshape(&[1, 1, history_len, rope.shape()[1]])?;
+    let pe_scores = query_rope
+        .multiply(array!(scale).as_dtype(Dtype::Bfloat16)?)?
+        .matmul(rope.transpose_axes(&[0, 1, 3, 2])?)?;
+    fast::scaled_dot_product_attention(&query, &latent, &latent, scale, &pe_scores, None)?
+        .reshape(&[heads, latent.shape()[3]])
+}
+
+fn applerum_attention(
+    keys: &Array,
+    values: &Array,
+    queries: &Array,
+    mask: &Array,
+    scale: f32,
+) -> Result<Array> {
+    let tokens = queries.shape()[0];
+    let heads = queries.shape()[1];
+    let value_width = values.shape()[2];
+    let rope = queries.shape()[2] - value_width;
+    let nope = queries.shape()[2] - rope;
+    let q_nope = queries
+        .try_index((.., .., 0..nope))?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    let q_rope = queries
+        .try_index((.., .., nope..))?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    let k_nope = keys
+        .try_index((.., .., 0..nope))?
+        .transpose_axes(&[1, 0, 2])?
+        .expand_dims(0)?;
+    let k_rope_all = keys.try_index((.., .., nope..))?;
+    let k_rope = k_rope_all.try_index((.., 0, ..))?;
+    let k_rope = k_rope.reshape(&[1, 1, keys.shape()[0], rope])?;
+    let pe_scores = q_rope
+        .multiply(array!(scale).as_dtype(Dtype::Bfloat16)?)?
+        .matmul(k_rope.transpose_axes(&[0, 1, 3, 2])?)?;
+    let mask = mask.reshape(&[1, 1, tokens, keys.shape()[0]])?;
+    let pe_scores = ops::select(mask, pe_scores, array!(f32::MIN).as_dtype(Dtype::Bfloat16)?)?;
+    let values = values.transpose_axes(&[1, 0, 2])?.expand_dims(0)?;
+    fast::scaled_dot_product_attention(q_nope, k_nope, values, scale, &pe_scores, None)?
+        .try_index(0)?
+        .transpose_axes(&[1, 0, 2])?
+        .reshape(&[tokens, heads * value_width])
 }
 
 fn prefill_attention_with_backend(

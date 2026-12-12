@@ -298,6 +298,42 @@ fn attention_matches_independent_fp32_cpu_reference() {
 }
 
 #[test]
+fn applerum_attention_matches_fused_causal_attention() {
+    let keys = bf16_array(&pattern(3 * 2 * 6, 5, 2), &[3, 2, 6]);
+    let history_values = bf16_array(&pattern(3 * 2 * 2, 3, 7), &[3, 2, 2]);
+    let queries = bf16_array(&pattern(2 * 2 * 6, 7, 1), &[2, 2, 6]);
+    let mask = ops::tril(ops::ones_dtype(&[2, 3], Dtype::Bool).unwrap(), 0).unwrap();
+    let actual = applerum_attention(&keys, &history_values, &queries, &mask, 0.375).unwrap();
+    let expected = fast_causal_attention(&keys, &history_values, &queries, 0, 0.375).unwrap();
+    assert_close(&values(&actual), &values(&expected), 0.0625);
+}
+
+#[test]
+fn absorbed_attention_matches_expanded_fast_attention() {
+    let latent = bf16_array(&pattern(3 * 4, 5, 2), &[3, 4]);
+    let rope = bf16_array(&pattern(3 * 2, 7, 1), &[3, 2]);
+    let keys = ops::concatenate(
+        &[
+            &latent.expand_dims(1).unwrap(),
+            &rope.expand_dims(1).unwrap(),
+        ],
+        -1,
+    )
+    .unwrap();
+    let keys = ops::broadcast_to(&keys, &[3, 2, 6]).unwrap();
+    let expanded_values = ops::broadcast_to(&latent.expand_dims(1).unwrap(), &[3, 2, 4]).unwrap();
+    let query = bf16_array(&pattern(2 * 6, 7, 3), &[2, 6]);
+    let query_latent = query.try_index((.., 0..4)).unwrap();
+    let query_rope = query.try_index((.., 4..)).unwrap();
+    let actual = absorbed_attention(&query_latent, &query_rope, &latent, &rope, 0.375).unwrap();
+    let expected = fast_attention(&keys, &expanded_values, &query, 0.375)
+        .unwrap()
+        .reshape(&[2, 4])
+        .unwrap();
+    assert_close(&values(&actual), &values(&expected), 0.0625);
+}
+
+#[test]
 fn compiled_attention_matches_legacy_bitwise_across_history_lengths() {
     let config = MlaConfig::gigachat4();
     let heads = config.num_heads;

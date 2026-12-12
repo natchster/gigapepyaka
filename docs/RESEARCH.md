@@ -805,3 +805,11 @@ The official Q6_K GGUF is the only located Q6 source; no MLX Q6 checkpoint was p
 Metal GDN output norm is numerically identical to the original BF16/FP32 graph and benefits Q4 warm prefill in every ABBA pair: 445.7/444.0 at 128, 700.9/693.3 at 512, and 700.4/683.7 tok/s at 1024. It is therefore enabled automatically only for lower-bit warm single chunks at those sizes. Q8 behavior and lower-bit cold behavior remain unchanged. Router compilation has opposing 1K pair directions and is not promoted.
 
 Q6 reaches 736.8 versus 661.2 warm-2K prefill tok/s and 53.7 versus 52.8 fixed64 decode tok/s. Cold 128/512/1K also leads applerum, while cold 2K regresses to 324.0 versus 673.5 tok/s. The repeated cold-2K regression across Q4/Q6 is now the clearest short-prefill target; it must not be hidden by the stronger warm or fixed64 results.
+
+## 22. Opt-in sparse-SDPA and absorbed-latent long-context graph
+
+A direct FP32 masked-attention fallback is both slower and numerically different, so it was removed. The useful mechanism is instead applerum's graph: BF16 fused SDPA with separate RoPE scores, sparse masks over complete K/V, split per-head KV projections, and latent absorbed decode. Correct RoPE ordering is critical: Q must be scaled before the BF16 RoPE matmul, not after it. That change increases applerum agreement from 9 to 32 initial output IDs at Q6 4K.
+
+The opt-in graph cuts Q8 4K TTFT from 28.74 to 7.31 s while preserving the exact golden hash. At 8K it reaches 16.23 s versus applerum's 16.84 s with the same hash. Q6 improves 4K TTFT from 28.88 to 7.22 s and decode from 26.4 to 44.1 tok/s; at 8K it improves from 87.75 to 16.65 s and 24.6 to 42.4 tok/s. Q6 output nevertheless differs from both legacy and applerum, so the graph is not promoted to the default and is not yet qualified for serving or prefix-cache use.
+
+The current implementation retains expanded histories as well as latent histories, so it is a performance experiment rather than the final memory-optimal cache redesign. Further work should remove duplicated expanded decode work without breaking prefill/state continuity, qualify longer contexts, and only then consider a default based on exact-output evidence.

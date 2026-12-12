@@ -1782,6 +1782,21 @@ A bounded 8K fixed64 run now completes instead of timing out. One warmup and one
 
 Longer decode is also exercised at 4K with 256 output tokens. Gigapepyaka's warmup and measured hashes match at `67a4cfcb4276c23df7ac30ccd9aa8da29fc8ef9e1379a024a0c99d9846bca453`; the measured run records **29.14 s TTFT**, **24.9 decode tok/s**, **38.64 s round trip**, and **6.6 round-trip output tok/s**. Applerum records **9.22 s TTFT**, **41.5 decode tok/s**, **15.36 s round trip**, and **16.7 round-trip output tok/s**, with hash `fe40414cef46779284bef69e72ea3ebc08fabb0e054d8173be0d06b7d1ebd47d`. This verifies 255 post-prefill decode steps without a crash or internal output mismatch, while confirming that long-decode parity remains open. Raw reports are `target/long-context-f1c153e/4096-decode256.json` and `target/applerum-4096-decode256.json`.
 
+## Opt-in applerum-compatible long-context graph
+
+`GIGA_MLA_GRAPH=applerum` enables an experimental BF16 fused-SDPA graph with separate RoPE scores, 256-query sparse masks, split per-head KV projections, and absorbed latent decode. `GIGA_MLA_KV_B=bf16` is also set in these campaigns; the graph itself creates the required split projections. Legacy execution remains the default. This is not an applerum output-equivalence claim for Q6, and serving/prefix-cache behavior is not yet qualified.
+
+| Model / workload | Legacy Gigapepyaka | Opt-in graph | Applerum |
+|---|---:|---:|---:|
+| Q6 4K TTFT / decode | 28.88 s / 26.4 tok/s | **7.22 s / 44.1 tok/s** | 6.53 s / 47.9 tok/s |
+| Q6 8K TTFT / decode | 87.75 s / 24.6 tok/s | **16.65 s / 42.4 tok/s** | 15.22 s / 47.0 tok/s |
+| Q8 4K TTFT / decode | 28.74 s / 22.9 tok/s | **7.31 s / 35.8 tok/s** | 9.80 s / 41.6 tok/s |
+| Q8 8K TTFT / decode | 110.27 s / 18.5 tok/s | **16.23 s / 32.1 tok/s** | 16.84 s / 40.8 tok/s |
+
+Q8 retains the exact 4K hash `bd2188ed25a4de0e3a4bb69854ed6dcfe0dcde74d969436ee79f3ded534697f9` and 8K hash `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce`; the latter also matches applerum. Q6 produces different opt-in hashes from both its legacy path and applerum, so the Q6 graph remains an explicitly non-default numerical experiment. Peaks are 40.44/41.18 GiB at 4K/8K for Q8 and 31.69/32.44 GiB for Q6. Raw reports are `target/q6-long/`.
+
+An earlier FP32 masked-attention attempt reached 55.01 s at Q6 4K and changed the hash, so it was removed. Correcting RoPE scaling to multiply Q before the BF16 matmul was essential: it increased applerum agreement from 9 to 32 initial output IDs. Absorbed latent decode then raised Q6 decode from 28.1 to 44.1 tok/s. The remaining Q6 output difference is documented rather than hidden.
+
 ## Q4 model support and baseline
 
 The lesa80 Q4 checkpoint at revision `219bd7a1fa06750b9234f081a4e730d57bb62629` is downloaded once under `$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q4`. All five model shards and the DFlash draft match their published SHA-256 values. `giga inspect` validates 54,898 tensors as affine 4-bit with 64-element groups, and the Russian seven-token output IDs match applerum exactly. Custom Q8-only expert branches are gated off; lower-bit stock GatherQMM works in sorted and unsorted chunk paths. Raw reports are `target/q4-baseline/`.
