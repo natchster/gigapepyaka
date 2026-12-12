@@ -2019,6 +2019,14 @@ The only untested short-prefill combination from the neutral-path audit was fuse
 
 Two final default processes measure **759.2 tok/s**, 759.5 median, a 732.8–777.2 tok/s range, and **1.35 s TTFT**. This exceeds applerum's 750.9 tok/s and 1.36 s, closing Q4 warm 1K. The default dispatch enables fused preparation and offset-all together at warm Q4 1024; neither is claimed as an independent win from the earlier mixed screens. Raw reports are `target/q4-warm1k-combo/`.
 
+## 0.9.7 lower-bit tile qualification
+
+The ignored applerum profiler now snapshots inherited module methods before wrapping them, retains only measured samples, and separates calls by input shape. This removes duplicate inherited-wrapper counts and distinguishes the 511-token applerum prefill from its two one-token generator calls. The Q6 512 trace assigns 0.47 s to 31 MoE calls, 0.24 s to 24 GDN calls, and 0.10 s to eight MLA calls; the three routed grouped projections total 0.37 s. A separate Rust profile assigns 0.46 s to feedforward and 0.30 s to attention. These differently synchronized traces are attribution, not production timing or proof of a backend speed ratio. Raw reports are `target/q6-warm512-profile/`.
+
+Q6 warm-512 offset BM16 regresses in both clean ABBA rounds: control/candidate means are 675.1/673.4 and 674.8/673.3 tok/s. BM24 reaches 681.0 tok/s in its initial screen and wins two seed-zero rounds, 633.3/677.2 and 615.8/630.9 control/candidate tok/s, but seed 1 reverses across rounds: 676.7/682.1 followed by 674.9/666.1 tok/s. Adding compiled routing is neutral at 680.5/680.6 tok/s on seed 0 and 682.1/681.6 tok/s on seed 1 for BM24/combined. BM24 is therefore not promoted, and the production changes made for this qualification were reverted. Every hash remains exact. Raw reports are `target/q6-warm512-offset-939017f/` and `target/q6-warm512-bm24-939017f/`.
+
+Cold Q6 single-chunk 2K also fails tile qualification. Seed-zero BM16/BM24 means are 597.0/603.5 tok/s over the initial two pairs, but seed 1 gives 516.1/643.0 followed by 560.0/534.5 tok/s. BM32 likewise reverses on seed 0: 629.3/623.1 and 620.5/639.3 tok/s for BM16/BM32. BM8 reaches only 536.5 tok/s. All outputs retain the appropriate seed-zero or seed-1 hash. No cold tile default changes. Raw reports are `target/q6-cold2k-tiles-939017f/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
