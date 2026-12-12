@@ -100,6 +100,16 @@ for (int k0 = 0; k0 < K; k0 += BK) {
             w_dst[i] = (k % 2) == 0
                 ? bfloat(scale * (packed & 0x0f) + bias)
                 : bfloat((scale / 16.0f) * (packed & 0xf0) + bias);
+        } else if (BITS == 6) {
+            const device uint8_t* q = w_tile + (k / 4) * 3;
+            int value;
+            switch (k % 4) {
+                case 0: value = q[0] & 0x3f; break;
+                case 1: value = ((q[0] >> 6) & 0x03) + ((q[1] & 0x0f) << 2); break;
+                case 2: value = ((q[1] >> 4) & 0x0f) + ((q[2] & 0x03) << 4); break;
+                default: value = (q[2] >> 2) & 0x3f;
+            }
+            w_dst[i] = bfloat(value * scale + bias);
         } else {
             w_dst[i] = bfloat(scale * w_tile[k] + bias);
         }
@@ -1079,6 +1089,7 @@ if (lane == 0) {
 pub(super) const M1_DOWN_Q8_COMBINE: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).
+// Q6 packed arithmetic follows MLX quantized.h (MIT).
 constexpr int K = 768;
 constexpr int N = 2560;
 constexpr int GS = 64;
@@ -1087,7 +1098,8 @@ const uint lane = thread_index_in_simdgroup;
 const uint slot = simdgroup_index_in_threadgroup;
 const int out_row = threadgroup_position_in_grid.y * RPS;
 const size_t expert = ids[slot];
-const device uint8_t* weight = (const device uint8_t*)w + (expert * N + out_row) * K + lane * 8;
+const device uint8_t* weight = (const device uint8_t*)w +
+    (expert * N + out_row) * (K * BITS / 8) + lane * BITS;
 const device bfloat* scale_ptr = scales + (expert * N + out_row) * (K / GS) + lane / 8;
 const device bfloat* bias_ptr = biases + (expert * N + out_row) * (K / GS) + lane / 8;
 const device bfloat* input = hidden + slot * K + lane * 8;
@@ -1096,19 +1108,41 @@ for (int row = 0; row < RPS; ++row) result[row] = 0.0f;
 for (int k = 0; k < K; k += 256) {
     float xv[8];
     float sum = 0.0f;
-    for (int i = 0; i < 8; ++i) {
-        sum += input[i];
-        xv[i] = input[i];
+    if (BITS == 8) {
+        for (int i = 0; i < 8; ++i) {
+            sum += input[i];
+            xv[i] = input[i];
+        }
+    } else {
+        for (int i = 0; i < 8; i += 4) {
+            sum += input[i] + input[i + 1] + input[i + 2] + input[i + 3];
+            xv[i] = input[i];
+            xv[i + 1] = input[i + 1] / 64.0f;
+            xv[i + 2] = input[i + 2] / 16.0f;
+            xv[i + 3] = input[i + 3] / 4.0f;
+        }
     }
     for (int row = 0; row < RPS; ++row) {
-        const device uint8_t* weights = weight + row * K;
+        const device uint8_t* weights = weight + row * (K * BITS / 8);
         const float scale = float(scale_ptr[row * (K / GS)]);
         const float bias = float(bias_ptr[row * (K / GS)]);
         float accum = 0.0f;
-        for (int i = 0; i < 8; ++i) accum += xv[i] * weights[i];
+        if (BITS == 8) {
+            for (int i = 0; i < 8; ++i) accum += xv[i] * weights[i];
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                const device uint8_t* q = weights + 3 * i;
+                accum += (q[0] & 0x3f) * xv[4 * i];
+                accum += (q[0] & 0xc0) * xv[4 * i + 1];
+                accum += (q[1] & 0x0f) * (xv[4 * i + 1] * 256.0f);
+                accum += (q[1] & 0xf0) * xv[4 * i + 2];
+                accum += (q[2] & 0x03) * (xv[4 * i + 2] * 256.0f);
+                accum += (q[2] & 0xfc) * xv[4 * i + 3];
+            }
+        }
         result[row] += scale * accum + sum * bias;
     }
-    weight += 256;
+    weight += 256 * BITS / 8;
     scale_ptr += 4;
     bias_ptr += 4;
     input += 256;

@@ -657,7 +657,7 @@ fn expert_offset_down_matches_stock_bitwise_at_gigachat_shape() {
         .flat_map(|(expert, &count)| std::iter::repeat_n(expert as u32, count as usize))
         .collect::<Vec<_>>();
     assert_eq!(ids.len(), 1024);
-    for bits in [4, 8] {
+    for bits in [4, 6, 8] {
         let linear = grouped_affine_linear_with_seed(192, 2560, 768, bits, 0);
         assert_offset_down_matches_mlx(&linear, &ids);
         let gate_up = grouped_affine_linear_with_seed(192, 768, 2560, bits, 0);
@@ -1259,39 +1259,41 @@ fn m1_fused_gate_up_matches_stock_at_gigachat_shape_bitwise() {
 
 #[test]
 fn m1_two_launch_down_matches_stock_at_gigachat_shape_bitwise() {
-    let down = grouped_q8_linear(192, 2560, 768);
-    let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
-    let weights = Array::from_slice(
-        &[0.125_f32, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
-        &[8],
-    );
-    let values = (0..8 * 768)
-        .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
-        .collect::<Vec<_>>();
-    let hidden = bf16_array(&values, &[8, 768]);
-    let expected_rows = down
-        .gather_mlx(&hidden.reshape(&[8, 1, 768]).unwrap(), &ids, None, false)
-        .unwrap()
-        .reshape(&[8, 2560])
-        .unwrap();
-    let expected_routed = expected_rows
-        .as_dtype(Dtype::Float32)
-        .unwrap()
-        .multiply(weights.try_index((.., NewAxis)).unwrap())
-        .unwrap()
-        .sum_axis(0, false)
-        .unwrap()
-        .as_dtype(Dtype::Bfloat16)
-        .unwrap();
-    let (actual_routed, actual_rows) = down.m1_fused_down(&hidden, &ids, &weights).unwrap();
-    assert_eq!(
-        actual_rows.to_vec_exact::<bf16>().unwrap(),
-        expected_rows.to_vec_exact::<bf16>().unwrap()
-    );
-    assert_eq!(
-        actual_routed.to_vec_exact::<bf16>().unwrap(),
-        expected_routed.to_vec_exact::<bf16>().unwrap()
-    );
+    for bits in [6, 8] {
+        let down = grouped_affine_linear_with_seed(192, 2560, 768, bits, 0);
+        let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
+        let weights = Array::from_slice(
+            &[0.125_f32, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
+            &[8],
+        );
+        let values = (0..8 * 768)
+            .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let hidden = bf16_array(&values, &[8, 768]);
+        let expected_rows = down
+            .gather_mlx(&hidden.reshape(&[8, 1, 768]).unwrap(), &ids, None, false)
+            .unwrap()
+            .reshape(&[8, 2560])
+            .unwrap();
+        let expected_routed = expected_rows
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .multiply(weights.try_index((.., NewAxis)).unwrap())
+            .unwrap()
+            .sum_axis(0, false)
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let (actual_routed, actual_rows) = down.m1_fused_down(&hidden, &ids, &weights).unwrap();
+        assert_eq!(
+            actual_rows.to_vec_exact::<bf16>().unwrap(),
+            expected_rows.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            actual_routed.to_vec_exact::<bf16>().unwrap(),
+            expected_routed.to_vec_exact::<bf16>().unwrap()
+        );
+    }
 }
 
 #[test]

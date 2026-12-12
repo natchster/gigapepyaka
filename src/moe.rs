@@ -175,6 +175,15 @@ impl GroupedLinear {
         {
             return self.gather_offset_down(x, ids);
         }
+        if self.bits == 6
+            && q6_offset_all_enabled()
+            && sorted
+            && lhs_indices.is_none()
+            && offset_down_enabled(ids.shape()[0])
+            && offset_down_eligible(ids.shape()[0], self.weight.shape()[0])
+        {
+            return self.gather_offset_down(x, ids);
+        }
         if self.bits != 8 {
             return self.gather_mlx(x, ids, lhs_indices, sorted);
         }
@@ -439,7 +448,8 @@ impl GroupedLinear {
         ids: &Array,
         route_weights: &Array,
     ) -> Result<(Array, Array)> {
-        assert_eq!(self.weight.shape(), [192, 2560, 192]);
+        let bits = self.bits;
+        assert_eq!(self.weight.shape(), [192, 2560, 768 * i32::from(bits) / 32]);
         assert_eq!(self.scales.shape(), [192, 2560, 12]);
         assert_eq!(self.biases.shape(), [192, 2560, 12]);
         assert_eq!(self.weight.dtype(), Dtype::Uint32);
@@ -452,7 +462,7 @@ impl GroupedLinear {
         assert_eq!(route_weights.shape(), [8]);
         assert_eq!(route_weights.dtype(), Dtype::Float32);
         let kernel = MetalKernel::new(
-            "giga_moe_m1_down_q8_combine",
+            "giga_moe_m1_down_affine_combine",
             &["hidden", "w", "scales", "biases", "ids", "route_weights"],
             &["out", "rows"],
             metal::M1_DOWN_Q8_COMBINE,
@@ -484,7 +494,10 @@ impl GroupedLinear {
                 ],
                 (32, 10240, 1),
                 (32, 8, 1),
-                Default::default(),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![("BITS".into(), TemplateArg::Int(i32::from(bits)))],
+                    ..Default::default()
+                },
             )?
         };
         let rows = outputs.remove(1);
@@ -1081,6 +1094,11 @@ fn q4_offset_all_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q4_OFFSETS").as_deref() == Ok("all"))
 }
 
+fn q6_offset_all_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q6_OFFSETS").as_deref() == Ok("all"))
+}
+
 fn offset_all_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("all"))
@@ -1263,7 +1281,7 @@ impl GroupedExperts {
     }
 
     fn forward_m1_two_launch(&self, x: &Array, routing: &Routing) -> Result<Array> {
-        if self.gate_proj.bits != 8 {
+        if !matches!(self.gate_proj.bits, 6 | 8) {
             return self.forward_gather(x, &routing.ids);
         }
         let hidden =
@@ -1329,6 +1347,7 @@ impl GroupedExperts {
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
         let q4_offset_all = self.gate_proj.bits == 4 && (tokens == 512 || q4_offset_all_enabled());
+        let q6_offset_all = self.gate_proj.bits == 6 && q6_offset_all_enabled();
         let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens, warm_prefill);
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
@@ -1400,7 +1419,8 @@ impl GroupedExperts {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
                         let (gate, up) = if stock_rhs
                             && ((q8 && stock_offset_all_enabled(tokens, warm_prefill))
-                                || q4_offset_all)
+                                || q4_offset_all
+                                || q6_offset_all)
                         {
                             let tile_rows = stock_offset_tile_rows(tokens, warm_prefill);
                             (
@@ -1441,7 +1461,8 @@ impl GroupedExperts {
             && ((q8
                 && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
                     || stock_offset_all_enabled(tokens, warm_prefill)))
-                || q4_offset_all)
+                || q4_offset_all
+                || q6_offset_all)
         {
             self.down_proj.gather_offset_down_with_tile_rows(
                 &hidden,

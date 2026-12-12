@@ -244,7 +244,7 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 ### 7. Lower-bit 0.8.6–0.9.0 performance campaign
 
 - 0.8.6 records the fresh Q4/Q6 baseline, native dispatch matrix, and external MoE research. The requested targets are Q4 +50% and Q6 +30% per cold/warm prefill and decode cell, not an aggregate average. No external result proves those multipliers.
-- 0.8.7 prioritizes Q4 offset tiles at qualified shapes, the aligned-final-block QMV backport, and native-exact down/combine work. 0.8.8 adds actual Q6 packed-tile dequantization and exact decode work. 0.8.9 covers remaining cold/long-context qualifications; 0.9.0 is the final tested release.
+- 0.8.7 promotes Q4 offset tiles at 512 after repeated warm/cold wins; 2K and the native final-block QMV patch remain unpromoted after mixed ABBA. 0.8.8 adds tested opt-in Q6 packed-tile dequantization and exact two-launch decode, but neither qualifies for defaults. 0.8.9 covers remaining cold/long-context qualifications and higher-upside packed/runtime work; 0.9.0 is the final tested release.
 - Cold 2K sorted-RHS layout is numerically exact but neutral in the first Q4/Q6 ABBA campaign, so it is not a remedy. Q4 offset-all is only an opt-in diagnostic until each shape passes repeated cold/warm qualification. The larger candidates are oMLX's exact two-launch M=1 path, MLX-LM's Q4 small-batch kernel, and Splash's staged packed representation; their external gains are not local forecasts.
 - Exit only after all feasible candidates have exact required outputs, repeated regime-specific measurements, and updated documentation. A target miss must identify measured bottlenecks rather than claim an unsupported hardware ceiling.
 

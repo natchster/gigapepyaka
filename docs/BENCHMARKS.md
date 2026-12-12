@@ -1907,6 +1907,14 @@ The opt-in `GIGA_MOE_Q4_OFFSETS=all` screen preserves every hash and gives 690.8
 
 Forcing stock sorted-RHS gate/up on cold 2K is exact but neutral. Q4 control/candidate process means are 685.7/688.5 and 673.1/665.5 tok/s; Q6 pairs are 554.8/557.9 and 564.0/558.3 tok/s. The candidate was removed rather than promoted as a layout remedy. Reports are `target/lower-cold-rhs/`.
 
+## 0.8.8 lower-bit native experiments
+
+The Q4 aligned-final-block QMV backport from MLX PR #5100 was tested by changing only the pinned native QMV loop and rebuilding its Metal library. The patched isolated fixed64 run preserves the golden hash and reaches **63.4 decode / 59.6 round-trip tok/s**. Fresh saved-binary ABBA is inconclusive under severe host tails: round 0 is 29.4/33.9 control/candidate decode tok/s, while round 1 reverses to 42.4/38.8. Round-trip likewise reverses from 28.6/32.8 to 40.5/37.3. Every hash matches, but no patch or performance claim is retained; the stock native library was rebuilt. Raw reports are `target/q4-pr5100-abba/`.
+
+Q6 offset tiles implement native three-byte/four-value BF16 dequantization and match stock bitwise at both real projection shapes and BM=8/16/24/32. The first warm screen gives 425.0→443.7 tok/s at 128, 666.3→669.0 at 512, 647.5→614.9 at 1K, and 540.2→559.5 at 2K. Qualification does not promote them: warm 128 reverses from 405.7/395.9 in round 0 to 396.1/406.2 in round 1, while cold means of 74.3/89.2 include ranges of 67.8–80.8/70.1–108.4 tok/s. The other shapes lack a stable qualifying gain. `GIGA_MOE_Q6_OFFSETS=all` remains an opt-in diagnostic. Raw reports are `target/q6-offset-all/`.
+
+The same release adds opt-in Q6 two-launch down/combine arithmetic. Focused rows and routed output match stock bitwise across varied experts, and real fixed64 retains `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324`. The warm screen nevertheless regresses to **42.8 decode / 40.4 round-trip tok/s**, below the established 55.1/51.3 default, with a retained 34.7 tok/s sample. No ABBA or promotion follows. Raw output is `target/q6-offset-all/two-launch-fixed64.json`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
