@@ -83,25 +83,7 @@ impl Linear {
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        match self {
-            Self::Dense { weight } => x.matmul(weight.t()),
-            Self::Affine { .. } if self.uses_tiled_prefill(x) => self.forward_tiled(x, 64),
-            Self::Affine { .. } => self.forward_mlx(x),
-        }
-    }
-
-    fn uses_tiled_prefill(&self, x: &Array) -> bool {
-        match self {
-            Self::Dense { .. } => false,
-            Self::Affine { weight, bits, .. } if x.ndim() == 2 && *bits == 8 => {
-                match dense_q8_tiled_mode(weight) {
-                    1 => x.shape()[0] >= 128,
-                    2 => true,
-                    _ => false,
-                }
-            }
-            Self::Affine { .. } => false,
-        }
+        self.forward_mlx(x)
     }
 
     pub fn forward_mlx(&self, x: &Array) -> Result<Array> {
@@ -126,30 +108,6 @@ impl Linear {
             )?),
         }
     }
-
-    #[doc(hidden)]
-    pub fn forward_tiled(&self, x: &Array, tile_rows: i32) -> Result<Array> {
-        match self {
-            Self::Dense { .. } => self.forward_mlx(x),
-            Self::Affine {
-                weight,
-                scales,
-                biases,
-                bits: 8,
-            } => crate::moe::tiled_q8_dense(x, weight, scales, biases, tile_rows),
-            Self::Affine { .. } => self.forward_mlx(x),
-        }
-    }
-}
-
-fn dense_q8_tiled_mode(weight: &Array) -> u8 {
-    static POLICY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let mode = *POLICY.get_or_init(|| match std::env::var("GIGA_DENSE_Q8").as_deref() {
-        Ok("tiled") => 1,
-        Ok("tiled-small") => 2,
-        _ => 0,
-    });
-    if weight.ndim() == 2 { mode } else { 0 }
 }
 
 /// RMS normalization followed by GigaChat's low-rank multiplicative gate.
@@ -303,12 +261,6 @@ impl Mlp {
             if [&self.gate_proj, &self.up_proj, &self.down_proj]
                 .into_iter()
                 .any(|projection| projection.bits() != 8)
-            {
-                return self.forward_uncompiled(x);
-            }
-            if [&self.gate_proj, &self.up_proj, &self.down_proj]
-                .into_iter()
-                .any(|projection| projection.uses_tiled_prefill(x))
             {
                 return self.forward_uncompiled(x);
             }
@@ -646,61 +598,6 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(output.shape(), [batch as i32, ROWS as i32]);
             assert_bf16_close(&output, &expected, 4);
-        }
-    }
-
-    #[test]
-    fn tiled_q8_matches_mlx_at_actual_dense_shared_gdn_and_mla_shapes() {
-        let shapes = [
-            (8192, 2560),
-            (2560, 8192),
-            (768, 2560),
-            (2560, 768),
-            (12288, 2560),
-            (2560, 4096),
-            (1536, 2560),
-            (6144, 1536),
-            (576, 2560),
-            (8192, 512),
-            (128, 2560),
-            (8192, 1536),
-            (4096, 2560),
-        ];
-        for (rows, inputs) in shapes {
-            let quantized = (0..rows * inputs)
-                .map(|index| ((index * 37 + index / inputs * 29) % 256) as u8)
-                .collect::<Vec<_>>();
-            let groups = inputs / 64;
-            let scales = (0..rows * groups)
-                .map(|index| 0.00003125 * (1 + index % 5) as f32)
-                .collect::<Vec<_>>();
-            let biases = (0..rows * groups)
-                .map(|index| (index % 7) as f32 * 0.0000625 - 0.0001875)
-                .collect::<Vec<_>>();
-            let linear = q8_linear(pack_q8(&quantized), &scales, &biases, rows as i32);
-            for tokens in [19, 128, 512, 1024] {
-                let x = (0..tokens * inputs)
-                    .map(|index| bf16::from_f32((index % 29) as f32 * 0.03125 - 0.4375))
-                    .collect::<Vec<_>>();
-                let x = Array::from_slice(&x, &[tokens as i32, inputs as i32]);
-                let expected = linear.forward_mlx(&x).unwrap();
-                let expected = expected.to_vec_cast::<f32>().unwrap();
-                for tile_rows in [32, 64] {
-                    let actual = linear.forward_tiled(&x, tile_rows).unwrap();
-                    assert_eq!(actual.shape(), [tokens as i32, rows as i32]);
-                    assert_eq!(actual.dtype(), Dtype::Bfloat16);
-                    let actual = actual.to_vec_cast::<f32>().unwrap();
-                    for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-                        let difference = (actual - expected).abs();
-                        assert!(
-                            actual.is_finite()
-                                && expected.is_finite()
-                                && difference <= 4.0 + 0.05 * expected.abs(),
-                            "M={tokens}, N={rows}, K={inputs}, BM={tile_rows}, element={index}: got {actual}, expected {expected}, |error|={difference}"
-                        );
-                    }
-                }
-            }
         }
     }
 

@@ -2005,6 +2005,14 @@ A numerically neutral change caches each Q6 router's lazy BF16→FP32 weight con
 
 The comparison inventory was corrected to scope an old universal-lead sentence to Q8, record actual 4K/8K decode references, mark Q4 4K/8K unmeasured, update current offset dispatch, and remove the resolved Q6 warm-1K cell from the remaining list.
 
+## 0.9.6 rejected-path cleanup and radix result
+
+The rejected-path review removes 2,441 lines of diagnostic implementation while preserving promoted defaults and exact fallbacks. Removed modes include compiled/packed/occupancy decode, Q8 live-inner and fused/whole-expert diagnostics, ordered-offset input, shared-expert async, Q4-512 batch forcing, two-launch down/combine, and dense custom tiling. Fourteen obsolete tests were removed. The stock affine projection benchmark remains as `examples/q8_prefill_bench.rs`, simplified to measure stock Q4/Q6/Q8 execution without the deleted custom path. Documentation no longer advertises these removed flags.
+
+An opt-in radix prototype ported MLX PR #4559 and recovered current ordering by sorting only the selected 2048-entry prefix. Ordered IDs matched argpartition bitwise across duplicates, cutoff ties, signed zeros, NaNs with different payloads, infinities, sliced/nonzero-prefix inputs, and histories through 16K. Real Q8 4K fixed64 also matches its paired control hash. It is nevertheless slower at 4K: candidate/control TTFT is 15.60/14.83 s versus 9.02/8.71 s in one ABBA round. At 16K, candidate/control TTFT is 38.86/38.41 s and decode is 38.0/37.5 tok/s, with identical output hash `3167c99e9899e42649524d9193eecdd35e19c1632130caa4cddb72c560d84d9f`. This neutral-to-slower result does not justify the added kernel, so the prototype was removed rather than retained as another diagnostic. Raw reports are `target/radix-real/`.
+
+The cleanup's full release run passed 244 tests, including four then-present radix tests, before the radix removal. The final tree below is retested after that removal and benchmark restoration.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
@@ -2050,7 +2058,7 @@ target/release/giga bench \
 
 Repeat in fresh processes for cold measurements with `--warmups 0 --samples 1`. Change `--prompt-tokens` to 2049 to exercise the first sparse DSA position; compare the output hash rather than assuming dense coverage proves the boundary.
 
-Set `GIGA_DENSE_Q8=tiled` to reproduce the rejected direct dense/shared/attention candidate; omit it or use `GIGA_DENSE_Q8=mlx` for the unchanged default. The isolated shape comparison is available as:
+The rejected custom dense/shared/attention diagnostic was removed in 0.9.6. The remaining stock shape benchmark is available as:
 
 ```bash
 cargo build --release --example q8_prefill_bench

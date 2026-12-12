@@ -8,12 +8,6 @@ use mlx_rs::{
 
 use super::{GroupedLinear, expert_offsets, metal};
 
-pub(super) fn enabled(tokens: i32) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q4_BATCH").as_deref() == Ok("on"))
-        && matches!(tokens, 128 | 512)
-}
-
 fn offsets_and_validate(
     x: &Array,
     ids: &Array,

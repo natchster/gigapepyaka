@@ -66,14 +66,6 @@ fn q8_mlp(seed: usize) -> Mlp {
 }
 
 fn q8_fixture(router_weight: Array, epsilon: RouterEpsilon) -> (Moe, Moe, Array) {
-    q8_fixture_with_packing(router_weight, epsilon, false)
-}
-
-fn q8_fixture_with_packing(
-    router_weight: Array,
-    epsilon: RouterEpsilon,
-    pack_decode_gate_up: bool,
-) -> (Moe, Moe, Array) {
     let experts = (0..10).map(q8_mlp).collect::<Vec<_>>();
     let shared_expert = q8_mlp(11);
     let bias = Array::from_slice(&[0.0_f32; 10], &[10]);
@@ -82,9 +74,7 @@ fn q8_fixture_with_packing(
     let grouped = Moe {
         router,
         experts: RoutedExperts {
-            storage: ExpertStorage::Grouped(
-                GroupedExperts::pack(&experts, pack_decode_gate_up).unwrap(),
-            ),
+            storage: ExpertStorage::Grouped(GroupedExperts::pack(&experts).unwrap()),
         },
         shared_expert,
         backend: MoeBackend::GatherQmm,
@@ -258,25 +248,6 @@ fn assert_same_output(actual: &Array, expected: &Array) {
     for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
         assert!(
             actual == expected || (actual.is_nan() && expected.is_nan()),
-            "element {index}: got {actual}, expected {expected}"
-        );
-    }
-}
-
-fn assert_bf16_parity(actual: &Array, expected: &Array, max_ulps: i32) {
-    assert_eq!(actual.shape(), expected.shape());
-    assert_eq!(actual.dtype(), Dtype::Bfloat16);
-    assert_eq!(expected.dtype(), Dtype::Bfloat16);
-    let actual = actual.to_vec_cast::<f32>().unwrap();
-    let expected = expected.to_vec_cast::<f32>().unwrap();
-    for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-        if actual.is_nan() && expected.is_nan() {
-            continue;
-        }
-        let actual_bits = i32::from(bf16::from_f32(actual).to_bits());
-        let expected_bits = i32::from(bf16::from_f32(expected).to_bits());
-        assert!(
-            (actual_bits - expected_bits).abs() <= max_ulps,
             "element {index}: got {actual}, expected {expected}"
         );
     }
@@ -513,114 +484,6 @@ fn assert_offset_down_matches_mlx(linear: &GroupedLinear, ids: &[u32]) {
     }
 }
 
-fn assert_live_matches_custom(linear: &GroupedLinear, ids: &[u32], gather: bool) {
-    let rows = ids.len() as i32;
-    let inputs = linear.weight.shape()[2] * 4;
-    let values = (0..rows as usize * inputs as usize)
-        .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
-        .collect::<Vec<_>>();
-    let x = bf16_array(&values, &[rows, 1, inputs]);
-    let ids = Array::from_slice(ids, &[rows]);
-    let lhs_values = (0..rows as u32).rev().collect::<Vec<_>>();
-    let lhs = Array::from_slice(&lhs_values, &[rows]);
-    let lhs = gather.then_some(&lhs);
-    let expected = linear
-        .gather_tiled_impl(&x, &ids, lhs, 32, None, 64, false)
-        .unwrap()
-        .remove(0);
-    let actual = linear.gather_tiled_live(&x, &ids, lhs).unwrap();
-    assert_same_bf16(&actual, &expected);
-}
-
-#[test]
-fn live_inner_rows_match_custom_bitwise_at_8_16_32_boundaries() {
-    let linear = grouped_q8_linear(7, 64, 128);
-    for rows in [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 130] {
-        let mut ids = (0..rows)
-            .map(|row| ((row * 37 + row / 3) % 7) as u32)
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        for gather in [false, true] {
-            assert_live_matches_custom(&linear, &ids, gather);
-        }
-    }
-    for rows in [1, 8, 16, 17, 32, 33] {
-        for gather in [false, true] {
-            assert_live_matches_custom(&linear, &vec![3; rows], gather);
-        }
-    }
-}
-
-#[test]
-fn live_inner_rows_match_custom_bitwise_at_gigachat_shapes() {
-    let mut ids = (0..1024)
-        .map(|row| ((row * 37 + row / 3) % 192) as u32)
-        .collect::<Vec<_>>();
-    ids[..127].fill(0);
-    ids.sort_unstable();
-    for (outputs, inputs, gather) in [(768, 2560, true), (2560, 768, false)] {
-        let linear = grouped_q8_linear(192, outputs, inputs);
-        assert_live_matches_custom(&linear, &ids, gather);
-    }
-}
-
-fn assert_offset_ordered_matches_pregathered(linear: &GroupedLinear, tokens: usize) {
-    let inputs = linear.weight.shape()[2] * 4;
-    let rows = tokens * EXPERTS_PER_TOKEN;
-    let values = (0..tokens * inputs as usize)
-        .map(|index| ((index * 17 + index / inputs as usize) % 31) as f32 * 0.25 - 3.0)
-        .collect::<Vec<_>>();
-    let x = bf16_array(&values, &[tokens as i32, 1, inputs]);
-    let original_ids = (0..rows)
-        .map(|slot| ((slot * 37 + slot / 3) % linear.weight.shape()[0] as usize) as u32)
-        .collect::<Vec<_>>();
-    let original_ids = Array::from_slice(&original_ids, &[rows as i32]);
-    let order = ops::argsort_axis(&original_ids, 0).unwrap();
-    let ids = original_ids.take_axis(&order, 0).unwrap();
-    let token_order = order
-        .to_vec_exact::<u32>()
-        .unwrap()
-        .into_iter()
-        .map(|slot| slot / EXPERTS_PER_TOKEN as u32)
-        .collect::<Vec<_>>();
-    let token_order = Array::from_slice(&token_order, &[rows as i32]);
-    let gathered = x.take_axis(&token_order, 0).unwrap();
-    let expected = linear
-        .gather_offset_down_with_tile_rows(&gathered, &ids, 16)
-        .unwrap();
-    let actual = linear.gather_offset_ordered(&x, &ids, &order).unwrap();
-    assert_same_bf16(&actual, &expected);
-}
-
-#[test]
-fn expert_offset_ordered_matches_pregathered_bitwise() {
-    for tokens in [1, 2, 3, 4, 8, 17] {
-        assert_offset_ordered_matches_pregathered(&grouped_q8_linear(7, 64, 128), tokens);
-    }
-    assert_offset_ordered_matches_pregathered(&grouped_q8_linear(192, 768, 2560), 16);
-    assert_offset_ordered_matches_pregathered(&grouped_q8_linear(192, 2560, 768), 16);
-    let linear = grouped_q8_linear(7, 64, 128);
-    let tokens = 4;
-    let rows = tokens * EXPERTS_PER_TOKEN;
-    let inputs = linear.weight.shape()[2] * 4;
-    let x = bf16_array(
-        &vec![0.25; tokens * inputs as usize],
-        &[tokens as i32, 1, inputs],
-    );
-    let original_ids = Array::from_slice(&vec![3_u32; rows], &[rows as i32]);
-    let order = ops::argsort_axis(&original_ids, 0).unwrap();
-    let token_order = (0..rows)
-        .map(|slot| (slot / EXPERTS_PER_TOKEN) as u32)
-        .collect::<Vec<_>>();
-    let token_order = Array::from_slice(&token_order, &[rows as i32]);
-    let gathered = x.take_axis(&token_order, 0).unwrap();
-    let expected = linear.gather_offset_down(&gathered, &original_ids).unwrap();
-    let actual = linear
-        .gather_offset_ordered(&x, &original_ids, &order)
-        .unwrap();
-    assert_same_bf16(&actual, &expected);
-}
-
 #[test]
 fn expert_offset_down_matches_stock_bitwise_at_row_and_expert_boundaries() {
     let linear = grouped_q8_linear(7, 64, 128);
@@ -763,7 +626,7 @@ fn tiled_gather_q8_matches_mlx_for_exhaustive_small_rows_and_tile_boundaries() {
 }
 
 #[test]
-fn paired_gate_up_and_fused_swiglu_match_independent_custom_projections() {
+fn paired_gate_up_matches_independent_custom_projections() {
     let gate = grouped_q8_linear(7, 65, 128);
     let up = grouped_q8_linear_with_seed(7, 65, 128, 1);
     let mut ids = (0..130)
@@ -794,104 +657,7 @@ fn paired_gate_up_and_fused_swiglu_match_independent_custom_projections() {
                 .remove(0);
             assert_same_bf16(&actual_gate, &expected_gate);
             assert_same_bf16(&actual_up, &expected_up);
-            if block_k == 32 {
-                let actual_hidden = gate
-                    .gather_tiled_swiglu_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
-                    .unwrap();
-                let expected_hidden = clipped_swiglu(&expected_gate, &expected_up).unwrap();
-                assert_bf16_close(
-                    &actual_hidden,
-                    &expected_hidden.to_vec_cast::<f32>().unwrap(),
-                    2,
-                );
-            }
         }
-    }
-}
-
-#[test]
-fn whole_expert_matches_composed_custom_path_for_small_shapes() {
-    let gate = grouped_q8_linear(7, 64, 128);
-    let up = grouped_q8_linear_with_seed(7, 64, 128, 1);
-    let down = grouped_q8_linear_with_seed(7, 65, 64, 2);
-    let mut ids = (0..130)
-        .map(|row| ((row * 37 + row / 3) % 7) as u32)
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    let ids = Array::from_slice(&ids, &[130]);
-    let values = (0..130 * 128)
-        .map(|index| ((index * 11 + index / 128 * 23) % 29) as f32 * 0.0625 - 0.875)
-        .collect::<Vec<_>>();
-    let x = bf16_array(&values, &[130, 1, 128]);
-    let lhs = (0..130_u32).rev().collect::<Vec<_>>();
-    let lhs = Array::from_slice(&lhs, &[130]);
-    let expected_gate = gate
-        .gather_tiled_with_rows(&x, &ids, Some(&lhs), 32)
-        .unwrap();
-    let expected_up = up.gather_tiled_with_rows(&x, &ids, Some(&lhs), 32).unwrap();
-    let expected_hidden = clipped_swiglu(&expected_gate, &expected_up)
-        .unwrap()
-        .reshape(&[130, 1, 64])
-        .unwrap();
-    let expected = down
-        .gather_tiled_with_rows(&expected_hidden, &ids, None, 32)
-        .unwrap();
-    for tile_rows in [32, 64] {
-        let actual = gate
-            .gather_tiled_whole_with_rows(&up, &down, &x, &ids, Some(&lhs), tile_rows)
-            .unwrap();
-        assert_grouped_close(&actual, &expected, 1.0);
-    }
-}
-
-#[test]
-fn whole_expert_and_fused_swiglu_match_composed_path_at_gigachat_shapes() {
-    let gate = grouped_q8_linear(192, 768, 2560);
-    let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
-    let down = grouped_q8_linear_with_seed(192, 2560, 768, 2);
-    let mut ids = (0..4096).map(|row| row % 192).collect::<Vec<u32>>();
-    ids.sort_unstable();
-    let ids = Array::from_slice(&ids, &[4096]);
-    let values = (0..4096 * 2560)
-        .map(|index| ((index * 11 + index / 2560 * 23) % 29) as f32 * 0.0625 - 0.875)
-        .collect::<Vec<_>>();
-    let x = bf16_array(&values, &[4096, 1, 2560]);
-    let lhs = (0..4096_u32).rev().collect::<Vec<_>>();
-    let lhs = Array::from_slice(&lhs, &[4096]);
-
-    let (actual_gate, actual_up) = gate
-        .gather_tiled_pair_with_rows(&up, &x, &ids, Some(&lhs), 32)
-        .unwrap();
-    let expected_gate = gate
-        .gather_tiled_with_rows(&x, &ids, Some(&lhs), 32)
-        .unwrap();
-    let expected_up = up.gather_tiled_with_rows(&x, &ids, Some(&lhs), 32).unwrap();
-    assert_same_bf16(&actual_gate, &expected_gate);
-    assert_same_bf16(&actual_up, &expected_up);
-    let expected_hidden = clipped_swiglu(&expected_gate, &expected_up).unwrap();
-    for tile_rows in [32, 64] {
-        let actual_hidden = gate
-            .gather_tiled_swiglu_with_rows(&up, &x, &ids, Some(&lhs), tile_rows)
-            .unwrap();
-        assert_bf16_close(
-            &actual_hidden,
-            &expected_hidden.to_vec_cast::<f32>().unwrap(),
-            2,
-        );
-    }
-    let expected = down
-        .gather_tiled_with_rows(
-            &expected_hidden.reshape(&[4096, 1, 768]).unwrap(),
-            &ids,
-            None,
-            64,
-        )
-        .unwrap();
-    for tile_rows in [32, 64] {
-        let actual = gate
-            .gather_tiled_whole_with_rows(&up, &down, &x, &ids, Some(&lhs), tile_rows)
-            .unwrap();
-        assert_grouped_close(&actual, &expected, 4.0);
     }
 }
 
@@ -966,7 +732,6 @@ fn grouped_affine_q4_q6_and_q8_use_valid_stock_gather() {
         let experts = GroupedExperts {
             gate_proj: linear.clone(),
             up_proj: linear.clone(),
-            gate_up_proj: None,
             down_proj: linear,
             zero_index: Array::from_slice(&[0_u32], &[1]),
         };
@@ -1056,101 +821,6 @@ fn gather_qmm_preserves_extreme_legacy_and_official_routing() {
 }
 
 #[test]
-fn packed_decode_matches_eager_for_ties_near_ties_and_epsilon_policies() {
-    let zero_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
-    let saturated_weight = bf16_array(&[1000.0; 10 * 64], &[10, 64]);
-    let zero_bias = Array::from_slice(&[0.0_f32; 10], &[10]);
-    let near_tie_bias = Array::from_slice(
-        &[
-            0.0,
-            f32::EPSILON,
-            -f32::EPSILON,
-            2.0 * f32::EPSILON,
-            -2.0 * f32::EPSILON,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ],
-        &[10],
-    );
-    for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
-        for (name, weight, bias) in [
-            ("exact ties", zero_weight.clone(), zero_bias.clone()),
-            ("near ties", zero_weight.clone(), near_tie_bias.clone()),
-            ("saturated", saturated_weight.clone(), zero_bias.clone()),
-        ] {
-            let (_, eager, x) = q8_fixture_with_packing(weight.clone(), epsilon, false);
-            let (_, packed, _) = q8_fixture_with_packing(weight, epsilon, true);
-            let mut eager = eager;
-            let mut packed = packed;
-            eager.router.e_score_correction_bias = bias.clone();
-            packed.router.e_score_correction_bias = bias;
-            let ExpertStorage::Grouped(eager_experts) = &eager.experts.storage else {
-                unreachable!()
-            };
-            let ExpertStorage::Grouped(packed_experts) = &packed.experts.storage else {
-                unreachable!()
-            };
-            assert!(eager_experts.gate_up_proj.is_none());
-            let gate_up = packed_experts.gate_up_proj.as_ref().unwrap();
-            assert_eq!(gate_up.weight.shape(), [10, 128, 16]);
-            assert_eq!(packed_experts.gate_proj.weight.shape(), [10, 64, 16]);
-            assert_eq!(packed_experts.up_proj.weight.shape(), [10, 64, 16]);
-
-            for input in [
-                x.clone(),
-                bf16_array(&[-1000.0; 64], &[64]),
-                bf16_array(&[1000.0; 64], &[64]),
-            ] {
-                let expected_routing = eager.router.route(&input).unwrap();
-                let routing = packed.router.route(&input).unwrap();
-                assert_eq!(
-                    routing.ids.to_vec_cast::<i32>().unwrap(),
-                    expected_routing.ids.to_vec_cast::<i32>().unwrap(),
-                    "{name}, {epsilon:?}"
-                );
-                assert_same_f32(&routing.scores, &expected_routing.scores);
-                assert_same_f32(&routing.weights, &expected_routing.weights);
-                assert_same_output(
-                    &packed.forward_eager(&input).unwrap(),
-                    &eager.forward_eager(&input).unwrap(),
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn packed_gate_up_views_preserve_chunked_prefill() {
-    let router_weight = (0..10 * 64)
-        .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
-        .collect::<Vec<_>>();
-    let router_weight = bf16_array(&router_weight, &[10, 64]);
-    for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
-        let (_, eager, x) = q8_fixture_with_packing(router_weight.clone(), epsilon, false);
-        let (_, packed, _) = q8_fixture_with_packing(router_weight.clone(), epsilon, true);
-        let values = (0..3 * 64)
-            .map(|index| ((index * 11 + index / 64 * 23) % 29) as f32 * 0.0625 - 0.875)
-            .collect::<Vec<_>>();
-        let chunk = ops::stack(
-            &[
-                x,
-                bf16_array(&values[64..128], &[64]),
-                bf16_array(&values[128..], &[64]),
-            ],
-            0,
-        )
-        .unwrap();
-        assert_same_output(
-            &packed.forward_chunk(&chunk).unwrap(),
-            &eager.forward_chunk(&chunk).unwrap(),
-        );
-    }
-}
-
-#[test]
 fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
     let zero_weight = bf16_array(&[0.0; 192 * 64], &[192, 64]);
     let saturated_weight = bf16_array(&[1000.0; 192 * 64], &[192, 64]);
@@ -1206,95 +876,6 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
 }
 
 #[test]
-fn m1_down_combine_preserves_rows_routing_and_shared_addition() {
-    let zero_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
-    let saturated_weight = bf16_array(&[1000.0; 10 * 64], &[10, 64]);
-    let zero_bias = Array::from_slice(&[0.0_f32; 10], &[10]);
-    let near_tie_bias = Array::from_slice(
-        &[
-            0.0,
-            f32::EPSILON,
-            -f32::EPSILON,
-            2.0 * f32::EPSILON,
-            -2.0 * f32::EPSILON,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ],
-        &[10],
-    );
-    for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
-        for (name, weight, bias) in [
-            ("exact ties", zero_weight.clone(), zero_bias.clone()),
-            ("near ties", zero_weight.clone(), near_tie_bias.clone()),
-            ("saturated", saturated_weight.clone(), zero_bias.clone()),
-        ] {
-            let (_, mut grouped, x) = q8_fixture(weight, epsilon);
-            grouped.router.e_score_correction_bias = bias;
-            let ExpertStorage::Grouped(experts) = &grouped.experts.storage else {
-                unreachable!()
-            };
-            for input in [
-                x.clone(),
-                bf16_array(&[-1000.0; 64], &[64]),
-                bf16_array(&[1000.0; 64], &[64]),
-            ] {
-                let routing = grouped.router.route_eager(&input).unwrap();
-                let hidden = experts.gather_hidden(&input, &routing.ids).unwrap();
-                let expected_rows = experts
-                    .down_proj
-                    .gather_mlx(&hidden, &routing.ids, None, false)
-                    .unwrap()
-                    .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
-                    .unwrap();
-                let actual_rows = experts
-                    .down_proj
-                    .gather_m1_combine(&hidden, &routing.ids, &routing.weights, true)
-                    .unwrap();
-                assert_bf16_close(
-                    &actual_rows,
-                    &expected_rows.to_vec_cast::<f32>().unwrap(),
-                    1,
-                );
-                let expected_routed = expected_rows
-                    .as_dtype(Dtype::Float32)
-                    .unwrap()
-                    .multiply(routing.weights.try_index((.., NewAxis)).unwrap())
-                    .unwrap()
-                    .sum_axis(0, false)
-                    .unwrap()
-                    .as_dtype(Dtype::Bfloat16)
-                    .unwrap();
-                let actual_routed = experts.forward_gather_occupancy(&input, &routing).unwrap();
-                assert_bf16_parity(&actual_routed, &expected_routed, 2);
-                assert_bf16_parity(
-                    &actual_routed
-                        .add(grouped.shared_expert.forward(&input).unwrap())
-                        .unwrap(),
-                    &grouped.forward_eager(&input).unwrap(),
-                    2,
-                );
-
-                let fused_routing = grouped.router.route_fused(&input).unwrap();
-                assert_eq!(
-                    fused_routing.ids.to_vec_cast::<u32>().unwrap(),
-                    routing.ids.to_vec_cast::<u32>().unwrap(),
-                    "{name}, {epsilon:?}"
-                );
-                let fused = experts
-                    .forward_gather_occupancy(&input, &fused_routing)
-                    .unwrap()
-                    .add(grouped.shared_expert.forward(&input).unwrap())
-                    .unwrap();
-                assert_bf16_parity(&fused, &grouped.forward_eager(&input).unwrap(), 2);
-            }
-        }
-    }
-}
-
-#[test]
 fn m1_fused_gate_up_matches_stock_at_gigachat_shape_bitwise() {
     let gate = grouped_q8_linear(192, 768, 2560);
     let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
@@ -1321,139 +902,6 @@ fn m1_fused_gate_up_matches_stock_at_gigachat_shape_bitwise() {
         actual.to_vec_exact::<bf16>().unwrap(),
         expected.to_vec_exact::<bf16>().unwrap()
     );
-}
-
-#[test]
-fn m1_two_launch_down_matches_stock_at_gigachat_shape_bitwise() {
-    for bits in [6, 8] {
-        let down = grouped_affine_linear_with_seed(192, 2560, 768, bits, 0);
-        let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
-        let weights = Array::from_slice(
-            &[0.125_f32, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0],
-            &[8],
-        );
-        let values = (0..8 * 768)
-            .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
-            .collect::<Vec<_>>();
-        let hidden = bf16_array(&values, &[8, 768]);
-        let expected_rows = down
-            .gather_mlx(&hidden.reshape(&[8, 1, 768]).unwrap(), &ids, None, false)
-            .unwrap()
-            .reshape(&[8, 2560])
-            .unwrap();
-        let expected_routed = expected_rows
-            .as_dtype(Dtype::Float32)
-            .unwrap()
-            .multiply(weights.try_index((.., NewAxis)).unwrap())
-            .unwrap()
-            .sum_axis(0, false)
-            .unwrap()
-            .as_dtype(Dtype::Bfloat16)
-            .unwrap();
-        let (actual_routed, actual_rows) = down.m1_fused_down(&hidden, &ids, &weights).unwrap();
-        assert_eq!(
-            actual_rows.to_vec_exact::<bf16>().unwrap(),
-            expected_rows.to_vec_exact::<bf16>().unwrap()
-        );
-        assert_eq!(
-            actual_routed.to_vec_exact::<bf16>().unwrap(),
-            expected_routed.to_vec_exact::<bf16>().unwrap()
-        );
-    }
-}
-
-#[test]
-fn m1_down_combine_matches_stock_at_gigachat_shape() {
-    let down = grouped_q8_linear(192, 2560, 768);
-    let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
-    let weights = Array::from_slice(&[0.3125_f32; 8], &[8]);
-    let values = (0..8 * 768)
-        .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
-        .collect::<Vec<_>>();
-    let hidden = bf16_array(&values, &[8, 1, 768]);
-    let expected_rows = down
-        .gather_mlx(&hidden, &ids, None, false)
-        .unwrap()
-        .reshape(&[8, 2560])
-        .unwrap();
-    let mut actual = down
-        .gather_m1_combine_outputs(&hidden, &ids, &weights, true)
-        .unwrap();
-    let actual_rows = actual.remove(1);
-    let actual_routed = actual.remove(0);
-    assert_grouped_close(&actual_rows, &expected_rows, 4.0);
-    let expected_routed = expected_rows
-        .as_dtype(Dtype::Float32)
-        .unwrap()
-        .multiply(weights.try_index((.., NewAxis)).unwrap())
-        .unwrap()
-        .sum_axis(0, false)
-        .unwrap()
-        .as_dtype(Dtype::Bfloat16)
-        .unwrap();
-    assert_grouped_close(&actual_routed, &expected_routed, 1.0);
-}
-
-#[test]
-fn compiled_moe_matches_eager_for_ties_near_ties_and_epsilon_policies() {
-    let zero_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
-    let saturated_weight = bf16_array(&[1000.0; 10 * 64], &[10, 64]);
-    let zero_bias = Array::from_slice(&[0.0_f32; 10], &[10]);
-    let near_tie_bias = Array::from_slice(
-        &[
-            0.0,
-            f32::EPSILON,
-            -f32::EPSILON,
-            2.0 * f32::EPSILON,
-            -2.0 * f32::EPSILON,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-        ],
-        &[10],
-    );
-    for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
-        for (name, weight, bias) in [
-            ("exact ties", zero_weight.clone(), zero_bias.clone()),
-            ("near ties", zero_weight.clone(), near_tie_bias.clone()),
-            ("saturated", saturated_weight.clone(), zero_bias.clone()),
-        ] {
-            let (_, mut grouped, x) = q8_fixture(weight, epsilon);
-            grouped.router.e_score_correction_bias = bias;
-            assert!(
-                grouped
-                    .forward_compiled(&x.reshape(&[1, 64]).unwrap())
-                    .unwrap()
-                    .is_none()
-            );
-            for input in [
-                x.clone(),
-                bf16_array(&[-1000.0; 64], &[64]),
-                bf16_array(&[1000.0; 64], &[64]),
-            ] {
-                let expected = grouped.forward_eager(&input).unwrap();
-                let expected_routing = grouped.router.route(&input).unwrap();
-                let (actual, routing) = grouped.forward_compiled(&input).unwrap().unwrap();
-                assert_same_output(&actual, &expected);
-                assert_eq!(
-                    routing.ids.to_vec_cast::<i32>().unwrap(),
-                    expected_routing.ids.to_vec_cast::<i32>().unwrap(),
-                    "{name}, {epsilon:?}"
-                );
-                assert_same_f32(&routing.scores, &expected_routing.scores);
-                assert_same_f32(&routing.weights, &expected_routing.weights);
-            }
-        }
-    }
-}
-
-#[test]
-fn compiled_moe_is_not_used_for_legacy_expert_dispatch() {
-    let router_weight = bf16_array(&[0.0; 10 * 64], &[10, 64]);
-    let (legacy, _, x) = q8_fixture(router_weight, RouterEpsilon::Legacy);
-    assert!(legacy.forward_compiled(&x).unwrap().is_none());
 }
 
 #[test]
@@ -1760,20 +1208,6 @@ fn chunk_forward_preserves_extreme_policies_for_both_backends() {
             }
         }
     }
-}
-
-#[test]
-fn shared_expert_async_matches_sequential_bitwise() {
-    let sequential = output_fixture();
-    let concurrent = output_fixture();
-    let input = bf16_array(&[0.5, -1.0, 2.0, 0.25], &[2, 2]);
-    let expected = sequential
-        .forward_chunk_with_shared_async(&input, false)
-        .unwrap();
-    let actual = concurrent
-        .forward_chunk_with_shared_async(&input, true)
-        .unwrap();
-    assert_same_output(&actual, &expected);
 }
 
 #[test]
