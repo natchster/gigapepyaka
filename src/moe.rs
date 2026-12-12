@@ -1328,7 +1328,7 @@ impl GroupedExperts {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
-        let q4_offset_all = self.gate_proj.bits == 4 && q4_offset_all_enabled();
+        let q4_offset_all = self.gate_proj.bits == 4 && (tokens == 512 || q4_offset_all_enabled());
         let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens, warm_prefill);
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;

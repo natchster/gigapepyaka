@@ -90,8 +90,8 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 419.1 | 671.0 | 678.0 | 675.4 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **454.2** | **701.5** | **704.2** | **755.2** |
-| GigaChat4-37B Q4 | applerum MLX-LM | 474.8 | **715.3** | **750.9** | 748.3 |
-| GigaChat4-37B Q4 | **Gigapepyaka** | **504.3** | 700.9 | 700.4 | **762.5** |
+| GigaChat4-37B Q4 | applerum MLX-LM | 474.8 | 715.3 | **750.9** | 748.3 |
+| GigaChat4-37B Q4 | **Gigapepyaka** | **504.3** | **741.3** | 700.4 | **762.5** |
 | GigaChat4-37B Q6 | applerum MLX-LM | **447.1** | **681.5** | **678.5** | 661.2 |
 | GigaChat4-37B Q6 | Gigapepyaka | 425.7 | 674.0 | 676.8 | **736.8** |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
@@ -103,8 +103,8 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.31 | 0.76 | 1.51 | 3.03 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | **1.45** | **2.71** |
-| GigaChat4-37B Q4 | applerum MLX-LM | 0.27 | **0.72** | **1.36** | 2.74 |
-| GigaChat4-37B Q4 | **Gigapepyaka** | **0.25** | 0.73 | 1.46 | **2.69** |
+| GigaChat4-37B Q4 | applerum MLX-LM | 0.27 | 0.72 | **1.36** | 2.74 |
+| GigaChat4-37B Q4 | **Gigapepyaka** | **0.25** | **0.69** | 1.46 | **2.69** |
 | GigaChat4-37B Q6 | applerum MLX-LM | **0.29** | **0.75** | **1.51** | 3.10 |
 | GigaChat4-37B Q6 | Gigapepyaka | 0.30 | 0.76 | **1.51** | **2.78** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | **0.36** | 0.81 | 1.77 | 3.63 |
@@ -131,8 +131,8 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 31.6 | 182.2 | 166.8 | 303.1 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **63.1** | **215.2** | **373.6** | **391.4** |
-| GigaChat4-37B Q4 | applerum MLX-LM | 417.7 | **676.0** | **719.0** | **734.8** |
-| GigaChat4-37B Q4 | **Gigapepyaka** | **456.0** | 655.2 | 700.6 | 456.9 |
+| GigaChat4-37B Q4 | applerum MLX-LM | 417.7 | 676.0 | **719.0** | **734.8** |
+| GigaChat4-37B Q4 | **Gigapepyaka** | **456.0** | **701.4** | 700.6 | 456.9 |
 | GigaChat4-37B Q6 | applerum MLX-LM | 209.7 | 482.6 | 579.7 | **673.5** |
 | GigaChat4-37B Q6 | **Gigapepyaka** | **233.2** | **493.3** | **632.5** | 324.0 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 79.5 | 202.6 | 307.5 | 409.3 |
@@ -144,8 +144,8 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 4.05 | 2.81 | 6.23 | 6.76 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **2.03** | **2.38** | **2.74** | **5.23** |
-| GigaChat4-37B Q4 | applerum MLX-LM | 0.31 | **0.76** | **1.42** | **2.79** |
-| GigaChat4-37B Q4 | **Gigapepyaka** | **0.28** | 0.78 | 1.46 | 4.48 |
+| GigaChat4-37B Q4 | applerum MLX-LM | 0.31 | 0.76 | **1.42** | **2.79** |
+| GigaChat4-37B Q4 | **Gigapepyaka** | **0.28** | **0.73** | 1.46 | 4.48 |
 | GigaChat4-37B Q6 | applerum MLX-LM | 0.61 | 1.06 | 1.77 | **3.04** |
 | GigaChat4-37B Q6 | **Gigapepyaka** | **0.55** | **1.04** | **1.62** | 6.32 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 1.70 | 2.53 | 3.33 | 5.00 |
@@ -200,6 +200,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. Q8 leads every measured warm prefill size and warm fixed64 decode/round trip; the warm-2048 path combines shifted convolution, Metal output norm, and BM24 offset experts. Q4 leads 128-token and warm-2048 prefill plus warm/cold fixed64 decode and round trip, while 512/1K and cold-2048 prefill remain behind. Q6 also leads warm-2048 prefill and fixed64 decode, with cold prefill/TTFT ahead through 1K but behind at 2K. Q8 cold prefill and TTFT also favor Gigapepyaka at every measured size. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Exact storage and compiled-prefill improvements reduce 4K cost. An opt-in applerum-compatible graph reaches 7.31 s at Q8 4K with the exact hash and a historical clean 16.23 s at Q8 8K, slightly ahead of applerum's 16.84 s TTFT; later 8K outliers prevent a stability claim. Decode-gather removal raises Q8 4K decode to 37.1 tok/s. With `GIGA_WIRED_LIMIT_GIB=48`, Q6 16K reaches 36.99 s TTFT, slightly ahead of applerum's 37.35 s with the same hash, and Q4 16K reaches 49.9 decode tok/s versus applerum's 44.3, also with the same hash. Q8 16K remains compute/DSA-dispatch limited, and the experimental graph is not yet qualified for serving or prefix caching. See `docs/BENCHMARKS.md`.
+Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. Q8 leads every measured warm prefill size and warm fixed64 decode/round trip; the warm-2048 path combines shifted convolution, Metal output norm, and BM24 offset experts. Q4 leads 128/512-token and warm-2048 prefill plus warm/cold fixed64 decode and round trip, while 1K and cold-2048 prefill remain behind. Q6 also leads warm-2048 prefill and fixed64 decode, with cold prefill/TTFT ahead through 1K but behind at 2K. Q8 cold prefill and TTFT also favor Gigapepyaka at every measured size. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Exact storage and compiled-prefill improvements reduce 4K cost. An opt-in applerum-compatible graph reaches 7.31 s at Q8 4K with the exact hash and a historical clean 16.23 s at Q8 8K, slightly ahead of applerum's 16.84 s TTFT; later 8K outliers prevent a stability claim. Decode-gather removal raises Q8 4K decode to 37.1 tok/s. With `GIGA_WIRED_LIMIT_GIB=48`, Q6 16K reaches 36.99 s TTFT, slightly ahead of applerum's 37.35 s with the same hash, and Q4 16K reaches 49.9 decode tok/s versus applerum's 44.3, also with the same hash. Q8 16K remains compute/DSA-dispatch limited, and the experimental graph is not yet qualified for serving or prefix caching. See `docs/BENCHMARKS.md`.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.
