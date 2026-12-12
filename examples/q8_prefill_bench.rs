@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use giga_engine::ops::Linear;
 use half::bf16;
-use mlx_rs::Array;
+use mlx_rs::{Array, ops};
 
 #[derive(Parser)]
 struct Args {
@@ -16,35 +16,35 @@ struct Args {
     tokens: i32,
     #[arg(long, default_value_t = 7)]
     samples: usize,
+    #[arg(long, default_value_t = 8)]
+    bits: u8,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let elements = (args.rows * args.inputs) as usize;
-    let quantized = (0..elements)
-        .map(|index| ((index * 37 + index / args.inputs as usize * 29) % 256) as u8)
-        .collect::<Vec<_>>();
-    let packed = quantized
-        .chunks_exact(4)
-        .map(|bytes| {
-            u32::from(bytes[0])
-                | (u32::from(bytes[1]) << 8)
-                | (u32::from(bytes[2]) << 16)
-                | (u32::from(bytes[3]) << 24)
+    anyhow::ensure!([4, 6, 8].contains(&args.bits), "bits must be 4, 6, or 8");
+    let weights = (0..args.rows * args.inputs)
+        .map(|index| {
+            let index = index as usize;
+            bf16::from_f32(
+                ((index * 37 + index / args.inputs as usize * 29) % 256) as f32 * 0.00390625 - 0.5,
+            )
         })
         .collect::<Vec<_>>();
-    let groups = args.inputs / 64;
-    let scales = (0..args.rows * groups)
-        .map(|index| bf16::from_f32(0.00003125 * (1 + index % 5) as f32))
-        .collect::<Vec<_>>();
-    let biases = (0..args.rows * groups)
-        .map(|index| bf16::from_f32((index % 7) as f32 * 0.0000625 - 0.0001875))
-        .collect::<Vec<_>>();
+    let weights = Array::from_slice(&weights, &[args.rows, args.inputs]);
+    let (packed, scales, biases) = ops::quantize(
+        &weights,
+        ops::QuantizeOptions {
+            mode: ops::QuantizationMode::Affine,
+            group_size: Some(64),
+            bits: Some(i32::from(args.bits)),
+        },
+    )?;
     let linear = Linear::Affine {
-        weight: Array::from_slice(&packed, &[args.rows, args.inputs / 4]),
-        scales: Array::from_slice(&scales, &[args.rows, groups]),
-        biases: Array::from_slice(&biases, &[args.rows, groups]),
-        bits: 8,
+        weight: packed,
+        scales,
+        biases: biases.expect("affine quantization returns biases"),
+        bits: args.bits,
     };
     let input = (0..args.tokens * args.inputs)
         .map(|index| bf16::from_f32((index % 29) as f32 * 0.03125 - 0.4375))
@@ -94,6 +94,8 @@ fn main() -> Result<()> {
         "{}",
         serde_json::json!({
             "shape": [args.tokens, args.rows, args.inputs],
+            "bits": args.bits,
+            "custom_tiling_enabled": args.bits == 8,
             "mlx": summaries[0],
             "bm32": summaries[1],
             "bm64": summaries[2],

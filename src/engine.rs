@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use mlx_rs::{Array, ops, ops::indexing::TryIndexOp, transforms};
 use serde::Serialize;
 use weights::WeightMap;
@@ -512,6 +512,17 @@ impl GigaChat4 {
         moe_backend: MoeBackend,
         speculation: SpeculationMode,
     ) -> Result<Self> {
+        if let Some(limit) = std::env::var_os("GIGA_WIRED_LIMIT_GIB") {
+            let gib = limit
+                .to_string_lossy()
+                .parse::<f64>()
+                .map_err(|_| anyhow!("GIGA_WIRED_LIMIT_GIB must be numeric"))?;
+            if !gib.is_finite() || gib <= 0.0 {
+                bail!("GIGA_WIRED_LIMIT_GIB must be positive and finite");
+            }
+            mlx_rs::memory::set_wired_limit((gib * (1_u64 << 30) as f64) as usize)
+                .context("could not set MLX wired memory limit")?;
+        }
         let package = ModelPackage::load(model_dir)
             .with_context(|| format!("could not load model at {}", model_dir.display()))?;
         let root = PathBuf::from(&package.summary().model_path);

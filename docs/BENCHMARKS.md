@@ -1806,6 +1806,14 @@ Q6's final 16K output hash `f43d1396642cb389452bfa23c4db33dce13b81c334bdba770bd6
 
 Exact per-head batched DSA preserves the Q8 4K hash but regresses TTFT to 16.49 s and remains too slow at 16K. Broadcasted QK changes selected indices and is numerically rejected. Both batch variants were removed; the per-token selector remains. Raw evidence is `batched-dsa-*`, `gated-dsa-*`, and `final-q{6,8}-16384.json` under `target/q6-long/`.
 
+### Wired-memory qualification
+
+`GIGA_WIRED_LIMIT_GIB=48` pins the MLX allocation budget for the opt-in graph. On Q8 16K it reduces TTFT from 118.22 to **40.67 s** and raises decode from 10.2 to **18.5 tok/s**, with the same hash. A 56 GiB screen gives 45.74 s and 19.8 tok/s, so 48 GiB is the better TTFT point.
+
+Q6 16K reaches **36.99 s TTFT**, slightly ahead of applerum's **37.35 s**, with 29.7 decode tok/s and the same output hash. Q4 16K reaches **49.9 decode tok/s**, ahead of applerum's **44.3 tok/s**, with the same output hash; its TTFT is 42.75 s versus 37.84 s. These are workload-specific wins, not blanket long-context parity. Raw reports are `wired48-q{4,6,8}-16384.json`, `wired56-q8-16384.json`, and `applerum-q4-16384.json`.
+
+Q4/Q6 custom packed-tile and unsorted probes were rejected before promotion. The Q4 tile changed outputs and regressed prefill, unsorted dispatch collapsed throughput, and packed gate/up reduced fixed64 decode. The production path remains the stock lower-bit GatherQMM implementation plus the qualified output-norm and wired-memory paths.
+
 An earlier FP32 masked-attention attempt reached 55.01 s at Q6 4K and changed the hash, so it was removed. Correcting RoPE scaling to multiply Q before the BF16 matmul was essential: it increased applerum agreement from 9 to 32 initial output IDs. Absorbed latent decode then raised Q6 decode from 28.1 to 44.1 tok/s. The remaining Q6 output difference is documented rather than hidden.
 
 ## Q4 model support and baseline
