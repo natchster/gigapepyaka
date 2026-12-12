@@ -132,6 +132,51 @@ fn grouped_q8_linear_with_seed(
     }
 }
 
+fn grouped_affine_linear_with_seed(
+    experts: usize,
+    rows: usize,
+    inputs: usize,
+    bits: usize,
+    seed: usize,
+) -> GroupedLinear {
+    let elements = experts * rows * inputs;
+    let quantized = (0..elements)
+        .map(|index| {
+            ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61 + seed * 43)
+                % (1 << bits)) as u32
+        })
+        .collect::<Vec<_>>();
+    let mut packed = Vec::with_capacity(elements * bits / 32);
+    let mut word = 0_u64;
+    let mut used = 0;
+    for value in quantized {
+        word |= u64::from(value) << used;
+        used += bits;
+        if used >= 32 {
+            packed.push(word as u32);
+            word >>= 32;
+            used -= 32;
+        }
+    }
+    assert_eq!(used, 0);
+    let groups = inputs / 64;
+    let scales = (0..experts * rows * groups)
+        .map(|index| 0.03125 * (1 + (index + seed) % 5) as f32)
+        .collect::<Vec<_>>();
+    let biases = (0..experts * rows * groups)
+        .map(|index| ((index + seed) % 7) as f32 * 0.0625 - 0.1875)
+        .collect::<Vec<_>>();
+    GroupedLinear {
+        weight: Array::from_slice(
+            &packed,
+            &[experts as i32, rows as i32, (inputs * bits / 32) as i32],
+        ),
+        scales: bf16_array(&scales, &[experts as i32, rows as i32, groups as i32]),
+        biases: bf16_array(&biases, &[experts as i32, rows as i32, groups as i32]),
+        bits: bits as u8,
+    }
+}
+
 fn assert_tiled_matches_mlx(linear: &GroupedLinear, ids: &[u32], gather: bool, max_abs: f32) {
     let rows = ids.len() as i32;
     let inputs = linear.weight.shape()[2] * 4;
@@ -871,6 +916,34 @@ fn grouped_affine_q4_q6_and_q8_use_valid_stock_gather() {
             .forward_gather_chunk_impl(&chunk_x, &chunk_ids, false)
             .unwrap();
         assert_grouped_close(&sorted, &unsorted, 0.0005);
+    }
+}
+
+#[test]
+fn m1_affine_gate_up_matches_stock_q4_q6_and_q8() {
+    let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
+    let zero = Array::from_slice(&[0_u32], &[1]);
+    let values = (0..2560)
+        .map(|index| ((index * 11) % 37) as f32 * 0.0625 - 1.0)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[2560]);
+    let input = x.reshape(&[1, 1, 2560]).unwrap();
+    for bits in [4, 6, 8] {
+        let gate = grouped_affine_linear_with_seed(192, 768, 2560, bits, 0);
+        let up = grouped_affine_linear_with_seed(192, 768, 2560, bits, 1);
+        let expected_gate = gate
+            .gather_mlx(&input, &ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        let expected_up = up
+            .gather_mlx(&input, &ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        let expected = clipped_swiglu(&expected_gate, &expected_up).unwrap();
+        let actual = GroupedLinear::m1_fused_gate_up(&gate, &up, &x, &ids).unwrap();
+        assert_same_bf16(&actual, &expected);
     }
 }
 

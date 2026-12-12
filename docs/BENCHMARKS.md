@@ -1812,7 +1812,7 @@ Exact per-head batched DSA preserves the Q8 4K hash but regresses TTFT to 16.49 
 
 Q6 16K reaches **36.99 s TTFT**, slightly ahead of applerum's **37.35 s**, with 29.7 decode tok/s and the same output hash. Q4 16K reaches **49.9 decode tok/s**, ahead of applerum's **44.3 tok/s**, with the same output hash; its TTFT is 42.75 s versus 37.84 s. These are workload-specific wins, not blanket long-context parity. Raw reports are `wired48-q{4,6,8}-16384.json`, `wired56-q8-16384.json`, and `applerum-q4-16384.json`.
 
-Q4/Q6 custom packed-tile and unsorted probes were rejected before promotion. The Q4 tile changed outputs and regressed prefill, unsorted dispatch collapsed throughput, and packed gate/up reduced fixed64 decode. The production path remains the stock lower-bit GatherQMM implementation plus the qualified output-norm and wired-memory paths.
+Q4/Q6 custom packed-tile and unsorted probes were rejected before promotion. The Q4 tile changed outputs and regressed prefill, unsorted dispatch collapsed throughput, and packed gate/up reduced fixed64 decode. Q4 retains stock lower-bit GatherQMM; Q6 now also uses the qualified native-arithmetic M=1 gate/up path documented below. Both retain the qualified output-norm and wired-memory paths.
 
 An earlier FP32 masked-attention attempt reached 55.01 s at Q6 4K and changed the hash, so it was removed. Correcting RoPE scaling to multiply Q before the BF16 matmul was essential: it increased applerum agreement from 9 to 32 initial output IDs. Absorbed latent decode then raised Q6 decode from 28.1 to 44.1 tok/s. The remaining Q6 output difference is documented rather than hidden.
 
@@ -1846,6 +1846,8 @@ Warm peaks are 21.05 GiB for Gigapepyaka and 20.26 GiB for applerum. Every measu
 
 A lower-precision compiled-MLP experiment preserves those hashes but is not promoted. Candidate/control prefill is 444.5/442.7 at 128, 676.7/695.5 at 512, and 691.5/708.8 tok/s at 1024; fixed64 is effectively neutral at 63.0/63.1 tok/s. The 512 and 1K regressions outweigh the slight 128 gain. Raw reports are `target/q4-mlp-compile/`.
 
+An M=1 Q4 gate/up/SwiGLU experiment is not promoted despite a small screening gain. The first direct packed extraction changed the warm fixed64 hash; copying MLX's masked-nibble arithmetic and four-lane input-sum order made the varied real-shape synthetic projection test bitwise-equal, but the real warm fixed64 hash still changed reproducibly to `9f645a85693963c5c0d8e0b467e6934e9ee28fde8c592abb6f52717d3fc2baeb`, first diverging at output token 9. The seven-token answer remains correct, which is insufficient for promotion. Q4 therefore keeps stock gather-QMV and the experiment is not exposed as a runtime mode. Raw reports are `target/q4-lowbit-m1/` and `target/lowbit-native-m1/`.
+
 ## Q6 conversion and baseline
 
 No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4B-GGUF` Q6_K file at revision `833bd9ec0f37a08bb16f142a915092cc27f8df72` is downloaded once and converted locally with `tools/convert_q6_gguf_to_mlx.py`. The converter checks all 1,036 GGUF tensors and writes all 54,898 expected MLX tensors in 34 shards plus the DFlash draft, using affine 6-bit groups of 64 with BF16 embeddings, routers, norms, and small projections. Source provenance is recorded in `CONVERSION.json`. `giga inspect` validates the package and both engines produce the same seven-token Russian IDs. Raw reports are `target/q6-baseline/`.
@@ -1864,11 +1866,15 @@ No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4
 | Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
 |---|---|---:|---:|---|
 | Warm | applerum | 52.8 | 48.3 | `168d71cbb9aef656aed8395bbd3e18a82427269b855a81f45526a6d0daef55ae` |
-| Warm | Gigapepyaka | **53.7** | **50.2** | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
+| Warm | Gigapepyaka | **55.1** | **51.3** | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
 | Cold | applerum | 52.6 | **36.5** | `168d71cbb9aef656aed8395bbd3e18a82427269b855a81f45526a6d0daef55ae` |
 | Cold | Gigapepyaka | **54.1** | 35.3 | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
 
 Warm peaks are 29.80 GiB for Gigapepyaka and 28.89 GiB for applerum. The warm-2K output hash is the established `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. Every measured run is internally repeatable. The 2K cold regression is retained and not replaced by the much faster warm result.
+
+Warm-generation Q6 decode now fuses gate/up and clipped SwiGLU in one Metal launch while retaining stock down projection and routed reduction. The kernel transcribes MLX 0.32.2's Q6 `gather_qmv_fast` activation scaling, multi-byte extraction, accumulation, and input-sum order; Q8 keeps its established serial arithmetic. A real-shape test covering varied packed values and expert IDs 0/1/17/63/64/127/128/191 matches stock bitwise for Q4/Q6/Q8. Only Q6 is promoted: Q4 fails the separate real fixed64 numerical gate above.
+
+Two fresh-process ABBA rounds retain the Q6 fixed64 hash in every warmup and sample. The clean first round gives control/candidate means of **53.5/55.1 decode tok/s** and **50.0/51.3 round-trip output tok/s**, with candidate ranges of 54.7–55.4 and 51.1–51.6 tok/s; every process pair improves. These clean candidate means supply the core row. The independent second round also improves every pair but has severe tails in both arms: control/candidate means are 39.3/51.2 decode and 37.3/47.9 round-trip tok/s, with ranges of 19.9–52.6/38.4–54.5 and 19.5–49.2/36.6–50.8 tok/s. Those depressed controls do not replace the established core distribution. Memory pressure was 93% free and `pmset` reported no thermal or performance warning after the campaign; the cause remains unresolved. Raw reports are `target/q6-lowbit-m1/`.
 
 ## Numerical and measurement limitations
 

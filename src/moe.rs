@@ -130,7 +130,7 @@ impl GroupedLinear {
             || gate.biases.shape() != up.biases.shape()
         {
             return Err(Exception::custom(
-                "decode gate/up packing requires matching affine Q8 shapes",
+                "decode gate/up packing requires matching affine shapes",
             ));
         }
         let outputs = gate.weight.shape()[1];
@@ -354,10 +354,19 @@ impl GroupedLinear {
     }
 
     fn m1_fused_gate_up(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
+        let bits = gate.bits;
+        assert_eq!(up.bits, bits);
+        let packed_inputs = 2560 * i32::from(bits) / 32;
         for projection in [gate, up] {
-            assert_eq!(projection.weight.shape(), [192, 768, 640]);
-            assert_eq!(projection.scales.shape(), [192, 768, 40]);
-            assert_eq!(projection.biases.shape(), [192, 768, 40]);
+            assert_eq!(
+                projection.weight.shape(),
+                [projection.weight.shape()[0], 768, packed_inputs]
+            );
+            assert_eq!(
+                projection.scales.shape(),
+                [projection.weight.shape()[0], 768, 40]
+            );
+            assert_eq!(projection.biases.shape(), projection.scales.shape());
             assert_eq!(projection.weight.dtype(), Dtype::Uint32);
             assert_eq!(projection.scales.dtype(), Dtype::Bfloat16);
             assert_eq!(projection.biases.dtype(), Dtype::Bfloat16);
@@ -373,12 +382,12 @@ impl GroupedLinear {
             let mut cached = cached.borrow_mut();
             if cached.is_none() {
                 *cached = Some(MetalKernel::new(
-                    "giga_moe_m1_gate_up_q8",
+                    "giga_moe_m1_gate_up_affine",
                     &[
                         "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
                     ],
                     &["hidden"],
-                    metal::M1_GATE_UP_Q8,
+                    metal::M1_GATE_UP_AFFINE,
                     MetalKernelOptions {
                         ensure_row_contiguous: true,
                         ..Default::default()
@@ -404,7 +413,10 @@ impl GroupedLinear {
                     }],
                     (32, 3072, 1),
                     (32, 2, 1),
-                    Default::default(),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("BITS".into(), TemplateArg::Int(i32::from(bits)))],
+                        ..Default::default()
+                    },
                 )?
             };
             Ok(outputs.remove(0))
@@ -1225,7 +1237,7 @@ impl GroupedExperts {
     }
 
     fn forward_gather_m1_fused_gate_up(&self, x: &Array, ids: &Array) -> Result<Array> {
-        if self.gate_proj.bits != 8 {
+        if !matches!(self.gate_proj.bits, 6 | 8) {
             return self.forward_gather(x, ids);
         }
         let hidden = GroupedLinear::m1_fused_gate_up(&self.gate_proj, &self.up_proj, x, ids)?

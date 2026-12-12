@@ -121,7 +121,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | GigaChat4-37B Q4 | applerum MLX-LM | 61.6 | 56.7 |
 | GigaChat4-37B Q4 | **Gigapepyaka**, speculation off | **63.1** | **59.2** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 52.8 | 48.3 |
-| GigaChat4-37B Q6 | **Gigapepyaka**, speculation off | **53.7** | **50.2** |
+| GigaChat4-37B Q6 | **Gigapepyaka**, speculation off | **55.1** | **51.3** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 42.4 | 39.6 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **133.8** | **116.3** |
 
