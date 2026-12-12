@@ -807,10 +807,10 @@ fn grouped_affine_q4_q6_and_q8_use_valid_stock_gather() {
         let mut biases = Vec::new();
         for expert in 0..2 {
             let dense = bf16_array(
-                &(0..4 * 64)
+                &(0..64 * 64)
                     .map(|index| ((index + expert * 11) % 23) as f32 * 0.03125 - 0.375)
                     .collect::<Vec<_>>(),
-                &[4, 64],
+                &[64, 64],
             );
             let (weight, scale, bias) = ops::quantize(
                 &dense,
@@ -848,7 +848,29 @@ fn grouped_affine_q4_q6_and_q8_use_valid_stock_gather() {
             expected.push(x.try_index(row as i32).unwrap().matmul(dense.t()).unwrap());
         }
         let expected = ops::stack(&expected, 0).unwrap();
-        assert_grouped_close(&actual, &expected.reshape(&[3, 1, 4]).unwrap(), 0.0625);
+        assert_grouped_close(&actual, &expected.reshape(&[3, 1, 64]).unwrap(), 0.0625);
+
+        let experts = GroupedExperts {
+            gate_proj: linear.clone(),
+            up_proj: linear.clone(),
+            gate_up_proj: None,
+            down_proj: linear,
+            zero_index: Array::from_slice(&[0_u32], &[1]),
+        };
+        let chunk_x = x.reshape(&[3, 64]).unwrap();
+        let chunk_ids = Array::from_slice(
+            &[
+                1_u32, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0,
+            ],
+            &[3, 8],
+        );
+        let sorted = experts
+            .forward_gather_chunk_impl(&chunk_x, &chunk_ids, true)
+            .unwrap();
+        let unsorted = experts
+            .forward_gather_chunk_impl(&chunk_x, &chunk_ids, false)
+            .unwrap();
+        assert_grouped_close(&sorted, &unsorted, 0.0005);
     }
 }
 

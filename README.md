@@ -2,7 +2,7 @@
 
 The name **Gigapepyaka** comes from a simple truth: I really have no idea why anybody would need it. But it is still fun, and I’ll keep supporting and updating it in the future.
 
-Gigapepyaka is an experimental, local-only **GigaChat4-37B-A4B-MLX-Q8** inference engine for Apple Silicon. Rust owns the model, state, CLI, and serving orchestration; MLX and custom Metal kernels perform computation. It provides a Splash-like, fixed-model engine with explicit local weights, no automatic model downloads, direct generation, benchmarks, and a small OpenAI-compatible API.
+Gigapepyaka is an experimental, local-only **GigaChat4-37B-A4B-MLX** inference engine for Apple Silicon with verified Q4/Q8 support and Q6 support under active validation. Rust owns the model, state, CLI, and serving orchestration; MLX and custom Metal kernels perform computation. It provides a Splash-like, fixed-model engine with explicit local weights, no automatic model downloads, direct generation, benchmarks, and a small OpenAI-compatible API.
 
 Read the [user guide](docs/USER_GUIDE.md) for detailed operation, [benchmark evidence](docs/BENCHMARKS.md) for complete measurements and limitations, and [optimization research](docs/RESEARCH.md) for further MLX/Metal experiments. The technical roadmap is in [PLAN.md](docs/PLAN.md).
 
@@ -14,6 +14,7 @@ Read the [user guide](docs/USER_GUIDE.md) for detailed operation, [benchmark evi
 
 - [Original GigaChat4-37B-A4B model](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)
 - [Q8 version used by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8)
+- [Q4 version supported by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q4)
 
 Engine code and model weights have separate licenses. Model weights are not included.
 
@@ -21,7 +22,7 @@ The repository code is available under [Pepyaka License 1.0](LICENSE): MIT terms
 
 ## Requirements
 
-- An Apple Silicon Mac with **64 GB RAM or more**. The Q8 checkpoint is approximately 41.3 GB before runtime state and caches.
+- An Apple Silicon Mac with **64 GB RAM or more** is recommended. Q8 shards are approximately 41.3 GB and Q4 shards approximately 22.5 GB before runtime state and caches.
 - macOS with Metal support.
 - Full Xcode at `/Applications/Xcode.app`, not only Command Line Tools.
 - A current Rust toolchain.
@@ -88,6 +89,8 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 419.1 | 671.0 | 678.0 | 675.4 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **454.2** | **701.5** | **704.2** | **755.2** |
+| GigaChat4-37B Q4 | applerum MLX-LM | **474.8** | **715.3** | **750.9** | 748.3 |
+| GigaChat4-37B Q4 | Gigapepyaka | 442.7 | 695.5 | 708.8 | **762.5** |
 | [Qwen4-35B-A3B oQ4e](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/tree/1818a053e7a73515b84be7661dd628c4db7e375f) | MLX-VLM | 352.6 | 628.8 | 577.9 | 564.1 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **352.8** | **656.6** | **769.6** | **1011.9** |
 
@@ -97,6 +100,8 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.31 | 0.76 | 1.51 | 3.03 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.73** | **1.45** | **2.71** |
+| GigaChat4-37B Q4 | applerum MLX-LM | **0.27** | **0.72** | **1.36** | 2.74 |
+| GigaChat4-37B Q4 | Gigapepyaka | 0.29 | 0.74 | 1.44 | **2.69** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | **0.36** | 0.81 | 1.77 | 3.63 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **0.36** | **0.78** | **1.33** | **2.02** |
 
@@ -108,6 +113,8 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.0 | 41.6 |
 | GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.4** | **43.8** |
+| GigaChat4-37B Q4 | applerum MLX-LM | 61.6 | 56.7 |
+| GigaChat4-37B Q4 | **Gigapepyaka**, speculation off | **63.1** | **59.2** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 42.4 | 39.6 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **133.8** | **116.3** |
 
@@ -117,6 +124,8 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 31.6 | 182.2 | 166.8 | 303.1 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **63.1** | **215.2** | **373.6** | **391.4** |
+| GigaChat4-37B Q4 | applerum MLX-LM | **417.7** | **676.0** | **719.0** | **734.8** |
+| GigaChat4-37B Q4 | Gigapepyaka | 404.7 | 655.2 | 700.6 | 456.9 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 79.5 | 202.6 | 307.5 | 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **135.3** | **342.0** | **515.3** | **1002.6** |
 
@@ -126,6 +135,8 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 4.05 | 2.81 | 6.23 | 6.76 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **2.03** | **2.38** | **2.74** | **5.23** |
+| GigaChat4-37B Q4 | applerum MLX-LM | **0.31** | **0.76** | **1.42** | **2.79** |
+| GigaChat4-37B Q4 | Gigapepyaka | 0.32 | 0.78 | 1.46 | 4.48 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 1.70 | 2.53 | 3.33 | 5.00 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **0.95** | **1.50** | **1.99** | **2.04** |
 
@@ -137,6 +148,8 @@ Cold values are means of fresh fixed64 processes.
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.3 | 17.8 |
 | GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.2** | **18.8** |
+| GigaChat4-37B Q4 | applerum MLX-LM | 61.7 | 55.1 |
+| GigaChat4-37B Q4 | **Gigapepyaka**, speculation off | **64.0** | **57.7** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **85.9** | **56.3** |
 
@@ -174,6 +187,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. It leads every measured warm prefill size and warm fixed64 decode/round trip; the warm-2048 path combines shifted convolution, Metal output norm, and BM24 offset experts. Cold prefill and TTFT also favor Gigapepyaka at every measured size; joint weight loading and cache cleanup move cold fixed64 decode and round trip ahead of applerum as well. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Exact storage and compiled-prefill improvements reduce 4K cost, and bounded 8K and 4K/256-output runs now complete, but Gigapepyaka remains substantially behind applerum at long context; see the evidence in `docs/BENCHMARKS.md`.
+Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. Q8 leads every measured warm prefill size and warm fixed64 decode/round trip; the warm-2048 path combines shifted convolution, Metal output norm, and BM24 offset experts. Q4 leads warm/cold fixed64 decode and round trip plus warm-2048 prefill, while shorter prefill and cold-2048 remain behind. Q8 cold prefill and TTFT also favor Gigapepyaka at every measured size. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes; further DFlash and cohort performance work is planned for later stages. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Exact storage and compiled-prefill improvements reduce 4K cost, and bounded 8K and 4K/256-output runs now complete, but Gigapepyaka remains substantially behind applerum at long context; see the evidence in `docs/BENCHMARKS.md`.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.

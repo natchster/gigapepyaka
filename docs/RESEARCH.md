@@ -789,3 +789,11 @@ Full and 16-query DSA relevance/top-K batching are exact but slower, and blocked
 The completed 8K comparison bounds the remaining problem rather than hiding it behind a timeout: Gigapepyaka takes 110.27 s TTFT and decodes at 18.5 tok/s versus applerum's 16.84 s and 40.8 tok/s, with the same output hash and a 42.14 GiB peak. A 4K/256-output run completes at 24.9 decode tok/s versus 41.5 tok/s. Current scaling is therefore stable on the tested fixtures but not competitive. The next meaningful work is the compressed/absorbed MLA redesign in milestone 4, not another claim based on allocator capacity or short-prompt throughput.
 
 [MLX PR #5095](https://github.com/ml-explore/mlx/pull/5095) reports 26–28% lower short-prefill TTFT for OLMoE Q4 on M5 by changing GatherQMM selection. The reference machine is M4 Pro, no M5 is available for local verification, and the current Q8/custom dispatch differs from that OLMoE path. No M5 branch or performance claim is adopted without physical hardware calibration; existing portable M4 paths remain unchanged.
+
+## 20. Q4 execution and lower-precision graph compilation
+
+The real lesa80 Q4 package validates completely and produces the same seven-token IDs as applerum. Q4 fixed64 decode is 63.1 versus 61.6 tok/s, and warm 2K prefill is 762.5 versus 748.3 tok/s. Shorter prefill remains behind at 442.7/695.5/708.8 versus 474.8/715.3/750.9 tok/s for 128/512/1K. Cold 2K also regresses to 456.9 versus 734.8 tok/s, so warm-2K success must not be generalized.
+
+A Q8-only offset-down branch initially escaped the non-Q8 gather guard and failed the real 512 run. The corrected dispatch requires 8-bit weights for every custom whole-expert, paired, ordered-offset, and offset-down branch; lower-bit sorted and unsorted chunks use stock GatherQMM. This is a required correctness fix, not an optimization assumption.
+
+Compiling the complete MLP graph with explicit Q4/Q6 bit widths is not a general answer. It is neutral at 128 and fixed64 but regresses 512 and 1K by about 2–3%, so it is removed. Further Q4 work should target measured cold/warm dispatch differences and memory behavior rather than enabling every existing Q8 optimization by analogy.

@@ -4,10 +4,11 @@ This guide is the detailed operating reference. The README contains only the pro
 
 ## Model and license
 
-Gigapepyaka targets **GigaChat4-37B-A4B-MLX-Q8** on Apple Silicon.
+Gigapepyaka targets **GigaChat4-37B-A4B-MLX** on Apple Silicon, with verified Q4/Q8 support and Q6 support under active validation. Affine checkpoints use 64-element quantization groups. Q4/Q6 execute through stock MLX quantized projections; custom Metal paths that assume Q8 packing are restricted to Q8.
 
 - [Original GigaChat4-37B-A4B](https://huggingface.co/ai-sage/GigaChat4-37B-A4B)
 - [Q8 checkpoint used by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q8)
+- [Q4 checkpoint supported by this project](https://huggingface.co/lesa80/GigaChat4-37B-A4B-MLX-Q4)
 
 The upstream model uses the *Noncommercial License 1.0*. Individuals and organizations may use it only for noncommercial purposes. Commercial use, including commercially generating outputs, is prohibited. Read the upstream license and the terms distributed with the Q8 checkpoint before using, modifying, or redistributing the model. Engine code and model weights have separate licenses.
 
@@ -17,7 +18,7 @@ Model files are not included. The engine never downloads them automatically.
 
 ## Hardware and software requirements
 
-- An Apple Silicon Mac with **64 GiB RAM or more**. The model shards occupy approximately 41.3 GB before runtime state, caches, and operating-system memory.
+- An Apple Silicon Mac with **64 GiB RAM or more** is recommended for consistent cross-checkpoint operation. Q8 shards occupy approximately 41.3 GB and Q4 shards approximately 22.5 GB before runtime state, caches, and operating-system memory.
 - macOS with working Metal support.
 - A full Xcode installation at `/Applications/Xcode.app`. Command Line Tools alone do not supply the required Metal compiler on the reference machine.
 - A current Rust toolchain.

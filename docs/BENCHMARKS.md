@@ -1782,6 +1782,34 @@ A bounded 8K fixed64 run now completes instead of timing out. One warmup and one
 
 Longer decode is also exercised at 4K with 256 output tokens. Gigapepyaka's warmup and measured hashes match at `67a4cfcb4276c23df7ac30ccd9aa8da29fc8ef9e1379a024a0c99d9846bca453`; the measured run records **29.14 s TTFT**, **24.9 decode tok/s**, **38.64 s round trip**, and **6.6 round-trip output tok/s**. Applerum records **9.22 s TTFT**, **41.5 decode tok/s**, **15.36 s round trip**, and **16.7 round-trip output tok/s**, with hash `fe40414cef46779284bef69e72ea3ebc08fabb0e054d8173be0d06b7d1ebd47d`. This verifies 255 post-prefill decode steps without a crash or internal output mismatch, while confirming that long-decode parity remains open. Raw reports are `target/long-context-f1c153e/4096-decode256.json` and `target/applerum-4096-decode256.json`.
 
+## Q4 model support and baseline
+
+The lesa80 Q4 checkpoint at revision `219bd7a1fa06750b9234f081a4e730d57bb62629` is downloaded once under `$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q4`. All five model shards and the DFlash draft match their published SHA-256 values. `giga inspect` validates 54,898 tensors as affine 4-bit with 64-element groups, and the Russian seven-token output IDs match applerum exactly. Custom Q8-only expert branches are gated off; lower-bit stock GatherQMM works in sorted and unsorted chunk paths. Raw reports are `target/q4-baseline/`.
+
+Warm rows use one warmup and three samples; cold rows are independent fresh processes with no warmup. Values are arithmetic means on the reference M4 Pro/64 GB.
+
+| Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
+|---|---|---|---:|---:|---:|---:|
+| Warm | applerum | Prefill tok/s | 474.8 | 715.3 | 750.9 | 748.3 |
+| Warm | Gigapepyaka | Prefill tok/s | 442.7 | 695.5 | 708.8 | **762.5** |
+| Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
+| Warm | Gigapepyaka | TTFT s | 0.29 | 0.74 | 1.44 | **2.69** |
+| Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
+| Cold | Gigapepyaka | Prefill tok/s | 404.7 | 655.2 | 700.6 | 456.9 |
+| Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
+| Cold | Gigapepyaka | TTFT s | 0.32 | 0.78 | 1.46 | 4.48 |
+
+| Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
+|---|---|---:|---:|---|
+| Warm | applerum | 61.6 | 56.7 | `521f6c4a693679caea3076c96c41a5f80b4cf3628e79741cab8a9ae4080db93f` |
+| Warm | Gigapepyaka | **63.1** | **59.2** | `65373f7f877e65d094852670c9e6b5a30587bbf80fc41c9c9951e87ca20f874d` |
+| Cold | applerum | 61.7 | 55.1 | `521f6c4a693679caea3076c96c41a5f80b4cf3628e79741cab8a9ae4080db93f` |
+| Cold | Gigapepyaka | **64.0** | **57.7** | `65373f7f877e65d094852670c9e6b5a30587bbf80fc41c9c9951e87ca20f874d` |
+
+Warm peaks are 21.05 GiB for Gigapepyaka and 20.26 GiB for applerum. Every measured sample and warmup is internally repeatable. The engines have different fixed64 hashes despite identical seven-token acceptance IDs; cross-engine comparison therefore records, but does not assume, universal token equivalence.
+
+A lower-precision compiled-MLP experiment preserves those hashes but is not promoted. Candidate/control prefill is 444.5/442.7 at 128, 676.7/695.5 at 512, and 691.5/708.8 tok/s at 1024; fixed64 is effectively neutral at 63.0/63.1 tok/s. The 512 and 1K regressions outweigh the slight 128 gain. Raw reports are `target/q4-mlp-compile/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

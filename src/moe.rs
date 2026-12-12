@@ -1300,6 +1300,7 @@ impl GroupedExperts {
     ) -> Result<(Array, Option<Array>)> {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
+        let q8 = self.gate_proj.bits == 8;
         let stock_rhs = sorted && gather_rhs && prefer_stock_rhs(tokens, warm_prefill);
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
@@ -1316,7 +1317,7 @@ impl GroupedExperts {
         } else {
             (ids, token_indices, None, None)
         };
-        if sorted && !stock_rhs {
+        if sorted && q8 && !stock_rhs {
             if let Some(output) = self.gate_proj.gather_tiled_whole(
                 &self.up_proj,
                 &self.down_proj,
@@ -1333,7 +1334,7 @@ impl GroupedExperts {
                 };
             }
         }
-        let fused_hidden = if sorted && !stock_rhs {
+        let fused_hidden = if sorted && q8 && !stock_rhs {
             self.gate_proj
                 .gather_tiled_swiglu(&self.up_proj, &input, &ids, Some(&lhs_indices))?
         } else {
@@ -1342,7 +1343,7 @@ impl GroupedExperts {
         let hidden = match fused_hidden {
             Some(hidden) => hidden,
             None => {
-                let paired = if sorted && !stock_rhs {
+                let paired = if sorted && q8 && !stock_rhs {
                     self.gate_proj.gather_tiled_pair(
                         &self.up_proj,
                         &input,
@@ -1356,6 +1357,7 @@ impl GroupedExperts {
                     Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
                     None if gather_rhs
                         && sorted
+                        && q8
                         && stock_rhs
                         && stock_offset_all_enabled(tokens, warm_prefill)
                         && ordered_offset_enabled(tokens, warm_prefill) =>
@@ -1369,7 +1371,7 @@ impl GroupedExperts {
                     None if gather_rhs && sorted => {
                         let gathered = input.take_axis(&lhs_indices, 0)?;
                         let (gate, up) =
-                            if stock_rhs && stock_offset_all_enabled(tokens, warm_prefill) {
+                            if q8 && stock_rhs && stock_offset_all_enabled(tokens, warm_prefill) {
                                 let tile_rows = stock_offset_tile_rows(tokens, warm_prefill);
                                 (
                                     self.gate_proj.gather_offset_down_with_tile_rows(
@@ -1405,7 +1407,8 @@ impl GroupedExperts {
             }
         };
         let hidden = hidden.reshape(&[slots, 1, -1])?;
-        let output = if stock_rhs
+        let output = if q8
+            && stock_rhs
             && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
                 || stock_offset_all_enabled(tokens, warm_prefill))
         {
