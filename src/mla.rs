@@ -1,4 +1,8 @@
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 use mlx_rs::{
     Array, Dtype, array,
@@ -13,6 +17,20 @@ use crate::ops::{GatedNorm, Linear, RMS_EPSILON, yarn_frequencies};
 pub const GIGACHAT4_INDEX_TOPK: i32 = 2048;
 const HISTORY_CAPACITY_STEP: i32 = 256;
 const HISTORY_CAPACITY_THRESHOLD: i32 = 2048;
+static MLA_PROFILE_CALL: AtomicU64 = AtomicU64::new(0);
+
+fn profile_mla_phase(call: Option<u64>, phase: &str, value: &Array, start: Instant) -> Result<()> {
+    if let Some(call) = call {
+        transforms::eval([value])?;
+        eprintln!(
+            "GIGA_MLA_DETAIL call={} phase={} seconds={:.6}",
+            call,
+            phase,
+            start.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MlaConfig {
@@ -462,6 +480,18 @@ impl Mla {
     pub fn decode_token(&self, x: &Array, state: &mut MlaState) -> Result<Array> {
         validate_array("x", x, &[self.config.hidden_size])?;
         state.validate(&self.config)?;
+        let profile_call = std::env::var_os("GIGA_PROFILE_MLA")
+            .map(|_| MLA_PROFILE_CALL.fetch_add(1, Ordering::Relaxed))
+            .filter(|call| {
+                static SKIP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                let skip = *SKIP.get_or_init(|| {
+                    std::env::var("GIGA_PROFILE_MLA_SKIP")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0)
+                });
+                *call >= skip
+            });
         let position = state.next_position();
 
         let latent = self
@@ -526,13 +556,19 @@ impl Mla {
         let (keys, values, index_keys) = state.history()?;
 
         let (attended, mode, selected_indices) = if applerum_prefill_enabled() {
+            let selection_start = Instant::now();
             let selected_indices = if history_len > self.config.index_topk {
-                Some(self.sparse_indices(x, &latent, &index_keys, position)?)
+                Some(self.sparse_indices(x, &latent, &index_keys, position, profile_call)?)
             } else {
                 None
             };
+            if let Some(selected) = &selected_indices {
+                profile_mla_phase(profile_call, "dsa", selected, selection_start)?;
+            }
+            let attention_start = Instant::now();
             let attended =
                 self.absorbed_decode_attention(&q_nope, &q_rope, state, selected_indices.as_ref())?;
+            profile_mla_phase(profile_call, "absorbed", &attended, attention_start)?;
             let mode = if selected_indices.is_some() {
                 AttentionMode::Sparse
             } else {
@@ -562,7 +598,9 @@ impl Mla {
             )?;
             (attended, mode, selected_indices)
         };
+        let output_start = Instant::now();
         let output = self.gated_output(x, &attended)?;
+        profile_mla_phase(profile_call, "gated_output", &output, output_start)?;
 
         state.last_attention_mode = Some(mode);
         state.last_selected_indices = selected_indices;
@@ -898,7 +936,9 @@ impl Mla {
         latent: &Array,
         index_keys: &Array,
         position: i32,
+        profile_call: Option<u64>,
     ) -> Result<Array> {
+        let query_start = Instant::now();
         let index_query = self
             .weights
             .indexer
@@ -906,6 +946,9 @@ impl Mla {
             .forward(latent)?
             .reshape(&[self.config.index_num_heads, self.config.index_head_dim])?;
         let index_query = self.rotary_prefix(&index_query, position)?;
+        profile_mla_phase(profile_call, "dsa_query", &index_query, query_start)?;
+
+        let weights_start = Instant::now();
         let index_weights = self.weights.indexer.weights_proj.forward(x)?;
         let index_weights = if applerum_prefill_enabled() {
             index_weights
@@ -914,13 +957,27 @@ impl Mla {
         } else {
             index_weights.as_dtype(Dtype::Float32)?
         };
-        sparse_indices_from_index_scaled(
-            index_keys,
-            &index_query,
-            &index_weights,
-            self.config.index_topk,
-            1.0 / (self.config.index_head_dim as f32).sqrt(),
-        )
+        profile_mla_phase(profile_call, "dsa_weights", &index_weights, weights_start)?;
+
+        let qk_start = Instant::now();
+        let relevance = index_keys.matmul(index_query.t())?;
+        profile_mla_phase(profile_call, "dsa_qk", &relevance, qk_start)?;
+
+        let relu_start = Instant::now();
+        let relevance = ops::maximum(relevance, array!(0.0).as_dtype(Dtype::Bfloat16)?)?
+            .as_dtype(Dtype::Float32)?;
+        profile_mla_phase(profile_call, "dsa_relu", &relevance, relu_start)?;
+
+        let reduce_start = Instant::now();
+        let relevance = relevance
+            .matmul(&index_weights)?
+            .multiply(array!(1.0 / (self.config.index_head_dim as f32).sqrt()))?;
+        profile_mla_phase(profile_call, "dsa_head_reduce", &relevance, reduce_start)?;
+
+        let selection_start = Instant::now();
+        let selected = select_dsa_indices(&relevance, self.config.index_topk)?;
+        profile_mla_phase(profile_call, "dsa_top_k", &selected, selection_start)?;
+        Ok(selected)
     }
 
     fn sparse_history(

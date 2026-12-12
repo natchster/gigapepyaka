@@ -784,8 +784,19 @@ impl GigaChat4 {
             .take_axis(&index, 0)?
             .reshape(&[HIDDEN_SIZE])?;
         let mut features = Vec::with_capacity(DFLASH_TARGET_LAYERS.len());
-        let profile = std::env::var_os("GIGA_PROFILE_DECODE").is_some()
-            && DECODE_PROFILE_STEP.fetch_add(1, Ordering::Relaxed) < 2;
+        let profile = if std::env::var_os("GIGA_PROFILE_DECODE").is_some() {
+            static SKIP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let skip = *SKIP.get_or_init(|| {
+                std::env::var("GIGA_PROFILE_DECODE_SKIP")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0)
+            });
+            let step = DECODE_PROFILE_STEP.fetch_add(1, Ordering::Relaxed);
+            (skip..skip + 2).contains(&step)
+        } else {
+            false
+        };
         for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
             if profile {
                 let start = Instant::now();
