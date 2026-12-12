@@ -1816,6 +1816,14 @@ Q4/Q6 custom packed-tile and unsorted probes were rejected before promotion. The
 
 An earlier FP32 masked-attention attempt reached 55.01 s at Q6 4K and changed the hash, so it was removed. Correcting RoPE scaling to multiply Q before the BF16 matmul was essential: it increased applerum agreement from 9 to 32 initial output IDs. Absorbed latent decode then raised Q6 decode from 28.1 to 44.1 tok/s. The remaining Q6 output difference is documented rather than hidden.
 
+### Q8 blocked-selection and outlier recheck
+
+A synchronized 16K profile of the opt-in graph takes **55.05 s** and attributes 33.35 s to eight MLA attention calls, 8.93 s to 24 GDN attention calls, and 12.02 s to feedforward. This is attribution, not a replacement for the 40.67 s production wired-48 result. The largest structural difference from applerum is its 256-query batched DSA scorer versus this graph's per-token selection.
+
+A temporary `GIGA_DSA_BLOCK=256` prototype tested both broadcast QK and a narrower path that retained every per-token QK/weighted reduction while batching only argpartition. A multihead causal unit fixture matched per-token indices bitwise, and explicit verification reported exact selected IDs in all 64 real 4K blocks. Nevertheless, candidate fixed64 output differed from the paired control in both cold and warm runs. Restoring per-token mask stacking did not fix the mismatch and slowed the candidate. The initial broadcast screen reached 6.98 s TTFT and 42.2 decode tok/s, but its numerical rejection and unstable controls preclude a speed claim. The prototype and diagnostic were removed. Raw reports are `target/q8-dsa-block/`; the profile is `target/q8-16k-profile/`.
+
+The exact 8K graph was also rechecked after these experiments. Two unforced runs retain hash `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce` but regress to **81.97 s / 2.9 decode tok/s** and **123.15 s / 1.4 tok/s**. The second run observed 36% system-wide memory free; after exit the host recovered to 92%, with no thermal or performance warning. A wired-48 recheck retains the hash and recovers to **21.50 s / 30.1 tok/s**, still behind applerum's 16.84/40.8. These results do not replace the historical clean **16.23 s / 32.1 tok/s** row or establish a stable win. They localize no new hardware limit and leave the outlier trigger unresolved.
+
 ## Q4 model support and baseline
 
 The lesa80 Q4 checkpoint at revision `219bd7a1fa06750b9234f081a4e730d57bb62629` is downloaded once under `$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q4`. All five model shards and the DFlash draft match their published SHA-256 values. `giga inspect` validates 54,898 tensors as affine 4-bit with 64-element groups, and the Russian seven-token output IDs match applerum exactly. Custom Q8-only expert branches are gated off; lower-bit stock GatherQMM works in sorted and unsorted chunk paths. Raw reports are `target/q4-baseline/`.

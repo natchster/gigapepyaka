@@ -124,7 +124,7 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | Q6 fixed64 | 55.1 warm decode / 51.3 round-trip tok/s | 52.8 / 48.3 tok/s, applerum | Retain the Q6 lead and recheck tails |
 | Q6 prefill | 425.7/674.0/676.8/736.8 tok/s at 128/512/1K/2K | 447.1/681.5/678.5/661.2 tok/s, applerum | Close the 128 gap and retain warm-2K/cold-short leads |
 | 4K prefill / decode | Default 28.74 s / 22.9 tok/s; opt-in graph 7.31 s / 37.1 tok/s | 9.80 s / 41.6 tok/s, applerum | Q8 opt-in graph leads TTFT with exact hash; absorbed-decode gap remains |
-| 8K prefill / decode | Default 110.27 s / 18.5 tok/s; opt-in graph 16.23 s / 32.1 tok/s | 16.84 s / 40.8 tok/s, applerum | Q8 opt-in graph leads TTFT slightly with exact hash; decode gap remains |
+| 8K prefill / decode | Default 110.27 s / 18.5 tok/s; opt-in graph 16.23 s / 32.1 tok/s | 16.84 s / 40.8 tok/s, applerum | Historical clean TTFT win with exact hash; later outliers prevent a stability claim; decode gap remains |
 | Q6 16K | Wired 36.99 s TTFT / 29.7 decode tok/s, same applerum hash | 37.35 s / 45.8 tok/s | Small TTFT win; decode work remains |
 | Q4 16K | Wired 42.75 s TTFT / 49.9 decode tok/s, same applerum hash | 37.84 s / 44.3 tok/s | Decode win; prefill work remains |
 | Q8 16K | Wired 40.67 s TTFT / 18.5 decode tok/s | 37.92 s / 39.9 tok/s | Wired pinning is a large improvement; DSA/decode gap remains |
