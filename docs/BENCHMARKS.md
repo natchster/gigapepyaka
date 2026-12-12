@@ -1883,8 +1883,8 @@ No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4
 |---|---|---:|---:|---|
 | Warm | applerum | 52.8 | 48.3 | `168d71cbb9aef656aed8395bbd3e18a82427269b855a81f45526a6d0daef55ae` |
 | Warm | Gigapepyaka | **55.1** | **51.3** | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
-| Cold | applerum | 52.6 | **36.5** | `168d71cbb9aef656aed8395bbd3e18a82427269b855a81f45526a6d0daef55ae` |
-| Cold | Gigapepyaka | **54.1** | 35.3 | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
+| Cold | applerum | 49.0 | 29.0 | `168d71cbb9aef656aed8395bbd3e18a82427269b855a81f45526a6d0daef55ae` |
+| Cold | Gigapepyaka | **52.0** | **30.7** | `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324` |
 
 Warm peaks are 29.80 GiB for Gigapepyaka and 28.89 GiB for applerum. The warm-2K output hash is the established `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. Every measured run is internally repeatable. The 2K cold regression is retained and not replaced by the much faster warm result.
 
@@ -1963,6 +1963,25 @@ A synchronized cold single-chunk Q6 2K profile takes 6.71 s and assigns 4.97 s t
 The actual cold 2048 gate/up path used GatherQMV because sorted-RHS policy excluded cold 2048. Enabling stock sorted-RHS matrix execution preserves the exact hash and improves fresh ABBA from 320.9 to **620.2 tok/s**. This differs from the neutral chunked-1024 experiment. On top of sorted RHS, prepare/shifted screens reach 629.7/624.7 tok/s, while output norm and offset regress independently. The full warm-style combination reaches 634.4 tok/s in its screen and is retained as a bundle candidate, not as a sum of independent gains.
 
 A matched current-host campaign modified the ignored applerum harness to accept the same 2048 chunk size. Correctly configured full-candidate means are 614.8/632.4 tok/s versus applerum's 610.6/626.9 in two rounds, with exact shared hash. However, earlier applerum references reach 673.5 tok/s, and later unforced/flagged Q6 runs slow to 573.4/562.1 tok/s. The transient matched reversal is therefore not a stable parity claim and does not replace the established reference. Four final unforced defaults average **573.4 tok/s / 3.57 s TTFT**, improving the old core 324.0/6.32 row but remaining behind applerum's 673.5/3.04. Raw reports and the profile are `target/q6-cold2k-profile/`; a candidate run missing the RHS flag was explicitly discarded as a configuration error.
+
+## 0.9.3 matched gap audit and Q6 cold round-trip win
+
+Two fresh-process rounds compare Q6 cold fixed64 with applerum using the same explicit 19 input IDs and 64 outputs. Gigapepyaka/applerum decode means are 51.54/49.15 and 52.42/48.94 tok/s; round-trip means are 30.75/29.22 and 30.56/28.82 tok/s. The pooled core row is therefore **52.0 decode / 30.7 round-trip tok/s** versus **49.0/29.0**, with TTFT 0.88/0.92 s and the established distinct hashes. This closes the cold-round-trip cell. Raw reports are `target/q6-cold-roundtrip/`.
+
+The remaining matched prefill audit uses two fresh processes per engine and excludes applerum warmup records. All output hashes are internally stable. Current means are:
+
+| Cell | Applerum tok/s | Gigapepyaka tok/s | Result |
+|---|---:|---:|---|
+| Q4 warm 1K | 711.0 | 694.1 | Behind |
+| Q4 cold 2K, chunked 1024 | 719.7 | 685.5 | Behind |
+| Q6 warm 128 | 439.1 | 415.1 | Behind |
+| Q6 warm 512 | 662.3 | 645.6 | Behind |
+| Q6 warm 1K | 680.7 | 679.6 | Behind narrowly |
+| Q6 cold 2K, chunked 1024 | 668.2 | 614.1 | Behind |
+
+A warm-1K screen tests fused prepare, residual fusion, compiled routing, and their combination. Q4's best prepare screen is 729.7 versus 721.6 control tok/s, but full ABBA reverses from 719.5/713.0 to 718.4/727.2 control/candidate, so no promotion follows. Every Q6 variant regresses, including the combined 608.6 versus 677.9 tok/s. Raw reports are `target/matched-remaining/` and `target/warm1k-matrix/`.
+
+The current Q6 16K wired graph produces applerum's exact hash but reaches **52.60 s TTFT / 26.0 decode tok/s**, versus applerum's **39.90/43.0**. The historical 36.99/37.35 TTFT win did not reproduce. Temporary synchronized decode instrumentation attributes about 2–3 ms per MLA layer to DSA selection and a similar amount to absorbed attention. Both require optimization; the instrumentation was removed. Raw evidence is `target/long-current/`.
 
 ## Numerical and measurement limitations
 

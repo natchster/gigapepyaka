@@ -899,3 +899,11 @@ Cold single-chunk Q6 2048 still used GatherQMV for gate/up, unlike matrix execut
 The full shifted/prepare/output-norm/offset bundle is enabled for cold Q6 2048 after screening, but the results are host-sensitive. A correctly configured matched campaign gives 614.8/632.4 candidate versus 610.6/626.9 current applerum tok/s in two rounds. Later candidate runs slow to 573.4/562.1, while the established applerum row is 673.5. No parity claim is made. The final core row improves from 324.0 to 573.4 tok/s, and the remaining Q6 cold-2K gap stays open.
 
 Future work should capture native kernel names and per-phase GPU time for both engines in one quiet campaign. A stock-layout correction of this size does not imply that the remaining gap needs a similarly simple fix; the offset and two-launch failures still constrain the next MoE steps.
+
+## 32. Matched applerum audit and long-decode attribution
+
+Q6 cold fixed64 is the first closed cell in this phase: two matched rounds pool to 52.0 decode / 30.7 round-trip tok/s versus applerum's 49.0/29.0, with TTFT 0.88 versus 0.92 s and exact per-engine hashes. The README uses this fresh matched campaign rather than the older 54.1/35.3 versus 52.6/36.5 rows.
+
+The remaining prefill cells still trail after a measured-only current-host audit. Q4 warm 1K is 694.1 versus 711.0 tok/s; Q4 chunked cold 2K is 685.5 versus 719.7; Q6 warm 128/512/1K are 415.1/645.6/679.6 versus 439.1/662.3/680.7; Q6 chunked cold 2K is 614.1 versus 668.2. Fused Q4 preparation has one negative and one positive ABBA round, and all Q6 warm-1K candidates regress. None is promoted.
+
+Current Q6 16K output matches applerum, but Gigapepyaka reaches 52.60 s TTFT and 26.0 decode tok/s versus 39.90/43.0. Temporary per-MLA synchronization assigns approximately 2–3 ms to DSA selection and 2–3 ms to absorbed attention per layer. Both matter; there is no single dominant MoE-only remedy. The next viable long-context step is a custom exact fused DSA or absorbed-attention schedule with per-operation parity, not another short-prefill policy flag.
