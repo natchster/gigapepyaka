@@ -1875,9 +1875,9 @@ No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4
 | Warm | applerum | TTFT s | 0.29 | 0.75 | 1.51 | 3.10 |
 | Warm | Gigapepyaka | TTFT s | 0.30 | 0.76 | **1.51** | **2.78** |
 | Cold | applerum | Prefill tok/s | 209.7 | 482.6 | 579.7 | **673.5** |
-| Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | 324.0 |
+| Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | 573.4 |
 | Cold | applerum | TTFT s | 0.61 | 1.06 | 1.77 | **3.04** |
-| Cold | Gigapepyaka | TTFT s | **0.55** | **1.04** | **1.62** | 6.32 |
+| Cold | Gigapepyaka | TTFT s | **0.55** | **1.04** | **1.62** | 3.57 |
 
 | Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
 |---|---|---:|---:|---|
@@ -1955,6 +1955,14 @@ The cold-2K matrix first isolates GDN changes. Q4 control/shifted/prepare/combin
 Adding sorted-RHS offset experts is shape-specific. Q4's shifted control/candidate screen is 636.7/719.3 tok/s, followed by cold ABBA means of 689.2/717.3 and 690.1/713.3. The Q6 offset combination instead regresses from 572.9 to 561.6 tok/s. BM24/32 regress at Q4 2K. Metal output norm adds a further paired gain: 706.4/717.2 and 692.2/698.0 tok/s in two rounds. Residual fusion, final-row pruning, compiled routing, and their combination all regress and remain excluded.
 
 The promoted Q4 bundle applies shifted convolution, sorted-RHS BM16 offset experts, and Metal output norm to cold 1024- and 2048-token execution. Four fresh cold 1K defaults average **727.9 tok/s / 1.41 s TTFT**, exceeding applerum's 719.0/1.42 with exact hash `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b`. Four chunked cold 2K defaults average 703.5 tok/s; single-chunk cold 2K improves this to **730.5 tok/s / 2.80 s TTFT**, still behind applerum's 734.8/2.79. Two earlier flagged single-chunk rounds reached 736.6/740.2 tok/s, but a final flagged check and the unforced defaults are slower, so no narrow win is claimed. All output hashes match. Raw reports are `target/cold2k-matrix/`.
+
+## 0.9.2 Q6 cold-2K dispatch correction
+
+A synchronized cold single-chunk Q6 2K profile takes 6.71 s and assigns 4.97 s to feedforward, 1.61 s to attention, and 0.11 s to the four norm/residual categories, with only 75 feedforward page faults. This rules out treating first-touch memory as the main feedforward cost; it is synchronized attribution, not production throughput.
+
+The actual cold 2048 gate/up path used GatherQMV because sorted-RHS policy excluded cold 2048. Enabling stock sorted-RHS matrix execution preserves the exact hash and improves fresh ABBA from 320.9 to **620.2 tok/s**. This differs from the neutral chunked-1024 experiment. On top of sorted RHS, prepare/shifted screens reach 629.7/624.7 tok/s, while output norm and offset regress independently. The full warm-style combination reaches 634.4 tok/s in its screen and is retained as a bundle candidate, not as a sum of independent gains.
+
+A matched current-host campaign modified the ignored applerum harness to accept the same 2048 chunk size. Correctly configured full-candidate means are 614.8/632.4 tok/s versus applerum's 610.6/626.9 in two rounds, with exact shared hash. However, earlier applerum references reach 673.5 tok/s, and later unforced/flagged Q6 runs slow to 573.4/562.1 tok/s. The transient matched reversal is therefore not a stable parity claim and does not replace the established reference. Four final unforced defaults average **573.4 tok/s / 3.57 s TTFT**, improving the old core 324.0/6.32 row but remaining behind applerum's 673.5/3.04. Raw reports and the profile are `target/q6-cold2k-profile/`; a candidate run missing the RHS flag was explicitly discarded as a configuration error.
 
 ## Numerical and measurement limitations
 

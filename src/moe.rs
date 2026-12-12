@@ -1327,6 +1327,7 @@ impl GroupedExperts {
         static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sorted =
             *SORTED.get_or_init(|| std::env::var("GIGA_MOE_PREFILL").as_deref() != Ok("unsorted"));
+        let q6_cold_rhs = self.gate_proj.bits == 6 && x.shape()[0] == 2048 && !warm_prefill;
         self.forward_gather_chunk_ordered(
             x,
             ids,
@@ -1334,7 +1335,8 @@ impl GroupedExperts {
             gather_rhs_enabled(x.shape()[0], warm_prefill)
                 || (self.gate_proj.bits == 4
                     && matches!(x.shape()[0], 1024 | 2048)
-                    && !warm_prefill),
+                    && !warm_prefill)
+                || q6_cold_rhs,
             warm_prefill,
         )
     }
@@ -1354,10 +1356,13 @@ impl GroupedExperts {
             && (tokens == 512
                 || (matches!(tokens, 1024 | 2048) && !warm_prefill)
                 || q4_offset_all_enabled());
-        let q6_offset_all = self.gate_proj.bits == 6 && q6_offset_all_enabled();
+        let q6_offset_all = self.gate_proj.bits == 6
+            && ((tokens == 2048 && !warm_prefill) || q6_offset_all_enabled());
+        let q6_cold_rhs = self.gate_proj.bits == 6 && tokens == 2048 && !warm_prefill;
         let stock_rhs = sorted
             && gather_rhs
             && (prefer_stock_rhs(tokens, warm_prefill)
+                || q6_cold_rhs
                 || (tokens == 2048 && (q4_offset_all || q6_offset_all)));
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;

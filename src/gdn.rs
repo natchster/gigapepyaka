@@ -452,6 +452,7 @@ impl GatedDeltaNet {
                 tokens as usize,
                 prompt_tokens,
                 self.prefill_warm.get(),
+                self.weights.in_proj_qkvz.bits(),
             );
         let (prepared, q, k, v, b, a) = if use_fused_prologue {
             let (b, a) = project_ba()?;
@@ -655,7 +656,7 @@ fn metal_output_norm_default(
         || (!warm_prefill
             && tokens == prompt_tokens
             && ((quantization_bits == 4 && matches!(tokens, 128 | 512 | 1024 | 2048))
-                || (quantization_bits == 6 && tokens == 128)))
+                || (quantization_bits == 6 && matches!(tokens, 128 | 2048))))
 }
 
 fn legacy_convolution_enabled() -> bool {
@@ -671,7 +672,9 @@ fn shifted_convolution_enabled(tokens: usize, warm_prefill: bool, quantization_b
     let enabled = forced
         || (automatic
             && ((warm_prefill && tokens == 2048)
-                || (!warm_prefill && quantization_bits == 4 && matches!(tokens, 1024 | 2048))));
+                || (!warm_prefill
+                    && ((quantization_bits == 4 && matches!(tokens, 1024 | 2048))
+                        || (quantization_bits == 6 && tokens == 2048)))));
     enabled
 }
 
@@ -910,7 +913,12 @@ fn chunked_prefill_default(tokens: usize) -> bool {
     tokens >= 512
 }
 
-fn fused_prefill_prologue_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
+fn fused_prefill_prologue_enabled(
+    tokens: usize,
+    prompt_tokens: usize,
+    warm_prefill: bool,
+    quantization_bits: u8,
+) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_GDN_PREPARE").as_deref() {
         Ok("fused") => Some(true),
@@ -921,7 +929,8 @@ fn fused_prefill_prologue_enabled(tokens: usize, prompt_tokens: usize, warm_pref
         (96..=176).contains(&tokens)
             || (256..=384).contains(&tokens)
             || (tokens == 512 && prompt_tokens == 512)
-            || (warm_prefill && tokens == 2048 && prompt_tokens == 2048),
+            || (warm_prefill && tokens == 2048 && prompt_tokens == 2048)
+            || (!warm_prefill && quantization_bits == 6 && tokens == 2048 && prompt_tokens == 2048),
     )
 }
 

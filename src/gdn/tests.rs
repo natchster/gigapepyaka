@@ -377,34 +377,32 @@ fn chunked_prefill_default_starts_above_the_text_fixture_range() {
 fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
     for tokens in 1..=512 {
         assert_eq!(
-            fused_prefill_prologue_enabled(tokens, tokens, false),
+            fused_prefill_prologue_enabled(tokens, tokens, false, 8),
             (96..=176).contains(&tokens) || (256..=384).contains(&tokens) || tokens == 512,
             "tokens={tokens}"
         );
     }
     for tokens in [1024, 2048] {
         assert!(
-            !fused_prefill_prologue_enabled(tokens, tokens, false),
+            !fused_prefill_prologue_enabled(tokens, tokens, false, 8),
             "tokens={tokens}"
         );
     }
-    assert!(!fused_prefill_prologue_enabled(512, 2048, false));
-    assert!(!fused_prefill_prologue_enabled(1024, 2048, false));
-    assert!(!fused_prefill_prologue_enabled(2048, 2048, false));
-    assert!(fused_prefill_prologue_enabled(2048, 2048, true));
+    assert!(!fused_prefill_prologue_enabled(512, 2048, false, 8));
+    assert!(!fused_prefill_prologue_enabled(1024, 2048, false, 8));
+    assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 8));
+    assert!(fused_prefill_prologue_enabled(2048, 2048, false, 6));
+    assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 4));
+    assert!(fused_prefill_prologue_enabled(2048, 2048, true, 8));
 }
 
 #[test]
-fn shifted_convolution_default_is_warm_or_cold_q4_2048_only() {
+fn shifted_convolution_default_is_warm_or_qualified_cold_lower_bit() {
     assert!(shifted_convolution_enabled(2048, true, 8));
     assert!(shifted_convolution_enabled(1024, false, 4));
     assert!(shifted_convolution_enabled(2048, false, 4));
-    for (tokens, warm_prefill, bits) in [
-        (2048, false, 6),
-        (2048, false, 8),
-        (1024, true, 4),
-        (19, false, 4),
-    ] {
+    assert!(shifted_convolution_enabled(2048, false, 6));
+    for (tokens, warm_prefill, bits) in [(2048, false, 8), (1024, true, 4), (19, false, 4)] {
         assert!(!shifted_convolution_enabled(tokens, warm_prefill, bits));
     }
 }
@@ -522,7 +520,7 @@ fn metal_output_norm_default_covers_lower_bit_warm_single_chunks() {
             let expected = if bits == 4 {
                 matches!(tokens, 128 | 512 | 1024 | 2048)
             } else {
-                tokens == 128
+                matches!(tokens, 128 | 2048)
             };
             assert_eq!(
                 metal_output_norm_default(tokens, tokens, false, bits),

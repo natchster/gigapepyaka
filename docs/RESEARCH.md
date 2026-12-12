@@ -891,3 +891,11 @@ The largest remaining short-context gaps are cold Q4/Q6 2K. An initial GDN matri
 The resulting cold Q4 bundle is enabled at 1024/2048 tokens. Cold 1K reaches 727.9 tok/s and 1.41 s TTFT, narrowly beating applerum's 719.0/1.42. Cold single-chunk 2K reaches 730.5 tok/s and 2.80 s across four unforced defaults, still behind 734.8/2.79. Earlier flagged rounds above 734.8 are retained but are not presented as a stable win. Q6 cold 2K and its preparation/offset candidates remain open.
 
 This campaign also caught a benchmark-policy trap: an explicit 1024 chunk size splits a 2048 prompt into two chunks, so tokens==2048 policy predicates never execute. Logging the dispatch exposed the mismatch before promotion. Future comparisons must record both total prompt and current chunk and test the automatic single-chunk path separately.
+
+## 31. Q6 cold-2K matrix-dispatch correction
+
+Cold single-chunk Q6 2048 still used GatherQMV for gate/up, unlike matrix execution in the sorted-RHS path. Synchronized profiling assigns 4.97 of 6.71 s to feedforward with few faults, making MoE—not first-touch paging—the dominant target. Stock sorted RHS improves the fresh cold pair from 320.9 to 620.2 tok/s with exact output. This is separate from the neutral two-chunk result and confirms that total prompt size and current chunk size must both enter dispatch analysis.
+
+The full shifted/prepare/output-norm/offset bundle is enabled for cold Q6 2048 after screening, but the results are host-sensitive. A correctly configured matched campaign gives 614.8/632.4 candidate versus 610.6/626.9 current applerum tok/s in two rounds. Later candidate runs slow to 573.4/562.1, while the established applerum row is 673.5. No parity claim is made. The final core row improves from 324.0 to 573.4 tok/s, and the remaining Q6 cold-2K gap stays open.
+
+Future work should capture native kernel names and per-phase GPU time for both engines in one quiet campaign. A stock-layout correction of this size does not imply that the remaining gap needs a similarly simple fix; the offset and two-launch failures still constrain the next MoE steps.
