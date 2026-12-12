@@ -650,6 +650,10 @@ fn metal_output_norm_default(
             && quantization_bits != 8
             && tokens == prompt_tokens
             && matches!(tokens, 128 | 512 | 1024))
+        || (!warm_prefill
+            && tokens == prompt_tokens
+            && ((quantization_bits == 4 && matches!(tokens, 128 | 512))
+                || (quantization_bits == 6 && tokens == 128)))
 }
 
 fn legacy_convolution_enabled() -> bool {

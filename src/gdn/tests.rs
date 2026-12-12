@@ -510,7 +510,17 @@ fn metal_output_norm_default_covers_lower_bit_warm_single_chunks() {
     for bits in [4, 6] {
         for tokens in [128, 512, 1024] {
             assert!(metal_output_norm_default(tokens, tokens, true, bits));
-            assert!(!metal_output_norm_default(tokens, tokens, false, bits));
+        }
+        for tokens in [128, 512, 1024, 2048] {
+            let expected = if bits == 4 {
+                matches!(tokens, 128 | 512)
+            } else {
+                tokens == 128
+            };
+            assert_eq!(
+                metal_output_norm_default(tokens, tokens, false, bits),
+                expected
+            );
         }
         assert!(!metal_output_norm_default(1024, 2048, true, bits));
         assert!(!metal_output_norm_default(2048, 1024, true, bits));

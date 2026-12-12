@@ -665,6 +665,72 @@ fn expert_offset_down_matches_stock_bitwise_at_gigachat_shape() {
     }
 }
 
+fn assert_q4_batch_gate_up_close(
+    gate: &GroupedLinear,
+    up: &GroupedLinear,
+    ids: &[u32],
+    max_abs: f32,
+) {
+    let rows = ids.len() as i32;
+    let inputs = gate.weight.shape()[2] * 8;
+    let values = (0..rows as usize * inputs as usize)
+        .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[rows, 1, inputs]);
+    let ids = Array::from_slice(ids, &[rows]);
+    let expected_gate = gate.gather_mlx(&x, &ids, None, true).unwrap();
+    let expected_up = up.gather_mlx(&x, &ids, None, true).unwrap();
+    let expected = clipped_swiglu(&expected_gate, &expected_up)
+        .unwrap()
+        .reshape(&[rows, 1, gate.weight.shape()[1]])
+        .unwrap();
+    let actual = q4_batch::gate_up(gate, up, &x, &ids).unwrap();
+    assert_grouped_close(&actual, &expected, max_abs);
+}
+
+fn assert_q4_batch_down_close(linear: &GroupedLinear, ids: &[u32], max_abs: f32) {
+    let rows = ids.len() as i32;
+    let inputs = linear.weight.shape()[2] * 8;
+    let values = (0..rows as usize * inputs as usize)
+        .map(|index| ((index * 13 + index / inputs as usize * 17) % 31) as f32 * 0.0625 - 0.9375)
+        .collect::<Vec<_>>();
+    let hidden = bf16_array(&values, &[rows, 1, inputs]);
+    let ids = Array::from_slice(ids, &[rows]);
+    let expected = linear.gather_mlx(&hidden, &ids, None, true).unwrap();
+    let actual = q4_batch::down(linear, &hidden, &ids).unwrap();
+    assert_grouped_close(&actual, &expected, max_abs);
+}
+
+#[test]
+fn q4_batch_gate_up_and_down_cover_small_and_mixed_expert_tiles() {
+    let gate = grouped_affine_linear_with_seed(7, 64, 128, 4, 0);
+    let up = grouped_affine_linear_with_seed(7, 64, 128, 4, 1);
+    let down = grouped_affine_linear_with_seed(7, 64, 128, 4, 2);
+    for rows in [1, 2, 3, 7, 8, 9, 15, 16, 17] {
+        let ids = vec![3_u32; rows];
+        assert_q4_batch_gate_up_close(&gate, &up, &ids, 0.125);
+        assert_q4_batch_down_close(&down, &ids, 0.125);
+    }
+    let mut ids = (0..65)
+        .map(|row| ((row * 37 + row / 3) % 7) as u32)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_q4_batch_gate_up_close(&gate, &up, &ids, 0.125);
+    assert_q4_batch_down_close(&down, &ids, 0.125);
+}
+
+#[test]
+fn q4_batch_gate_up_and_down_cover_gigachat_projection_shapes() {
+    let gate = grouped_affine_linear_with_seed(192, 768, 2560, 4, 0);
+    let up = grouped_affine_linear_with_seed(192, 768, 2560, 4, 1);
+    let down = grouped_affine_linear_with_seed(192, 2560, 768, 4, 2);
+    let ids = (0..192)
+        .flat_map(|expert| std::iter::repeat_n(expert as u32, expert % 10))
+        .collect::<Vec<_>>();
+    assert_q4_batch_gate_up_close(&gate, &up, &ids, 0.25);
+    assert_q4_batch_down_close(&down, &ids, 0.25);
+}
+
 #[test]
 fn tiled_gather_q8_matches_mlx_for_exhaustive_small_rows_and_tile_boundaries() {
     let linear = grouped_q8_linear(7, 65, 128);

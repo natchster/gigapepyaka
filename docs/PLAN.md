@@ -120,7 +120,7 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | 2K prefill | 755.2 tok/s warm mean; 755.8 tok/s median; 391.4 tok/s cold | 1011.9 tok/s, Splash Q8 | Preserve the promoted distribution and retain future tails |
 | 2K TTFT / memory | 2.71 s warm mean; 2.71 s median; 5.23 s cold; 40.80 GiB warm peak | 2.02 s, Splash Q8 HTTP | Preserve variability and 2048/2049 hash coverage |
 | Q4 fixed64 | 63.1 warm decode / 59.2 round-trip tok/s | 61.6 / 56.7 tok/s, applerum | Retain the Q4 lead |
-| Q4 prefill | 504.3/741.3/700.4/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | Close 1K and cold-2K gaps; retain 128/512/warm-2K leads |
+| Q4 prefill | 569.4/741.3/700.4/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | Close 1K and cold-2K gaps; retain 128/512/warm-2K leads |
 | Q6 fixed64 | 55.1 warm decode / 51.3 round-trip tok/s | 52.8 / 48.3 tok/s, applerum | Retain the Q6 lead and recheck tails |
 | Q6 prefill | 425.7/674.0/676.8/736.8 tok/s at 128/512/1K/2K | 447.1/681.5/678.5/661.2 tok/s, applerum | Close the 128 gap and retain warm-2K/cold-short leads |
 | 4K prefill / decode | Default 28.74 s / 22.9 tok/s; opt-in graph 7.31 s / 37.1 tok/s | 9.80 s / 41.6 tok/s, applerum | Q8 opt-in graph leads TTFT with exact hash; absorbed-decode gap remains |
@@ -244,7 +244,7 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 ### 7. Lower-bit 0.8.6–0.9.0 performance campaign
 
 - 0.8.6 records the fresh Q4/Q6 baseline, native dispatch matrix, and external MoE research. The requested targets are Q4 +50% and Q6 +30% per cold/warm prefill and decode cell, not an aggregate average. No external result proves those multipliers.
-- 0.8.7 promotes Q4 offset tiles at 512 after repeated warm/cold wins; 2K and the native final-block QMV patch remain unpromoted after mixed ABBA. 0.8.8 adds tested opt-in Q6 packed-tile dequantization and exact two-launch decode, but neither qualifies for defaults. 0.8.9 covers remaining cold/long-context qualifications and higher-upside packed/runtime work; 0.9.0 is the final tested release.
+- 0.8.7 promotes Q4 offset tiles at 512 after repeated warm/cold wins; 2K and the native final-block QMV patch remain unpromoted after mixed ABBA. 0.8.8 adds tested opt-in Q6 packed-tile dequantization and exact two-launch decode, but neither qualifies for defaults. 0.8.9 promotes Metal output norm only for cold Q4 128/512 and Q6 128 after two campaigns. It also promotes the MLX-LM-derived Q4 small-batch GEMV/MMA path at 128: exact hashes and repeated warm/cold gains, with 569.4 warm and 503.4 cold tok/s. The 512 batch path remains numerically rejected. Higher-upside runtime work and 0.9.0 final validation remain.
 - Cold 2K sorted-RHS layout is numerically exact but neutral in the first Q4/Q6 ABBA campaign, so it is not a remedy. Q4 offset-all is only an opt-in diagnostic until each shape passes repeated cold/warm qualification. The larger candidates are oMLX's exact two-launch M=1 path, MLX-LM's Q4 small-batch kernel, and Splash's staged packed representation; their external gains are not local forecasts.
 - Exit only after all feasible candidates have exact required outputs, repeated regime-specific measurements, and updated documentation. A target miss must identify measured bottlenecks rather than claim an unsupported hardware ceiling.
 

@@ -1257,3 +1257,441 @@ for (int i = 1; i < 8; ++i) {
 }
 out[token * H + column] = bfloat(total);
 "#;
+
+pub(super) const Q4_BATCH_COMMON: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Quantized expert tiles adapted from MLX-LM PR #2044 (MIT).
+// Copyright © 2026 Apple Inc.
+template <typename T>
+inline float q4_batch_load_x32(const device T* xp, thread float* xs) {
+    float sum = 0.0f;
+    for (uint j = 0; j < 4; ++j) {
+        float scale = 1.0f;
+        for (uint i = 0; i < 8; ++i) {
+            float value = float(xp[j * 8 + i]);
+            sum += value;
+            xs[j * 8 + i] = value * scale;
+            scale *= 0.0625f;
+        }
+    }
+    return sum;
+}
+inline float q4_batch_dot32(thread const float* xs, uint4 w) {
+    float acc = 0.0f;
+    for (uint j = 0; j < 4; ++j) {
+        uint word = w[j];
+        for (uint i = 0; i < 8; ++i) {
+            acc += xs[j * 8 + i] * float(word & (0xFu << (4 * i)));
+        }
+    }
+    return acc;
+}
+inline void q4_batch_dot2_32(
+    thread const float* xa,
+    thread const float* xb,
+    uint4 w,
+    thread float& da,
+    thread float& db
+) {
+    float a = 0.0f;
+    float b = 0.0f;
+    for (uint j = 0; j < 4; ++j) {
+        uint word = w[j];
+        for (uint i = 0; i < 8; ++i) {
+            float q = float(word & (0xFu << (4 * i)));
+            a += xa[j * 8 + i] * q;
+            b += xb[j * 8 + i] * q;
+        }
+    }
+    da += a;
+    db += b;
+}
+inline bfloat2 q4_batch_ar_qo2(uint packed, uint step) {
+    return as_type<bfloat2>(
+        ((packed >> (4 * step)) & 0x000F000Fu) | 0x43004300u);
+}
+inline float2 q4_batch_colsum(
+    bfloat4 a0,
+    bfloat4 a1,
+    bfloat4 b0,
+    bfloat4 b1
+) {
+    float2 value = float2(0.0f);
+    for (uint i = 0; i < 4; ++i) {
+        value.x += float(a0[i]) + float(a1[i]);
+        value.y += float(b0[i]) + float(b1[i]);
+    }
+    value += simd_shuffle_xor(value, 2);
+    value += simd_shuffle_xor(value, 4);
+    value += simd_shuffle_xor(value, 16);
+    return value;
+}
+inline bfloat q4_batch_swiglu(float gate_value, float up_value) {
+    bfloat gate = min(bfloat(gate_value), bfloat(10.0f));
+    bfloat up = min(max(bfloat(up_value), bfloat(-10.0f)), bfloat(10.0f));
+    bfloat y = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+    bfloat sigmoid = gate < 0 ? y : 1 - y;
+    return gate * sigmoid * up;
+}
+"#;
+
+pub(super) const Q4_BATCH_GATE_UP: &str = r#"
+constexpr uint SGK = 8;
+constexpr uint RS = 1;
+constexpr uint GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint ks = simdgroup_index_in_threadgroup;
+const uint row0 = threadgroup_position_in_grid.x * 8;
+const uint tile = threadgroup_position_in_grid.y;
+int expert = 0;
+int y_row = 0;
+short rows = 0;
+int tiles_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int group = e + lane;
+    int start = M;
+    int end = M;
+    if (group < E) {
+        start = offsets[group];
+        end = group + 1 < E ? offsets[group + 1] : M;
+    }
+    int count = (end - start + 7) / 8;
+    int tiles_through = tiles_before + simd_prefix_inclusive_sum(count);
+    ushort owner = ushort(simd_sum(int(tiles_through <= int(tile))));
+    if (owner < 32) {
+        expert = e + owner;
+        y_row = simd_shuffle(start, owner) +
+            (int(tile) - simd_shuffle(tiles_through - count, owner)) * 8;
+        rows = short(min(8, simd_shuffle(end, owner) - y_row));
+        break;
+    }
+    tiles_before = simd_shuffle(tiles_through, 31);
+}
+if (rows == 0 || row0 >= N) return;
+threadgroup float red[SGK * 128];
+const uint n = uint(rows);
+const uint rw0 = row0 + ks * RS;
+if (n == 2) {
+    constexpr uint NWs = K / 8;
+    constexpr uint NGs = K / GS;
+    const uint sa = y_row;
+    const uint sb = y_row + 1;
+    const device bfloat* xra = x + sa * K;
+    const device bfloat* xrb = x + sb * K;
+    float ga[RS] = {0.0f};
+    float gb_[RS] = {0.0f};
+    float ua[RS] = {0.0f};
+    float ub_[RS] = {0.0f};
+    float xs[32];
+    float xt[32];
+    for (uint c = lane; c < NWs / 4; c += 32) {
+        float xsa = q4_batch_load_x32(xra + c * 32, xs);
+        float xsb = q4_batch_load_x32(xrb + c * 32, xt);
+        uint group = (c * 32) / GS;
+        for (uint r = 0; r < RS; ++r) {
+            size_t q = size_t(expert) * N + rw0 + r;
+            float dga = 0.0f;
+            float dgb = 0.0f;
+            float dua = 0.0f;
+            float dub = 0.0f;
+            q4_batch_dot2_32(xs, xt, ((const device uint4*)(gate_w + q * NWs))[c], dga, dgb);
+            q4_batch_dot2_32(xs, xt, ((const device uint4*)(up_w + q * NWs))[c], dua, dub);
+            float sg = float(gate_scales[q * NGs + group]);
+            float bg = float(gate_biases[q * NGs + group]);
+            float su = float(up_scales[q * NGs + group]);
+            float bu = float(up_biases[q * NGs + group]);
+            ga[r] += sg * dga + bg * xsa;
+            gb_[r] += sg * dgb + bg * xsb;
+            ua[r] += su * dua + bu * xsa;
+            ub_[r] += su * dub + bu * xsb;
+        }
+    }
+    for (uint r = 0; r < RS; ++r) {
+        float g = simd_sum(ga[r]);
+        float u = simd_sum(ua[r]);
+        float g2 = simd_sum(gb_[r]);
+        float u2 = simd_sum(ub_[r]);
+        if (lane == 0) {
+            hidden[sa * N + rw0 + r] = q4_batch_swiglu(g, u);
+            hidden[sb * N + rw0 + r] = q4_batch_swiglu(g2, u2);
+        }
+    }
+    return;
+}
+if (n == 1) {
+    constexpr uint NWs = K / 8;
+    constexpr uint NGs = K / GS;
+    const uint slot = y_row;
+    const device bfloat* xr = x + slot * K;
+    float ag[RS] = {0.0f};
+    float au[RS] = {0.0f};
+    float xs[32];
+    for (uint c = lane; c < NWs / 4; c += 32) {
+        float xsum = q4_batch_load_x32(xr + c * 32, xs);
+        uint group = (c * 32) / GS;
+        for (uint r = 0; r < RS; ++r) {
+            size_t q = size_t(expert) * N + rw0 + r;
+            float dg = q4_batch_dot32(xs, ((const device uint4*)(gate_w + q * NWs))[c]);
+            float du = q4_batch_dot32(xs, ((const device uint4*)(up_w + q * NWs))[c]);
+            ag[r] += float(gate_scales[q * NGs + group]) * dg +
+                float(gate_biases[q * NGs + group]) * xsum;
+            au[r] += float(up_scales[q * NGs + group]) * du +
+                float(up_biases[q * NGs + group]) * xsum;
+        }
+    }
+    for (uint r = 0; r < RS; ++r) {
+        float g = simd_sum(ag[r]);
+        float u = simd_sum(au[r]);
+        if (lane == 0) hidden[slot * N + rw0 + r] = q4_batch_swiglu(g, u);
+    }
+    return;
+}
+
+const uint qid = lane / 4;
+const uint fm = (qid & 4) + ((lane / 2) % 4);
+const uint fn = (qid & 2) * 2 + (lane % 2) * 2;
+const uint s0 = y_row + min(fn, n - 1);
+const uint s1 = y_row + min(fn + 1, n - 1);
+const size_t rr = size_t(expert) * N + row0 + fm;
+constexpr uint NW = K / 8;
+constexpr uint NB = K / 64;
+const device bfloat* xa = x + s0 * K + fm * 8;
+const device bfloat* xb = x + s1 * K + fm * 8;
+const device uint2* g2 = (const device uint2*)(gate_w + rr * NW) + fn / 2;
+const device uint2* u2 = (const device uint2*)(up_w + rr * NW) + fn / 2;
+simdgroup_matrix<float, 8, 8> cg = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+simdgroup_matrix<float, 8, 8> cu = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+simdgroup_matrix<float, 8, 8> pg;
+simdgroup_matrix<float, 8, 8> pu;
+simdgroup_matrix<bfloat, 8, 8> ag;
+simdgroup_matrix<bfloat, 8, 8> au;
+simdgroup_matrix<bfloat, 8, 8> b;
+for (uint group = ks; group < NB; group += SGK) {
+    uint2 wg = g2[group * 4];
+    uint2 wu = u2[group * 4];
+    uint pg_[2] = {
+        (wg.x & 0xFFFFu) | (wg.y << 16),
+        (wg.x >> 16) | (wg.y & 0xFFFF0000u),
+    };
+    uint pu_[2] = {
+        (wu.x & 0xFFFFu) | (wu.y << 16),
+        (wu.x >> 16) | (wu.y & 0xFFFF0000u),
+    };
+    bfloat4 a0 = ((const device bfloat4*)(xa + group * 64))[0];
+    bfloat4 a1 = ((const device bfloat4*)(xa + group * 64))[1];
+    bfloat4 b0 = ((const device bfloat4*)(xb + group * 64))[0];
+    bfloat4 b1 = ((const device bfloat4*)(xb + group * 64))[1];
+    for (uint step = 0; step < 8; ++step) {
+        bfloat2 vg = q4_batch_ar_qo2(pg_[step / 4], step % 4);
+        ag.thread_elements()[0] = vg.x;
+        ag.thread_elements()[1] = vg.y;
+        bfloat2 vu = q4_batch_ar_qo2(pu_[step / 4], step % 4);
+        au.thread_elements()[0] = vu.x;
+        au.thread_elements()[1] = vu.y;
+        b.thread_elements()[0] = step < 4 ? a0[step] : a1[step - 4];
+        b.thread_elements()[1] = step < 4 ? b0[step] : b1[step - 4];
+        if (step == 0) {
+            simdgroup_multiply(pg, ag, b);
+            simdgroup_multiply(pu, au, b);
+        } else {
+            simdgroup_multiply_accumulate(pg, ag, b, pg);
+            simdgroup_multiply_accumulate(pu, au, b, pu);
+        }
+    }
+    float2 sx = q4_batch_colsum(a0, a1, b0, b1);
+    uint scale_group = rr * NB + group;
+    float sg = float(gate_scales[scale_group]);
+    float su = float(up_scales[scale_group]);
+    float bg = float(gate_biases[scale_group]) - 128.0f * sg;
+    float bu = float(up_biases[scale_group]) - 128.0f * su;
+    for (uint i = 0; i < 2; ++i) {
+        cg.thread_elements()[i] = fma(
+            sg, pg.thread_elements()[i], fma(bg, sx[i], cg.thread_elements()[i]));
+        cu.thread_elements()[i] = fma(
+            su, pu.thread_elements()[i], fma(bu, sx[i], cu.thread_elements()[i]));
+    }
+}
+for (uint i = 0; i < 2; ++i) {
+    red[ks * 128 + lane * 2 + i] = cg.thread_elements()[i];
+    red[ks * 128 + 64 + lane * 2 + i] = cu.thread_elements()[i];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (ks != 0) return;
+for (uint i = 0; i < 2; ++i) {
+    float gate = 0.0f;
+    float up = 0.0f;
+    for (uint j = 0; j < SGK; ++j) {
+        gate += red[j * 128 + lane * 2 + i];
+        up += red[j * 128 + 64 + lane * 2 + i];
+    }
+    if (fn + i < n) {
+        uint slot = i ? s1 : s0;
+        hidden[slot * N + row0 + fm] = q4_batch_swiglu(gate, up);
+    }
+}
+"#;
+
+pub(super) const Q4_BATCH_DOWN: &str = r#"
+constexpr uint SGK = 1;
+constexpr uint RS = 8;
+constexpr uint LPR = 8;
+constexpr uint GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint ks = simdgroup_index_in_threadgroup;
+const uint row0 = threadgroup_position_in_grid.x * 8;
+const uint tile = threadgroup_position_in_grid.y;
+int expert = 0;
+int y_row = 0;
+short rows = 0;
+int tiles_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int group = e + lane;
+    int start = M;
+    int end = M;
+    if (group < E) {
+        start = offsets[group];
+        end = group + 1 < E ? offsets[group + 1] : M;
+    }
+    int count = (end - start + 7) / 8;
+    int tiles_through = tiles_before + simd_prefix_inclusive_sum(count);
+    ushort owner = ushort(simd_sum(int(tiles_through <= int(tile))));
+    if (owner < 32) {
+        expert = e + owner;
+        y_row = simd_shuffle(start, owner) +
+            (int(tile) - simd_shuffle(tiles_through - count, owner)) * 8;
+        rows = short(min(8, simd_shuffle(end, owner) - y_row));
+        break;
+    }
+    tiles_before = simd_shuffle(tiles_through, 31);
+}
+if (rows == 0 || row0 >= N) return;
+threadgroup float red[SGK * 128];
+const uint n = uint(rows);
+const uint rw0 = row0 + ks * RS;
+if (n == 2) {
+    constexpr uint NWs = K / 8;
+    constexpr uint NGs = K / GS;
+    constexpr uint RR = RS * LPR / 32;
+    const uint sa = y_row;
+    const uint sb = y_row + 1;
+    const uint sub = lane % LPR;
+    const uint rg = rw0 + (lane / LPR) * RR;
+    float aa[RR] = {0.0f};
+    float ab[RR] = {0.0f};
+    float hs[32];
+    float ht[32];
+    for (uint c = sub; c < NWs / 4; c += LPR) {
+        float hsa = q4_batch_load_x32(hidden + sa * K + c * 32, hs);
+        float hsb = q4_batch_load_x32(hidden + sb * K + c * 32, ht);
+        uint group = (c * 32) / GS;
+        for (uint r = 0; r < RR; ++r) {
+            size_t q = size_t(expert) * N + rg + r;
+            float da = 0.0f;
+            float db_ = 0.0f;
+            q4_batch_dot2_32(hs, ht, ((const device uint4*)(w + q * NWs))[c], da, db_);
+            float scale = float(scales[q * NGs + group]);
+            float bias = float(biases[q * NGs + group]);
+            aa[r] += scale * da + bias * hsa;
+            ab[r] += scale * db_ + bias * hsb;
+        }
+    }
+    for (uint r = 0; r < RR; ++r) {
+        float a = aa[r];
+        float b = ab[r];
+        for (uint offset = LPR / 2; offset > 0; offset >>= 1) {
+            a += simd_shuffle_xor(a, offset);
+            b += simd_shuffle_xor(b, offset);
+        }
+        if (sub == 0) {
+            out[sa * N + rg + r] = bfloat(a);
+            out[sb * N + rg + r] = bfloat(b);
+        }
+    }
+    return;
+}
+if (n == 1) {
+    constexpr uint NWs = K / 8;
+    constexpr uint NGs = K / GS;
+    constexpr uint RR = RS * LPR / 32;
+    const uint slot = y_row;
+    const uint sub = lane % LPR;
+    const uint rg = rw0 + (lane / LPR) * RR;
+    float acc[RR] = {0.0f};
+    float hs[32];
+    for (uint c = sub; c < NWs / 4; c += LPR) {
+        float hsum = q4_batch_load_x32(hidden + slot * K + c * 32, hs);
+        uint group = (c * 32) / GS;
+        for (uint r = 0; r < RR; ++r) {
+            size_t q = size_t(expert) * N + rg + r;
+            float value = q4_batch_dot32(hs, ((const device uint4*)(w + q * NWs))[c]);
+            acc[r] += float(scales[q * NGs + group]) * value +
+                float(biases[q * NGs + group]) * hsum;
+        }
+    }
+    for (uint r = 0; r < RR; ++r) {
+        float value = acc[r];
+        for (uint offset = LPR / 2; offset > 0; offset >>= 1) {
+            value += simd_shuffle_xor(value, offset);
+        }
+        if (sub == 0) out[slot * N + rg + r] = bfloat(value);
+    }
+    return;
+}
+
+const uint qid = lane / 4;
+const uint fm = (qid & 4) + ((lane / 2) % 4);
+const uint fn = (qid & 2) * 2 + (lane % 2) * 2;
+const uint s0 = y_row + min(fn, n - 1);
+const uint s1 = y_row + min(fn + 1, n - 1);
+const size_t rr = size_t(expert) * N + row0 + fm;
+constexpr uint NW = K / 8;
+constexpr uint NB = K / 64;
+const device bfloat* ha = hidden + s0 * K + fm * 8;
+const device bfloat* hb = hidden + s1 * K + fm * 8;
+const device uint2* d2 = (const device uint2*)(w + rr * NW) + fn / 2;
+simdgroup_matrix<float, 8, 8> c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+simdgroup_matrix<float, 8, 8> p;
+simdgroup_matrix<bfloat, 8, 8> a;
+simdgroup_matrix<bfloat, 8, 8> b;
+for (uint group = ks; group < NB; group += SGK) {
+    uint2 weight = d2[group * 4];
+    uint packed[2] = {
+        (weight.x & 0xFFFFu) | (weight.y << 16),
+        (weight.x >> 16) | (weight.y & 0xFFFF0000u),
+    };
+    bfloat4 a0 = ((const device bfloat4*)(ha + group * 64))[0];
+    bfloat4 a1 = ((const device bfloat4*)(ha + group * 64))[1];
+    bfloat4 b0 = ((const device bfloat4*)(hb + group * 64))[0];
+    bfloat4 b1 = ((const device bfloat4*)(hb + group * 64))[1];
+    for (uint step = 0; step < 8; ++step) {
+        bfloat2 value = q4_batch_ar_qo2(packed[step / 4], step % 4);
+        a.thread_elements()[0] = value.x;
+        a.thread_elements()[1] = value.y;
+        b.thread_elements()[0] = step < 4 ? a0[step] : a1[step - 4];
+        b.thread_elements()[1] = step < 4 ? b0[step] : b1[step - 4];
+        if (step == 0) simdgroup_multiply(p, a, b);
+        else simdgroup_multiply_accumulate(p, a, b, p);
+    }
+    float2 sx = q4_batch_colsum(a0, a1, b0, b1);
+    uint scale_group = rr * NB + group;
+    float scale = float(scales[scale_group]);
+    float bias = float(biases[scale_group]) - 128.0f * scale;
+    for (uint i = 0; i < 2; ++i) {
+        c.thread_elements()[i] = fma(
+            scale, p.thread_elements()[i], fma(bias, sx[i], c.thread_elements()[i]));
+    }
+}
+for (uint i = 0; i < 2; ++i) {
+    red[ks * 128 + lane * 2 + i] = c.thread_elements()[i];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (ks != 0) return;
+for (uint i = 0; i < 2; ++i) {
+    float value = 0.0f;
+    for (uint j = 0; j < SGK; ++j) value += red[j * 128 + lane * 2 + i];
+    if (fn + i < n) {
+        uint slot = i ? s1 : s0;
+        out[slot * N + row0 + fm] = bfloat(value);
+    }
+}
+"#;

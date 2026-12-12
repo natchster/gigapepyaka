@@ -1833,13 +1833,13 @@ Warm rows use one warmup and three samples; cold rows are independent fresh proc
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 474.8 | 715.3 | 750.9 | 748.3 |
-| Warm | Gigapepyaka | Prefill tok/s | **504.3** | **741.3** | 700.4 | **762.5** |
+| Warm | Gigapepyaka | Prefill tok/s | **569.4** | **741.3** | 700.4 | **762.5** |
 | Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
-| Warm | Gigapepyaka | TTFT s | **0.25** | **0.69** | 1.46 | **2.69** |
+| Warm | Gigapepyaka | TTFT s | **0.22** | **0.69** | 1.46 | **2.69** |
 | Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
-| Cold | Gigapepyaka | Prefill tok/s | **456.0** | **701.4** | 700.6 | 456.9 |
+| Cold | Gigapepyaka | Prefill tok/s | **503.4** | **701.4** | 700.6 | 456.9 |
 | Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
-| Cold | Gigapepyaka | TTFT s | **0.28** | **0.73** | 1.46 | 4.48 |
+| Cold | Gigapepyaka | TTFT s | **0.26** | **0.73** | 1.46 | 4.48 |
 
 Two fresh-process ABBA rounds promote Metal GDN output norm for lower-bit warm single chunks at 128/512/1024. Candidate/control prefill is 445.7/444.0 at 128, 700.9/693.3 at 512, and 700.4/683.7 tok/s at 1024. Every pair improves and hashes remain exact. Router compilation is inconsistent at 1K (728.1/727.9 in round 0 and 710.6/730.1 in round 1) and is not promoted. Raw reports are `target/q4-candidate-matrix/` and `target/q4-abba/`.
 
@@ -1914,6 +1914,31 @@ The Q4 aligned-final-block QMV backport from MLX PR #5100 was tested by changing
 Q6 offset tiles implement native three-byte/four-value BF16 dequantization and match stock bitwise at both real projection shapes and BM=8/16/24/32. The first warm screen gives 425.0→443.7 tok/s at 128, 666.3→669.0 at 512, 647.5→614.9 at 1K, and 540.2→559.5 at 2K. Qualification does not promote them: warm 128 reverses from 405.7/395.9 in round 0 to 396.1/406.2 in round 1, while cold means of 74.3/89.2 include ranges of 67.8–80.8/70.1–108.4 tok/s. The other shapes lack a stable qualifying gain. `GIGA_MOE_Q6_OFFSETS=all` remains an opt-in diagnostic. Raw reports are `target/q6-offset-all/`.
 
 The same release adds opt-in Q6 two-launch down/combine arithmetic. Focused rows and routed output match stock bitwise across varied experts, and real fixed64 retains `872826878865ccd53b79d9c88d9e3ac80e098dbf8c009fa78365d30eca8e3324`. The warm screen nevertheless regresses to **42.8 decode / 40.4 round-trip tok/s**, below the established 55.1/51.3 default, with a retained 34.7 tok/s sample. No ABBA or promotion follows. Raw output is `target/q6-offset-all/two-launch-fixed64.json`.
+
+## 0.8.9 cold lower-bit output-norm qualification
+
+Two fresh-process cold ABBA campaigns forced the existing bitwise Metal GDN output norm with `GIGA_GDN_OUTNORM=metal`; round 2 used explicit legacy controls after changing the policy. Every cell retains its established output hash. Only Q4 128/512 and Q6 128 improve every pair in both rounds and become automatic for cold single-chunk prefill.
+
+| Cell | Round 0 legacy/Metal tok/s | Round 1 legacy/Metal tok/s | Decision |
+|---|---:|---:|---|
+| Q4 128 | 391.7 / 456.0 | 447.8 / 451.1 | Promote cold 128 |
+| Q4 512 | 681.7 / 706.5 | 664.5 / 686.6 | Promote cold 512 |
+| Q4 1K | 710.3 / 720.6 | 686.4 / 676.4 | Reject: round-1 mean regresses |
+| Q4 2K | 682.5 / 676.6 | — | Reject |
+| Q6 128 | 177.2 / 182.5 | 122.1 / 127.0 | Promote cold 128 |
+| Q6 512 | 376.2 / 408.5 | — | Reject: paired directions reverse |
+| Q6 1K | 461.4 / 492.1 | 336.8 / 393.0 | Reject: round-1 pairs reverse; severe tails retained |
+| Q6 2K | 541.6 / 530.8 | — | Reject |
+
+The fresh pooled winners do not exceed the established README cold rows, so core numbers remain unchanged rather than being replaced by lower current-host values. Raw reports, including all tails and ranges, are `target/lower-cold-outnorm/`.
+
+### Q4 small-batch GEMV/MMA promotion
+
+The 0.8.9 opt-in `src/moe/q4_batch.rs` prototype ports MLX-LM PR #2044's one/two-slot GEMV and 3–8-slot simdgroup-matrix paths using existing sorted routes and expert offsets rather than the reference's quadratic map. It fuses gate/up with GigaChat's clipped SwiGLU and retains stock down/route reduction semantics. Focused mixed/empty-expert and tile-boundary tests use documented absolute-plus-relative tolerances rather than claiming stock-bitwise equality.
+
+Two warm ABBA rounds improve every 128 pair, pooling to **506.3 control / 569.6 candidate tok/s**. Two final unforced processes confirm **569.4 tok/s**, 0.22 s TTFT, and the established one-token hash. Real fixed64 retains `4537b00a7a1a5f56b05e0135b9bdbddbce482b85578417d01ccd0821a58af026`; the short-prompt fixed64 golden also matches. Two cold ABBA rounds give **445.1/510.4** and **340.4/496.4 tok/s**, pooling to 503.4 tok/s; the second control retains a 230.5 tok/s outlier. The candidate ranges are 509.3–511.6 and 493.6–499.2 tok/s. Q4 128 therefore uses the new path by default in cold and warm execution. Raw reports are `target/q4-batch-promote/`.
+
+At 512 the same kernel regresses from 748.7 to 731.0 tok/s and changes fixed64 from `c1bec16fccaa204da3ec460ce2a993c664fd98a4d1b2ee932686b77389902aff` to `f000ea5e12aa8346e86cd22f09137b55323eadde3b3dc615011699a81d844db6` at output token 6. It remains excluded from defaults; `GIGA_MOE_Q4_BATCH=on` retains it only as a diagnostic. The exact offset path remains the 512 default.
 
 ## Numerical and measurement limitations
 

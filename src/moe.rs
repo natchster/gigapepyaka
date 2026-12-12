@@ -1,4 +1,5 @@
 mod metal;
+mod q4_batch;
 mod router;
 
 use router::compiled_prefill_router_enabled;
@@ -1364,6 +1365,12 @@ impl GroupedExperts {
         } else {
             (ids, token_indices, None, None)
         };
+        if sorted && self.gate_proj.bits == 4 && (tokens == 128 || q4_batch::enabled(tokens)) {
+            let gathered = input.take_axis(&lhs_indices, 0)?;
+            let hidden = q4_batch::gate_up(&self.gate_proj, &self.up_proj, &gathered, &ids)?;
+            let output = q4_batch::down(&self.down_proj, &hidden, &ids)?.reshape(&[slots, -1])?;
+            return Ok((output, restore));
+        }
         if sorted && q8 && !stock_rhs {
             if let Some(output) = self.gate_proj.gather_tiled_whole(
                 &self.up_proj,
