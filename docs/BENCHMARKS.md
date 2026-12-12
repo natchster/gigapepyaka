@@ -1793,7 +1793,18 @@ Longer decode is also exercised at 4K with 256 output tokens. Gigapepyaka's warm
 | Q8 4K TTFT / decode | 28.74 s / 22.9 tok/s | **7.31 s / 35.8 tok/s** | 9.80 s / 41.6 tok/s |
 | Q8 8K TTFT / decode | 110.27 s / 18.5 tok/s | **16.23 s / 32.1 tok/s** | 16.84 s / 40.8 tok/s |
 
-Q8 retains the exact 4K hash `bd2188ed25a4de0e3a4bb69854ed6dcfe0dcde74d969436ee79f3ded534697f9` and 8K hash `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce`; the latter also matches applerum. Q6 produces different opt-in hashes from both its legacy path and applerum, so the Q6 graph remains an explicitly non-default numerical experiment. Peaks are 40.44/41.18 GiB at 4K/8K for Q8 and 31.69/32.44 GiB for Q6. Raw reports are `target/q6-long/`.
+Q8 retains the exact 4K hash `bd2188ed25a4de0e3a4bb69854ed6dcfe0dcde74d969436ee79f3ded534697f9` and 8K hash `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce`; the latter also matches applerum. Removing the redundant expanded decode gather raises Q8 4K decode to **37.1 tok/s** with the same hash. Q6 produces different opt-in hashes from both its legacy path and applerum, so the Q6 graph remains an explicitly non-default numerical experiment. Peaks are 40.44/41.18 GiB at 4K/8K for Q8 and 31.69/32.44 GiB for Q6. A later Q8 8K run reached 32.34 s instead of the validated 16.23 s; that outlier is retained in `final-q8-8192.json` rather than substituted as a new baseline. Raw reports are `target/q6-long/`.
+
+### 16K scaling and rejected DSA batching
+
+| Model | Final TTFT | Final decode | Applerum TTFT / decode | Final peak |
+|---|---:|---:|---:|---:|
+| Q6 16K | **50.31 s** | **34.0 tok/s** | 37.35 s / 45.8 tok/s | 34.31 GiB |
+| Q8 16K | **118.22 s** | **10.2 tok/s** | 37.92 s / 39.9 tok/s | 43.06 GiB |
+
+Q6's final 16K output hash `f43d1396642cb389452bfa23c4db33dce13b81c334bdba770bd609bb079772bb` matches applerum. Q8 retains `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1`, which differs from applerum. The final peaks remain well below the 64 GB host's RAM capacity: the 16K limitation is per-token DSA selection and decode work, not a need for more memory.
+
+Exact per-head batched DSA preserves the Q8 4K hash but regresses TTFT to 16.49 s and remains too slow at 16K. Broadcasted QK changes selected indices and is numerically rejected. Both batch variants were removed; the per-token selector remains. Raw evidence is `batched-dsa-*`, `gated-dsa-*`, and `final-q{6,8}-16384.json` under `target/q6-long/`.
 
 An earlier FP32 masked-attention attempt reached 55.01 s at Q6 4K and changed the hash, so it was removed. Correcting RoPE scaling to multiply Q before the BF16 matmul was essential: it increased applerum agreement from 9 to 32 initial output IDs. Absorbed latent decode then raised Q6 decode from 28.1 to 44.1 tok/s. The remaining Q6 output difference is documented rather than hidden.
 

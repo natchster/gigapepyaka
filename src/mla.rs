@@ -525,30 +525,42 @@ impl Mla {
         let history_len = state.len();
         let (keys, values, index_keys) = state.history()?;
 
-        let (selected_keys, selected_values, mode, selected_indices) =
-            if history_len > self.config.index_topk {
-                let (selected_keys, selected_values, selected_indices) =
-                    self.sparse_history(x, &latent, &keys, &values, &index_keys, position)?;
-                (
-                    selected_keys,
-                    selected_values,
-                    AttentionMode::Sparse,
-                    Some(selected_indices),
-                )
+        let (attended, mode, selected_indices) = if applerum_prefill_enabled() {
+            let selected_indices = if history_len > self.config.index_topk {
+                Some(self.sparse_indices(x, &latent, &index_keys, position)?)
             } else {
-                (keys.clone(), values.clone(), AttentionMode::Dense, None)
+                None
             };
-
-        let attended = if applerum_prefill_enabled() {
-            self.absorbed_decode_attention(&q_nope, &q_rope, state, selected_indices.as_ref())?
+            let attended =
+                self.absorbed_decode_attention(&q_nope, &q_rope, state, selected_indices.as_ref())?;
+            let mode = if selected_indices.is_some() {
+                AttentionMode::Sparse
+            } else {
+                AttentionMode::Dense
+            };
+            (attended, mode, selected_indices)
         } else {
-            attention_with_backend(
+            let (selected_keys, selected_values, mode, selected_indices) =
+                if history_len > self.config.index_topk {
+                    let (selected_keys, selected_values, selected_indices) =
+                        self.sparse_history(x, &latent, &keys, &values, &index_keys, position)?;
+                    (
+                        selected_keys,
+                        selected_values,
+                        AttentionMode::Sparse,
+                        Some(selected_indices),
+                    )
+                } else {
+                    (keys.clone(), values.clone(), AttentionMode::Dense, None)
+                };
+            let attended = attention_with_backend(
                 &selected_keys,
                 &selected_values,
                 &q,
                 attention_scale(self.config.num_heads, self.config.qk_head_dim()),
                 self.attention_backend,
-            )?
+            )?;
+            (attended, mode, selected_indices)
         };
         let output = self.gated_output(x, &attended)?;
 
@@ -721,12 +733,12 @@ impl Mla {
                 let mut last_selected = None;
                 for block_start in (0..sparse_tokens).step_by(256) {
                     let block_stop = (block_start + 256).min(sparse_tokens);
+                    let (index_query, index_weights) = sparse_index.as_ref().unwrap();
                     let mut masks = Vec::with_capacity((block_stop - block_start) as usize);
                     for sparse_token in block_start..block_stop {
                         let token = dense_tokens + sparse_token;
                         let inclusive_history = position + token + 1;
                         let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
-                        let (index_query, index_weights) = sparse_index.as_ref().unwrap();
                         let selected = sparse_indices_from_index_scaled(
                             &prefix_index_keys,
                             &index_query.try_index(sparse_token)?,
@@ -878,6 +890,37 @@ impl Mla {
         };
         let rotated = self.rotary_chunk(&prefix, position, false)?;
         ops::concatenate(&[&rotated, &suffix], -1)?.reshape(&shape)
+    }
+
+    fn sparse_indices(
+        &self,
+        x: &Array,
+        latent: &Array,
+        index_keys: &Array,
+        position: i32,
+    ) -> Result<Array> {
+        let index_query = self
+            .weights
+            .indexer
+            .wq_b
+            .forward(latent)?
+            .reshape(&[self.config.index_num_heads, self.config.index_head_dim])?;
+        let index_query = self.rotary_prefix(&index_query, position)?;
+        let index_weights = self.weights.indexer.weights_proj.forward(x)?;
+        let index_weights = if applerum_prefill_enabled() {
+            index_weights
+                .multiply(array!(0.125).as_dtype(Dtype::Bfloat16)?)?
+                .as_dtype(Dtype::Float32)?
+        } else {
+            index_weights.as_dtype(Dtype::Float32)?
+        };
+        sparse_indices_from_index_scaled(
+            index_keys,
+            &index_query,
+            &index_weights,
+            self.config.index_topk,
+            1.0 / (self.config.index_head_dim as f32).sqrt(),
+        )
     }
 
     fn sparse_history(

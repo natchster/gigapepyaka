@@ -813,3 +813,9 @@ A direct FP32 masked-attention fallback is both slower and numerically different
 The opt-in graph cuts Q8 4K TTFT from 28.74 to 7.31 s while preserving the exact golden hash. At 8K it reaches 16.23 s versus applerum's 16.84 s with the same hash. Q6 improves 4K TTFT from 28.88 to 7.22 s and decode from 26.4 to 44.1 tok/s; at 8K it improves from 87.75 to 16.65 s and 24.6 to 42.4 tok/s. Q6 output nevertheless differs from both legacy and applerum, so the graph is not promoted to the default and is not yet qualified for serving or prefix-cache use.
 
 The current implementation retains expanded histories as well as latent histories, so it is a performance experiment rather than the final memory-optimal cache redesign. Further work should remove duplicated expanded decode work without breaking prefill/state continuity, qualify longer contexts, and only then consider a default based on exact-output evidence.
+
+## 23. Decode gather removal and 16K limits
+
+Absorbed decode no longer gathers expanded K/V solely to compute indices that it already uses for latent attention. This raises Q8 4K decode to 37.1 tok/s with the exact hash and Q6 16K decode to 34.0 tok/s while matching applerum's hash. It does not solve scaling: Q8 16K remains 118.22 s TTFT and 10.2 tok/s versus applerum's 37.92 s and 39.9 tok/s.
+
+Exact per-head DSA batching preserves the Q8 4K hash but regresses TTFT to 16.49 s and remains too slow at 16K. A single broadcasted QK matmul changes selected indices and is rejected. These failed variants are removed rather than hidden behind the successful 4K/8K results. At 43.06 GiB for Q8 and 34.31 GiB for Q6, 16K peaks do not approach the 64 GB RAM limit. The blocker is DSA selection and decode dispatch, not available memory. A later 32.34 s Q8 8K outlier is retained but does not replace the validated 16.23 s baseline.

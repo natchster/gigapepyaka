@@ -123,8 +123,10 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | Q4 prefill | 445.7/700.9/700.4/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | Close short-prefill and cold-2K gaps; retain warm-2K lead |
 | Q6 fixed64 | 53.7 warm decode / 50.2 round-trip tok/s | 52.8 / 48.3 tok/s, applerum | Retain the Q6 lead |
 | Q6 prefill | 425.7/674.0/676.8/736.8 tok/s at 128/512/1K/2K | 447.1/681.5/678.5/661.2 tok/s, applerum | Close the 128 gap and retain warm-2K/cold-short leads |
-| 4K prefill / decode | Default 28.74 s / 22.9 tok/s; opt-in graph 7.31 s / 35.8 tok/s | 9.80 s / 41.6 tok/s, applerum | Q8 opt-in graph leads TTFT with exact hash; absorbed-decode gap remains |
+| 4K prefill / decode | Default 28.74 s / 22.9 tok/s; opt-in graph 7.31 s / 37.1 tok/s | 9.80 s / 41.6 tok/s, applerum | Q8 opt-in graph leads TTFT with exact hash; absorbed-decode gap remains |
 | 8K prefill / decode | Default 110.27 s / 18.5 tok/s; opt-in graph 16.23 s / 32.1 tok/s | 16.84 s / 40.8 tok/s, applerum | Q8 opt-in graph leads TTFT slightly with exact hash; decode gap remains |
+| Q6 16K | 50.31 s TTFT / 34.0 decode tok/s, same applerum hash | 37.35 s / 45.8 tok/s | Keep the gather-free improvement; prefill and decode gaps remain |
+| Q8 16K | 118.22 s TTFT / 10.2 decode tok/s | 37.92 s / 39.9 tok/s | DSA batching rejected; long-context scaling remains the blocker |
 | Warm-run variability | Current 128/512/1K/2K ranges 0.37–0.41/0.93–1.00/1.73–2.03/2.64–2.85 s; CV is 2.1%/2.1%/4.5%/2.6%; earlier fresh 1K/2K CV was 30.3%/36.2% | — | <=5% CV in two clean rounds |
 | Correctness | Local self-agreement | — | Official per-op oracle and greedy agreement |
 
