@@ -931,3 +931,9 @@ The retained-neutral inventory did not justify more combinations of old Q8 diagn
 The exact radix experiment was valuable despite its performance rejection. One 256-thread Metal call selected the threshold and stable-partitioned the row; a sort of only the selected prefix restored current ordered IDs. Bitwise synthetic coverage included ties, signed zeros, NaN payloads, infinities, slices, and 16K histories, and real 4K output matched. However, 4K TTFT regressed and 16K was neutral-to-slower at 38.86 versus 38.41 s. The full-history native sort was not a sufficient target by itself, and the prototype was removed.
 
 The next long-context work must therefore address the combined QK/score/attention path or redundant cache work, not only top-K complexity. Custom DSA scoring and oMLX-style exact gather+QK remain available references, but require per-operation BF16/FP32 parity and real Q6/Q8 hashes.
+
+## 36. Q4 warm-1K composition win
+
+The neutral-path inventory left one plausible new short-prefill cell: fused GDN preparation plus Q4 offset-all at warm 1K. Two ABBA rounds improve every pair, and final unforced defaults reach 759.2 tok/s / 1.35 s TTFT versus applerum's 750.9/1.36. This closes Q4 warm 1K after the separate prepare/offset campaigns were mixed.
+
+The result is promoted only as a combined dispatch policy. No additive gain or independent promotion is inferred from the individual screens. Q4 now leads every measured warm-prefill size; cold 2K and long-context work remain separate.

@@ -741,8 +741,8 @@ impl GroupedExperts {
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
         let q4_offset_all = self.gate_proj.bits == 4
-            && (tokens == 512
-                || (matches!(tokens, 1024 | 2048) && !warm_prefill)
+            && (matches!(tokens, 512 | 1024)
+                || (tokens == 2048 && !warm_prefill)
                 || q4_offset_all_enabled());
         let q6_offset_all = self.gate_proj.bits == 6
             && ((tokens == 2048 && !warm_prefill) || q6_offset_all_enabled());

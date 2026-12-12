@@ -1833,9 +1833,9 @@ Warm rows use one warmup and three samples; cold rows are independent fresh proc
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 474.8 | 715.3 | 750.9 | 748.3 |
-| Warm | Gigapepyaka | Prefill tok/s | **569.4** | **741.3** | 700.4 | **762.5** |
+| Warm | Gigapepyaka | Prefill tok/s | **569.4** | **741.3** | **759.2** | **762.5** |
 | Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
-| Warm | Gigapepyaka | TTFT s | **0.22** | **0.69** | 1.46 | **2.69** |
+| Warm | Gigapepyaka | TTFT s | **0.22** | **0.69** | **1.35** | **2.69** |
 | Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
 | Cold | Gigapepyaka | Prefill tok/s | **503.4** | **701.4** | **727.9** | 730.5 |
 | Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
@@ -2012,6 +2012,12 @@ The rejected-path review removes 2,441 lines of diagnostic implementation while 
 An opt-in radix prototype ported MLX PR #4559 and recovered current ordering by sorting only the selected 2048-entry prefix. Ordered IDs matched argpartition bitwise across duplicates, cutoff ties, signed zeros, NaNs with different payloads, infinities, sliced/nonzero-prefix inputs, and histories through 16K. Real Q8 4K fixed64 also matches its paired control hash. It is nevertheless slower at 4K: candidate/control TTFT is 15.60/14.83 s versus 9.02/8.71 s in one ABBA round. At 16K, candidate/control TTFT is 38.86/38.41 s and decode is 38.0/37.5 tok/s, with identical output hash `3167c99e9899e42649524d9193eecdd35e19c1632130caa4cddb72c560d84d9f`. This neutral-to-slower result does not justify the added kernel, so the prototype was removed rather than retained as another diagnostic. Raw reports are `target/radix-real/`.
 
 The cleanup's full release run passed 244 tests, including four then-present radix tests, before the radix removal. The final tree below is retested after that removal and benchmark restoration.
+
+## 0.9.7 Q4 warm-1K combination promotion
+
+The only untested short-prefill combination from the neutral-path audit was fused GDN preparation plus Q4 offset-all experts at warm 1K. Two fresh-process ABBA rounds with five warmups/five samples preserve the exact hash and improve every pair: control/candidate means are 716.0/767.0 and 672.4/719.0 tok/s. The second control retains a broad 608.8–695.5 tok/s range, so final unforced defaults are used for the core row.
+
+Two final default processes measure **759.2 tok/s**, 759.5 median, a 732.8–777.2 tok/s range, and **1.35 s TTFT**. This exceeds applerum's 750.9 tok/s and 1.36 s, closing Q4 warm 1K. The default dispatch enables fused preparation and offset-all together at warm Q4 1024; neither is claimed as an independent win from the earlier mixed screens. Raw reports are `target/q4-warm1k-combo/`.
 
 ## Numerical and measurement limitations
 

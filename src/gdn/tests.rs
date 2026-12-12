@@ -394,6 +394,8 @@ fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
     assert!(fused_prefill_prologue_enabled(2048, 2048, false, 6));
     assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 4));
     assert!(fused_prefill_prologue_enabled(2048, 2048, true, 8));
+    assert!(fused_prefill_prologue_enabled(1024, 1024, true, 4));
+    assert!(!fused_prefill_prologue_enabled(1024, 1024, true, 6));
 }
 
 #[test]
