@@ -466,6 +466,77 @@ if (lane == 0) {
 }
 "#;
 
+pub(super) const M1_GATE_UP_WITH_SHARED_AFFINE: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 2560;
+constexpr int N = 768;
+constexpr int GS = 64;
+constexpr int RPS = 2;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int block = threadgroup_position_in_grid.y;
+const int slot = block / (N / (2 * RPS));
+const bool shared = slot == 8;
+const int out_row = (block % (N / (2 * RPS))) * (2 * RPS) + simd * RPS;
+const size_t expert = shared ? 0 : ids[slot];
+const device uint8_t* gate_w = (const device uint8_t*)(shared ? shared_w_gate : w_gate) +
+    (expert * N + out_row) * K + lane * 8;
+const device uint8_t* up_w = (const device uint8_t*)(shared ? shared_w_up : w_up) +
+    (expert * N + out_row) * K + lane * 8;
+const device bfloat* gate_s = (shared ? shared_s_gate : s_gate) +
+    (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* gate_b = (shared ? shared_b_gate : b_gate) +
+    (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* up_s = (shared ? shared_s_up : s_up) +
+    (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* up_b = (shared ? shared_b_up : b_up) +
+    (expert * N + out_row) * (K / GS) + lane / 8;
+x += lane * 8;
+float result[2 * RPS];
+for (int row = 0; row < 2 * RPS; ++row) result[row] = 0.0f;
+for (int k = 0; k < K; k += 256) {
+    float xv[8];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        sum += x[i];
+        xv[i] = x[i];
+    }
+    for (int row = 0; row < 2 * RPS; ++row) {
+        const bool is_gate = row < RPS;
+        const int r = is_gate ? row : row - RPS;
+        const device uint8_t* weights = (is_gate ? gate_w : up_w) + r * K;
+        const float scale = float((is_gate ? gate_s : up_s)[r * (K / GS)]);
+        const float bias = float((is_gate ? gate_b : up_b)[r * (K / GS)]);
+        float accum = 0.0f;
+        for (int i = 0; i < 8; ++i) accum += xv[i] * weights[i];
+        result[row] += scale * accum + sum * bias;
+    }
+    gate_w += 256;
+    up_w += 256;
+    gate_s += 4;
+    gate_b += 4;
+    up_s += 4;
+    up_b += 4;
+    x += 256;
+}
+for (int row = 0; row < 2 * RPS; ++row) result[row] = simd_sum(result[row]);
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        bfloat gate = bfloat(result[row]);
+        bfloat up = bfloat(result[row + RPS]);
+        gate = metal::min(gate, bfloat(10.0f));
+        up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
+        const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+        const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
+        const bfloat silu = gate * sigmoid;
+        if (shared) shared_hidden[out_row + row] = silu * up;
+        else hidden[slot * N + out_row + row] = silu * up;
+    }
+}
+"#;
+
 pub(super) const EXPERT_OFFSETS: &str = r#"
 uint group = thread_position_in_grid.x;
 if (group >= E) return;

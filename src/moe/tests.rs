@@ -905,7 +905,7 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
 }
 
 #[test]
-fn m1_fused_gate_up_matches_stock_at_gigachat_shape_bitwise() {
+fn m1_fused_gate_up_and_shared_slot_match_stock_at_gigachat_shape_bitwise() {
     let gate = grouped_q8_linear(192, 768, 2560);
     let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
     let ids = Array::from_slice(&[0_u32, 1, 17, 63, 64, 127, 128, 191], &[8]);
@@ -929,6 +929,35 @@ fn m1_fused_gate_up_matches_stock_at_gigachat_shape_bitwise() {
     let actual = GroupedLinear::m1_fused_gate_up(&gate, &up, &x, &ids).unwrap();
     assert_eq!(
         actual.to_vec_exact::<bf16>().unwrap(),
+        expected.to_vec_exact::<bf16>().unwrap()
+    );
+
+    let shared_gate = Linear::Affine {
+        weight: gate.weight.try_index(0).unwrap(),
+        scales: gate.scales.try_index(0).unwrap(),
+        biases: gate.biases.try_index(0).unwrap(),
+        bits: 8,
+    };
+    let shared_up = Linear::Affine {
+        weight: up.weight.try_index(0).unwrap(),
+        scales: up.scales.try_index(0).unwrap(),
+        biases: up.biases.try_index(0).unwrap(),
+        bits: 8,
+    };
+    let (actual_routed, actual_shared) =
+        GroupedLinear::m1_fused_gate_up_with_shared(&gate, &up, &x, &ids, &shared_gate, &shared_up)
+            .unwrap();
+    let expected_shared = clipped_swiglu(
+        &shared_gate.forward(&x).unwrap(),
+        &shared_up.forward(&x).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        actual_shared.to_vec_exact::<bf16>().unwrap(),
+        expected_shared.to_vec_exact::<bf16>().unwrap()
+    );
+    assert_eq!(
+        actual_routed.to_vec_exact::<bf16>().unwrap(),
         expected.to_vec_exact::<bf16>().unwrap()
     );
 }

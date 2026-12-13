@@ -112,12 +112,12 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 
 ### Warm decode and round trip
 
-Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-trip throughput includes prefill and detokenization.
+Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-trip throughput includes prefill and detokenization. The Q8 Gigapepyaka row enables `GIGA_MOE_SHARED_SLOT=on`; long context keeps it off.
 
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.0 | 41.6 |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.7** | **44.1** |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.8** | **44.2** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 61.6 | 56.7 |
 | GigaChat4-37B Q4 | **Gigapepyaka**, speculation off | **63.5** | **59.6** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 52.8 | 48.3 |

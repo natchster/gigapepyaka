@@ -2219,6 +2219,14 @@ Packed MLA projections also preserve the hash but are not faster. The first camp
 
 The promoted candidate is a launch-only T=1 recurrent change from one to two simdgroups. Ordinary fixed64 control/candidate means are 46.7/46.7 and 46.5/46.8 decode tok/s, so the change is not global. Under the qualified Q8 16K prework configuration, control/candidate rates are 42.4/42.6 and 42.5/42.7 tok/s, pooling to **42.6 versus 42.4** with the exact hash. The current seed-0 row is therefore **42.6 tok/s**. Two seed-1 runs reach 42.5/42.6 tok/s with their established hash. `GIGA_GDN_RECURRENT_TG=1` restores one simdgroup, and execution without prework is unchanged. Raw reports are `target/gdn-recurrent-tg2/`, `target/q8-16k-recurrent-tg2/`, and `target/q8-16k-recurrent-tg2-seed1/`.
 
+## 0.9.27 opt-in direct shared-expert slot
+
+A grouped ninth-slot implementation was rejected before timing: appending the shared expert copies the full routed gate/up tables, adding about 23 GB and causing a 62 GB physical-footprint stall. The replacement direct Metal kernel reads separate shared Q8 arrays and writes separate routed/shared hidden outputs without extra weight storage. Focused real-shape outputs are bitwise-equal to stock, including byte strides and clipped SwiGLU.
+
+Two fixed64 ABBA rounds give control/candidate decode means of 46.4/46.8 and 46.7/46.9 tok/s, with every round-trip pair also improving. Pooled candidate performance is **46.8 decode / 44.2 round-trip output tok/s**, versus 46.6/44.0 for controls, with the golden hash. This updates the short Q8 core row using explicit `GIGA_MOE_SHARED_SLOT=on`.
+
+At Q8 16K, candidate decode is 42.0/42.0 tok/s versus 42.4/42.4 controls, so the option stays off for the long-context row, which remains **42.6 tok/s**. Raw reports are `target/moe-shared-direct-abba/` and `target/q8-16k-shared-direct/`; `target/shared-slot.sample` records the rejected copy-based stall.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
