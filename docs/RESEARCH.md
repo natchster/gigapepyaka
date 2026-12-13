@@ -1176,7 +1176,7 @@ GigaChat Q8 uses the audited **3.64 GB** of active linear storage per token. The
 |---|---:|---:|---:|---|
 | Q8 fixed64 | 3.64 | **170.4 GB/s / 62.4%** | applerum: 163.8 / 60.0% | Parity plus a 2.4-point lead |
 | Q4 fixed64 | 1.93 | **122.6 GB/s / 44.9%** | applerum: 118.9 / 43.5% | Parity plus a 1.3-point lead |
-| Q6 fixed64 | 2.78 | **153.2 GB/s / 56.1%** | applerum: 146.8 / 53.8% | Parity plus a 2.3-point lead |
+| Q6 fixed64 | 2.78 | **155.1 GB/s / 56.8%** | applerum: 146.8 / 53.8% | Parity plus a 3.0-point lead |
 | Q8 16K decode | 3.64, weights only | **155.1 GB/s / 56.8%** | applerum: 146.3 / 53.6% | Parity plus a 3.2-point lead; omits growing state traffic |
 | Qwen4 MLX-VLM oQ4e fixed64 | GigaChat Q8: 3.64; Qwen: 2.91 | GigaChat Q8: **170.4 / 62.4%** | Qwen: 123.6 / 45.3% | GigaChat has higher weight-equivalent utilization, but different work per token |
 
@@ -1211,3 +1211,18 @@ For a real counter-based audit, use [Xcode's GPU memory-bandwidth counters](http
 - **Host/runtime:** collect actual CPU time, GPU idle gaps, command counts, and memory counters in one trace. This will distinguish launch-bound work from true DRAM saturation and prevent incorrectly treating the remaining theoretical percentage as freely available throughput.
 
 The negative results in sections 59–62 remain constraints: constant reuse, packed MLA projections, and direct shared-slot fusion at 16K did not provide universal gains. The bandwidth proxies identify where to measure next; they do not resurrect those candidates.
+
+
+## 65. First utilization campaign: exact small wins, larger targets remain open
+
+The lowest-utilization campaign starts with route sharing and a proposed Q8 offset pipeline. One expert-offset array is now shared by gate/up/down within each sorted chunk. Focused tests compare shared and independent offset execution bitwise at BM8/16/24/32 and diverse row/expert boundaries. This is a neutral code-path cleanup, not a claimed throughput promotion: one 128 pair is effectively tied and the other improves.
+
+The proposed double-buffered/register-prefetch Q8 shader initially appeared faster, but the full GigaChat-shape test then exposed missing stage-synchronization barriers. All timings from that variant are discarded. Adding the required barriers makes every projection test bitwise-exact, but the corrected kernel regresses both accepted 128 pairs: 314.8/294.8 tok/s versus 326.9/323.5 controls in a host-slower campaign. The shader and its dispatch were removed. No 470.1 tok/s result is retained, and the core Q8 128 row remains **454.2 tok/s / 37.8%**.
+
+The target of 720.3 tok/s remains **58.6% above** the current result. This is not a demonstrated hardware impossibility. At that target the whole prompt takes 177.69 ms; the measured 23.34 GB selected expert traffic would take 142.43 ms at 60% of theoretical bandwidth, leaving 35.26 ms for all other work. Low expert-row occupancy and stock dense projections are therefore implementation constraints that must be addressed together. A full Splash-style packed/staged pipeline and route-adaptive small-expert execution remain open; this failed offset-only pipeline does not establish their limits.
+
+Q6 RPS=1 wins both fixed64 ABBA rounds: 56.3/56.2 versus 56.0/56.0 tok/s, with matching round-trip improvements and hashes. RPS=4 regresses in screening. The final unforced Q6 default is **55.8 decode / 52.0 round-trip tok/s**, or 56.8% weight-equivalent utilization; 60% still needs 58.9 tok/s. Q6 Metal output norm has one neutral and one negative pair and remains off. RPS=1 is the default only for Q6; Q4/Q8 retain RPS=2.
+
+The 2K campaign was externally saturated, repeatedly rejected by the monitor, and reached its 30-minute limit without an accepted result; this is missing evidence, not a 2K performance rejection. The 80% target remains 960.4 tok/s. Raw reports are `target/util-q8-128-offsets/`, `target/util-q8-{128,512,1024,2048}-pipeline/`, `target/util-q8-128-pipeline-correct/`, `target/util-q6-rps-screen/`, `target/util-q6-rps1-abba/`, and `target/util-q6-outnorm-abba/`.
+
+The quiet runner now derives process and external CPU from the same per-PID `top` sample, replacing an incorrect cumulative `proc_pidinfo` conversion. Campaign reports retain all samples and retry decisions. Host-specific thresholds were explicit: an initial 10% gate proved below the machine's persistent background level, and later campaigns used 20% or 30% mean limits with corresponding spike thresholds. No unrelated process was stopped.

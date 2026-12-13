@@ -196,7 +196,7 @@ impl GroupedLinear {
     }
 
     fn gather_offset_down(&self, x: &Array, ids: &Array) -> Result<Array> {
-        self.gather_offset_down_with_tile_rows(x, ids, offset_down_tile_rows())
+        self.gather_offset_down_with_tile_rows(x, ids, offset_down_tile_rows(), None)
     }
 
     fn gather_offset_down_with_tile_rows(
@@ -204,6 +204,7 @@ impl GroupedLinear {
         x: &Array,
         ids: &Array,
         tile_rows: i32,
+        shared_offsets: Option<&Array>,
     ) -> Result<Array> {
         assert!(matches!(tile_rows, 8 | 16 | 24 | 32));
         let rows = ids.shape()[0];
@@ -229,7 +230,10 @@ impl GroupedLinear {
                 "expert-offset down requires sorted BF16 rows and aligned affine shapes",
             ));
         }
-        let offsets = expert_offsets(ids, experts)?;
+        let offsets = match shared_offsets {
+            Some(offsets) => offsets.clone(),
+            None => expert_offsets(ids, experts)?,
+        };
         let kernel = MetalKernel::new(
             match tile_rows {
                 8 => "giga_moe_offset_down_bm8",
@@ -279,6 +283,7 @@ impl GroupedLinear {
         x: &Array,
         ids: &Array,
         tile_rows: i32,
+        shared_offsets: Option<&Array>,
     ) -> Result<(Array, Array)> {
         let rows = ids.shape()[0];
         let experts = self.weight.shape()[0];
@@ -305,7 +310,10 @@ impl GroupedLinear {
                 "paired Q6 offset tiles require matching aligned sorted projections",
             ));
         }
-        let offsets = expert_offsets(ids, experts)?;
+        let offsets = match shared_offsets {
+            Some(offsets) => offsets.clone(),
+            None => expert_offsets(ids, experts)?,
+        };
         let kernel = MetalKernel::new(
             "giga_moe_offset_pair_q6",
             &[
@@ -389,6 +397,17 @@ impl GroupedLinear {
     }
 
     fn m1_fused_gate_up(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
+        Self::m1_fused_gate_up_with_rps(gate, up, x, ids, m1_gate_up_rps(gate.bits))
+    }
+
+    fn m1_fused_gate_up_with_rps(
+        gate: &Self,
+        up: &Self,
+        x: &Array,
+        ids: &Array,
+        rps: i32,
+    ) -> Result<Array> {
+        assert!(matches!(rps, 1 | 2 | 4));
         let bits = gate.bits;
         assert_eq!(up.bits, bits);
         let packed_inputs = 2560 * i32::from(bits) / 32;
@@ -446,10 +465,13 @@ impl GroupedLinear {
                         shape: vec![8, 768],
                         dtype: Dtype::Bfloat16,
                     }],
-                    (32, 3072, 1),
+                    (32, 8 * 768 / rps, 1),
                     (32, 2, 1),
                     fast::MetalKernelApplyOptions {
-                        template_args: vec![("BITS".into(), TemplateArg::Int(i32::from(bits)))],
+                        template_args: vec![
+                            ("BITS".into(), TemplateArg::Int(i32::from(bits))),
+                            ("RPS".into(), TemplateArg::Int(rps)),
+                        ],
                         ..Default::default()
                     },
                 )?
@@ -857,6 +879,13 @@ fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {
     Ok(outputs.remove(0))
 }
 
+fn shared_expert_offsets(shared: &mut Option<Array>, ids: &Array, experts: i32) -> Result<Array> {
+    if shared.is_none() {
+        *shared = Some(expert_offsets(ids, experts)?);
+    }
+    Ok(shared.as_ref().expect("shared offsets initialized").clone())
+}
+
 fn tiled_q8_enabled() -> bool {
     static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TILED.get_or_init(|| std::env::var("GIGA_MOE_Q8").as_deref() != Ok("mlx"))
@@ -985,6 +1014,7 @@ impl GroupedExperts {
         } else {
             (ids, token_indices, None)
         };
+        let mut shared_offsets = None;
         if sorted && self.gate_proj.bits == 4 && tokens == 128 {
             let gathered = input.take_axis(&lhs_indices, 0)?;
             let hidden = q4_batch::gate_up(&self.gate_proj, &self.up_proj, &gathered, &ids)?;
@@ -1006,11 +1036,17 @@ impl GroupedExperts {
                     && warm_prefill
                     && matches!(tokens, 128 | 512)
                 {
+                    let offsets = shared_expert_offsets(
+                        &mut shared_offsets,
+                        &ids,
+                        self.gate_proj.weight.shape()[0],
+                    )?;
                     self.gate_proj.gather_offset_pair_q6(
                         &self.up_proj,
                         &gathered,
                         &ids,
                         stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill),
+                        Some(&offsets),
                     )?
                 } else if stock_rhs
                     && ((q8 && stock_offset_all_enabled(tokens, warm_prefill))
@@ -1019,11 +1055,24 @@ impl GroupedExperts {
                 {
                     let tile_rows =
                         stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
+                    let offsets = shared_expert_offsets(
+                        &mut shared_offsets,
+                        &ids,
+                        self.gate_proj.weight.shape()[0],
+                    )?;
                     (
-                        self.gate_proj
-                            .gather_offset_down_with_tile_rows(&gathered, &ids, tile_rows)?,
-                        self.up_proj
-                            .gather_offset_down_with_tile_rows(&gathered, &ids, tile_rows)?,
+                        self.gate_proj.gather_offset_down_with_tile_rows(
+                            &gathered,
+                            &ids,
+                            tile_rows,
+                            Some(&offsets),
+                        )?,
+                        self.up_proj.gather_offset_down_with_tile_rows(
+                            &gathered,
+                            &ids,
+                            tile_rows,
+                            Some(&offsets),
+                        )?,
                     )
                 } else if stock_rhs {
                     (
@@ -1056,10 +1105,13 @@ impl GroupedExperts {
                 || q4_offset_all
                 || q6_offset_all)
         {
+            let offsets =
+                shared_expert_offsets(&mut shared_offsets, &ids, self.gate_proj.weight.shape()[0])?;
             self.down_proj.gather_offset_down_with_tile_rows(
                 &hidden,
                 &ids,
                 stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill),
+                Some(&offsets),
             )?
         } else if stock_rhs {
             self.down_proj.gather_mlx(&hidden, &ids, None, true)?
@@ -1310,6 +1362,21 @@ impl RoutedExperts {
 fn fused_m1_gate_up_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_GATE_UP").as_deref() != Ok("off"))
+}
+
+fn default_m1_gate_up_rps(bits: u8) -> i32 {
+    if bits == 6 { 1 } else { 2 }
+}
+
+fn m1_gate_up_rps(bits: u8) -> i32 {
+    static RPS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *RPS.get_or_init(|| {
+        std::env::var("GIGA_MOE_M1_RPS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|rps| matches!(rps, 1 | 2 | 4))
+            .unwrap_or_else(|| default_m1_gate_up_rps(bits))
+    })
 }
 
 fn shared_m1_slot_enabled() -> bool {

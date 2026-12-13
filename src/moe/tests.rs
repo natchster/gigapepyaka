@@ -218,10 +218,11 @@ fn assert_same_bf16(actual: &Array, expected: &Array) {
     assert_eq!(actual.shape(), expected.shape());
     assert_eq!(actual.dtype(), Dtype::Bfloat16);
     assert_eq!(expected.dtype(), Dtype::Bfloat16);
-    assert_eq!(
-        actual.to_vec_cast::<bf16>().unwrap(),
-        expected.to_vec_cast::<bf16>().unwrap()
-    );
+    let actual = actual.to_vec_cast::<bf16>().unwrap();
+    let expected = expected.to_vec_cast::<bf16>().unwrap();
+    for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(actual, expected, "element {index}");
+    }
 }
 
 fn assert_grouped_close(actual: &Array, expected: &Array, max_abs: f32) {
@@ -478,9 +479,14 @@ fn assert_offset_down_matches_mlx(linear: &GroupedLinear, ids: &[u32]) {
     let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
     for tile_rows in [8, 16, 24, 32] {
         let actual = linear
-            .gather_offset_down_with_tile_rows(&x, &ids, tile_rows)
+            .gather_offset_down_with_tile_rows(&x, &ids, tile_rows, None)
             .unwrap();
         assert_same_bf16(&actual, &expected);
+        let offsets = expert_offsets(&ids, linear.weight.shape()[0]).unwrap();
+        let shared = linear
+            .gather_offset_down_with_tile_rows(&x, &ids, tile_rows, Some(&offsets))
+            .unwrap();
+        assert_same_bf16(&shared, &expected);
     }
 }
 
@@ -499,9 +505,17 @@ fn assert_offset_pair_q6_matches_mlx(
     let ids = Array::from_slice(ids, &[rows]);
     let expected_gate = gate.gather_mlx(&x, &ids, None, true).unwrap();
     let expected_up = up.gather_mlx(&x, &ids, None, true).unwrap();
-    let (actual_gate, actual_up) = gate.gather_offset_pair_q6(up, &x, &ids, tile_rows).unwrap();
+    let (actual_gate, actual_up) = gate
+        .gather_offset_pair_q6(up, &x, &ids, tile_rows, None)
+        .unwrap();
     assert_same_bf16(&actual_gate, &expected_gate);
     assert_same_bf16(&actual_up, &expected_up);
+    let offsets = expert_offsets(&ids, gate.weight.shape()[0]).unwrap();
+    let (shared_gate, shared_up) = gate
+        .gather_offset_pair_q6(up, &x, &ids, tile_rows, Some(&offsets))
+        .unwrap();
+    assert_same_bf16(&shared_gate, &expected_gate);
+    assert_same_bf16(&shared_up, &expected_up);
 }
 
 #[test]
@@ -905,6 +919,13 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
 }
 
 #[test]
+fn m1_rps_defaults_to_one_only_for_q6() {
+    assert_eq!(default_m1_gate_up_rps(4), 2);
+    assert_eq!(default_m1_gate_up_rps(6), 1);
+    assert_eq!(default_m1_gate_up_rps(8), 2);
+}
+
+#[test]
 fn m1_fused_gate_up_and_shared_slot_match_stock_at_gigachat_shape_bitwise() {
     let gate = grouped_q8_linear(192, 768, 2560);
     let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
@@ -931,6 +952,15 @@ fn m1_fused_gate_up_and_shared_slot_match_stock_at_gigachat_shape_bitwise() {
         actual.to_vec_exact::<bf16>().unwrap(),
         expected.to_vec_exact::<bf16>().unwrap()
     );
+    for rps in [1, 4] {
+        let scheduled =
+            GroupedLinear::m1_fused_gate_up_with_rps(&gate, &up, &x, &ids, rps).unwrap();
+        assert_eq!(
+            scheduled.to_vec_exact::<bf16>().unwrap(),
+            expected.to_vec_exact::<bf16>().unwrap(),
+            "rps={rps}"
+        );
+    }
 
     let shared_gate = Linear::Affine {
         weight: gate.weight.try_index(0).unwrap(),

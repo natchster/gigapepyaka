@@ -120,7 +120,7 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | 2K TTFT / memory | 2.71 s warm mean; 2.71 s median; 5.23 s cold; 40.80 GiB warm peak | 2.02 s, Splash Q8 HTTP | Preserve variability and 2048/2049 hash coverage |
 | Q4 fixed64 | 63.5 warm decode / 59.6 round-trip tok/s | 61.6 / 56.7 tok/s, applerum | Retain the Q4 lead |
 | Q4 prefill | 569.4/741.3/759.2/762.5 tok/s at 128/512/1K/2K | 474.8/715.3/750.9/748.3 tok/s, applerum | All warm and cold sizes lead; retain long-context wins |
-| Q6 fixed64 | 55.1 warm decode / 51.3 round-trip tok/s | 52.8 / 48.3 tok/s, applerum | Retain the Q6 lead and recheck tails |
+| Q6 fixed64 | 55.8 warm decode / 52.0 round-trip tok/s | 52.8 / 48.3 tok/s, applerum | Retain the Q6 lead and recheck tails |
 | Q6 prefill | 453.7/691.6/695.4/736.8 tok/s at 128/512/1K/2K | 447.1/681.5/678.5/661.2 tok/s, applerum | Retain every warm/cold prefill lead |
 | 4K prefill / decode | Q8 opt-in graph 6.63 s / 43.7 tok/s | 9.80 s / 41.6 tok/s, applerum | Retain TTFT/decode leads with exact hashes |
 | 8K prefill / decode | Q8 wired opt-in graph 14.80 s / 43.3 tok/s | 16.84 s / 40.8 tok/s, applerum | Retain stable TTFT/decode leads with exact hashes |
@@ -141,7 +141,7 @@ The target proxies and their limitations are defined in `docs/RESEARCH.md` secti
 | Q8 warm 1K | 58.7% | 720.3 tok/s for 60% (+2.3%) |
 | Q8 warm 2K | 62.9% | 960.4 tok/s for 80% (+27.2%) |
 | Q4 fixed64 / 16K | 44.9% / 38.5% | 84.9 tok/s for 60% (+33.7% / +55.7%) |
-| Q6 fixed64 / 16K | 56.1% / 49.9% | 58.9 tok/s for 60% (+6.9% / +20.2%) |
+| Q6 fixed64 / 16K | 56.8% / 49.9% | 58.9 tok/s for 60% (+5.5% / +20.2%) |
 | Q8 4K / 8K / 16K decode | 58.3% / 57.7% / 56.8% | 45.0 tok/s for 60% |
 | Q4 warm 128 | 47.4% | 720.3 tok/s for 60% (+26.5%) |
 | Q6 warm 128 | 37.8% | 720.3 tok/s for 60% (+58.8%) |
@@ -288,6 +288,7 @@ Specialize three execution shapes: one-row decode, small-window verification, an
 - 0.9.26 rejects exact GDN decay caching, MLA scale caching, and packed MLA projections after paired non-improvements; the first packing campaign is invalidated by a false dispatch diagnostic and corrected before rejection. Two-simdgroup T=1 recurrence wins both Q8 16K pairs and is scoped to fused-prework execution because ordinary fixed64 is mixed. The current Q8 16K row is 42.6 tok/s versus applerum's 40.2, with `GIGA_GDN_RECURRENT_TG=1` as the exact fallback. The remaining audited candidate is a ninth shared-expert slot in the existing routed Q8 gate/up launch.
 - 0.9.27 implements direct shared-expert gate/up fusion without copying routed weights. It passes bitwise real-shape coverage and improves every short fixed64 pair, updating the Q8 row to 46.8 decode/44.2 round-trip tok/s with explicit `GIGA_MOE_SHARED_SLOT=on`. Both 16K pairs regress, so long context keeps the option off and retains 42.6 tok/s. The earlier grouped-copy design is rejected after a measured 62 GB memory-pressure stall. All source-audit candidates now have numerical and performance dispositions.
 - 0.9.28 completes the current comparison audit with two fresh processes per absorbed workload. Q8 4K/8K reach 6.63/14.80 s TTFT and 43.7/43.3 decode tok/s; Q4/Q6 16K reach 36.07/36.93 s and 54.5/49.0 tok/s. All hashes match their established values and every documented applerum performance comparison leads. The performance contract is synchronized with these current values; no new inference default changes in this audit release.
+- 0.9.29 adds the monitored benchmark queue and explicit utilization targets. 0.9.30 shares expert offsets per chunk as a neutral cleanup and selects RPS=1 only for Q6 M=1 decode. The final unforced Q6 result is 55.8/52.0 decode/round-trip tok/s (56.8% decode). A proposed Q8 offset pipeline was removed after synchronization fixes exposed regressions; its earlier timings are discarded, and Q8 128 remains 454.2 tok/s (37.8%). External saturation prevented an accepted 2K result. Next work is a broader staged packed-weight family, Q4 down-QMV specialization, and independently qualified long-context cache work.
 - Exit only after all feasible candidates have exact required outputs, repeated regime-specific measurements, and updated documentation. A target miss must identify measured bottlenecks rather than claim an unsupported hardware ceiling.
 
 ## Benchmark and validation discipline

@@ -2246,6 +2246,16 @@ Every documented applerum performance comparison now leads under its explicitly 
 
 All new performance runs use `python3 tools/quiet_run.py --report PATH --log-prefix PREFIX -- COMMAND`. The wrapper waits for three consecutive external-CPU samples at or below 10% of total CPU capacity, then records external/process CPU and one-minute load per second. A completed run is retried when mean external CPU exceeds 10% or two consecutive samples exceed 20%; two retries are allowed by default. Slow processes are not killed for being slow. One campaign runs at a time, and unrelated workloads are never stopped. The report identifies whether an attempt was accepted and retains every sample. `tools/quiet_run.py` smoke execution succeeds on this host. This contention policy supplements rather than replaces exact hashes, fresh-process ABBA, and outlier-inclusive means.
 
+## 0.9.30 shared offsets, rejected Q8 pipeline, and Q6 RPS1
+
+Route-dependent expert offsets are computed once per sorted chunk and shared by offset-based gate/up/down projections. Shared and independently computed offsets are bitwise-equal at every tile size and boundary. This is a neutral code-path cleanup, not a performance promotion: one Q8 128 pair is effectively tied and the other improves.
+
+A proposed double-buffered/register-prefetch Q8 kernel initially appeared faster but lacked required stage-synchronization barriers. All those timings are discarded. The barrier-correct shader passes every bitwise projection test but regresses both accepted 128 pairs: 314.8/294.8 tok/s versus 326.9/323.5 controls in a host-slower campaign. It is removed, and the core Q8 128 row remains **454.2 tok/s**. The externally saturated 2K campaign timed out with no accepted result; that is missing evidence, not a performance rejection. Raw reports are `target/util-q8-128-offsets/`, `target/util-q8-{128,512,1024,2048}-pipeline/`, and `target/util-q8-128-pipeline-correct/`.
+
+M=1 RPS=1/4 are bitwise-exact at real projection shapes. Q6 RPS=1 wins both fixed64 ABBA rounds, 56.3/56.2 versus 56.0/56.0 tok/s, with matching hashes and round-trip gains. RPS=4 is slower in screening. The final unforced Q6 default is **55.8 decode / 52.0 round-trip output tok/s**, replacing 55.1/51.3. Q6 Metal output norm is mixed and remains off. Q4/Q8 retain RPS=2. Raw reports are `target/util-q6-rps-screen/`, `target/util-q6-rps1-abba/`, and `target/util-q6-outnorm-abba/`.
+
+The quiet runner's process/external attribution now uses the same per-PID `top` sample. An earlier cumulative `proc_pidinfo` conversion was incorrect and was replaced before the larger campaigns. Reports retain every retry and contention sample.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import ctypes
 import json
 import os
 import re
@@ -15,71 +14,43 @@ CPU_RE = re.compile(
 )
 
 
-class ProcTaskInfo(ctypes.Structure):
-    _fields_ = [
-        ("virtual_size", ctypes.c_uint64),
-        ("resident_size", ctypes.c_uint64),
-        ("total_user", ctypes.c_uint64),
-        ("total_system", ctypes.c_uint64),
-        ("threads_user", ctypes.c_uint64),
-        ("threads_system", ctypes.c_uint64),
-        ("policy", ctypes.c_int32),
-        ("faults", ctypes.c_int32),
-        ("page_ins", ctypes.c_int32),
-        ("cow_faults", ctypes.c_int32),
-        ("messages_sent", ctypes.c_int32),
-        ("messages_received", ctypes.c_int32),
-        ("syscalls_mach", ctypes.c_int32),
-        ("syscalls_unix", ctypes.c_int32),
-        ("context_switches", ctypes.c_int32),
-        ("thread_count", ctypes.c_int32),
-        ("running_threads", ctypes.c_int32),
-        ("priority", ctypes.c_int32),
-    ]
-
-
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def total_cpu_percent():
-    result = subprocess.run(
-        ["top", "-l", "1", "-n", "0"], check=True, capture_output=True, text=True
-    )
+def cpu_percents(pid, cores):
+    command = ["top", "-l", "1", "-n", "0"]
+    if pid is not None:
+        command = [
+            "top",
+            "-l",
+            "1",
+            "-n",
+            "1",
+            "-pid",
+            str(pid),
+            "-stats",
+            "pid,cpu",
+        ]
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
     match = CPU_RE.search(result.stdout)
     if not match:
         raise RuntimeError("could not parse top CPU usage")
-    return 100.0 - float(match.group(1))
-
-
-def process_cpu_percent(pid, cores, started, before):
-    if before is None:
-        return 0.0
-    info = ProcTaskInfo()
-    size = ctypes.CDLL(None).proc_pidinfo(
-        pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info)
-    )
-    if size != ctypes.sizeof(info):
-        return 0.0
-    used_ns = info.total_user + info.total_system - before
-    elapsed = time.monotonic_ns() - started
-    return used_ns * 100.0 / max(1, elapsed) / cores
-
-
-def process_cpu_time(pid):
-    info = ProcTaskInfo()
-    size = ctypes.CDLL(None).proc_pidinfo(
-        pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info)
-    )
-    if size != ctypes.sizeof(info):
-        return None
-    return info.total_user + info.total_system
+    total = 100.0 - float(match.group(1))
+    process = 0.0
+    if pid is not None:
+        process_match = re.search(
+            rf"(?m)^\s*{re.escape(str(pid))}\s+([\d.]+)\s*$", result.stdout
+        )
+        if process_match:
+            process = float(process_match.group(1)) * 100.0 / cores
+    return max(0.0, total - process), process
 
 
 def wait_for_quiet(args, cores):
     quiet_samples = 0
     while quiet_samples < args.stable_samples:
-        external = total_cpu_percent()
+        external, _ = cpu_percents(None, cores)
         load = os.getloadavg()[0]
         quiet = external <= args.external_cpu_limit
         quiet_samples = quiet_samples + 1 if quiet else 0
@@ -98,21 +69,17 @@ def execute(args, cores, attempt):
         path = Path(f"{args.log_prefix}.attempt{attempt}.log")
         path.parent.mkdir(parents=True, exist_ok=True)
         log_handle = path.open("w")
-    started_ns = time.monotonic_ns()
     process = subprocess.Popen(
         args.command,
         stdout=log_handle,
         stderr=log_handle,
     )
-    cpu_before = process_cpu_time(process.pid)
     samples = []
     reasons = []
     try:
         while process.poll() is None:
             time.sleep(args.poll_seconds)
-            total = total_cpu_percent()
-            process_cpu = process_cpu_percent(process.pid, cores, started_ns, cpu_before)
-            external = max(0.0, total - process_cpu)
+            external, process_cpu = cpu_percents(process.pid, cores)
             load = os.getloadavg()[0]
             samples.append(
                 {

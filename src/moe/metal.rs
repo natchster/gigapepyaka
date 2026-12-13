@@ -372,7 +372,6 @@ pub(super) const M1_GATE_UP_AFFINE: &str = r#"
 constexpr int K = 2560;
 constexpr int N = 768;
 constexpr int GS = 64;
-constexpr int RPS = 2;
 const uint lane = thread_index_in_simdgroup;
 const uint simd = simdgroup_index_in_threadgroup;
 const int block = threadgroup_position_in_grid.y;
