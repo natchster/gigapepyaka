@@ -2143,6 +2143,8 @@ Reusing the Q4 small-batch GEMV/MMA kernels for one-token routed decode changes 
 
 NextN at the two remaining long workloads preserves exact greedy hashes and has 96.9% acceptance, but reaches only 25.9 Q4 8K and 12.6 Q8 16K tok/s. Draft and verification costs dominate; no speculation mode is promoted. Raw reports are `target/remaining-nextn-34f00c6/`.
 
+Steady-state layer profiling assigns Q4 8K/Q8 16K GDN means of 0.82/1.05 ms and MLA means of 1.08/1.60 ms per layer, with output hashes unchanged. The production rows remain separate because synchronization is expensive. New decode-MoE profiling at Q4 8K measures routing/grouped-experts/reduction/shared/total means of 0.65/0.27/0.13/0.17/1.42 ms per layer. Applerum's instrumented MoE mean is 1.80 ms under its own operation boundaries; these are not directly additive or proof of a universal Rust advantage, but they provide no slow stock expert operation to copy. Raw reports are `target/remaining-layer-profiles-bfb90f3/` and `target/q4-8k-moe-profile/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

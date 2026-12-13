@@ -1226,11 +1226,20 @@ impl Moe {
     }
 
     fn forward_eager(&self, x: &Array) -> Result<Array> {
+        let profile_call = std::env::var_os("GIGA_PROFILE_MOE")
+            .map(|_| MOE_PROFILE_CALL.fetch_add(1, Ordering::Relaxed));
+        let total_start = Instant::now();
         let routing = if self.backend == MoeBackend::GatherQmm && router_moe_decode_enabled() {
             self.router.route_fused(x)?
         } else {
             self.router.route(x)?
         };
+        let mut phase_start = profile_moe_phase(
+            profile_call,
+            "routing",
+            &[&routing.ids, &routing.weights],
+            total_start,
+        )?;
         let experts = match self.backend {
             MoeBackend::Legacy => {
                 let host_ids = routing
@@ -1249,11 +1258,17 @@ impl Moe {
             MoeBackend::GatherQmm => self.experts.forward_gather(x, &routing.ids)?,
         }
         .as_dtype(Dtype::Float32)?;
+        phase_start = profile_moe_phase(profile_call, "grouped_experts", &[&experts], phase_start)?;
         let routed = experts
             .multiply(routing.weights.try_index((.., NewAxis))?)?
             .sum_axis(0, false)?
             .as_dtype(Dtype::Bfloat16)?;
-        routed.add(self.shared_expert.forward(x)?)
+        phase_start = profile_moe_phase(profile_call, "routed_reduction", &[&routed], phase_start)?;
+        let shared = self.shared_expert.forward(x)?;
+        profile_moe_phase(profile_call, "shared_expert", &[&shared], phase_start)?;
+        let output = routed.add(shared)?;
+        profile_moe_phase(profile_call, "total", &[&output], total_start)?;
+        Ok(output)
     }
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
