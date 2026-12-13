@@ -18,7 +18,7 @@ use crate::{
     batch::{BatchRequest, BatchResult, BatchSession},
     dflash::{DFLASH_TARGET_LAYERS, DFlashDraft, DFlashSchedule, DFlashState},
     gdn::{GatedDeltaNet, GatedDeltaNetState},
-    mla::{Mla, MlaConfig, MlaState},
+    mla::{Mla, MlaConfig, MlaState, RotaryCache},
     model::ModelPackage,
     moe::{Moe, MoeBackend},
     ops::{GatedNorm, Linear, Mlp, soft_cap_logits},
@@ -34,6 +34,7 @@ pub const DEFAULT_EOS_TOKEN_ID: u32 = 2;
 pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 1024;
 static PREFILL_PROFILE_RUN: AtomicU64 = AtomicU64::new(0);
 static DECODE_PROFILE_STEP: AtomicU64 = AtomicU64::new(0);
+static SHARED_ROPE_DECODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
@@ -77,13 +78,22 @@ struct DecoderLayer {
 
 impl DecoderLayer {
     fn forward(&self, x: &Array, state: &mut LayerState) -> Result<Array> {
+        self.forward_with_rotary(x, state, None)
+    }
+
+    fn forward_with_rotary(
+        &self,
+        x: &Array,
+        state: &mut LayerState,
+        rotary_cache: Option<&RotaryCache>,
+    ) -> Result<Array> {
         let normalized = self.input_layernorm.forward(x)?;
         let attention = match (&self.attention, state) {
             (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
                 attention.decode(&normalized, state)?
             }
             (Attention::Mla(attention), LayerState::Mla(state)) => {
-                attention.decode_token(&normalized, state)?
+                attention.decode_token_with_rotary(&normalized, state, rotary_cache)?
             }
             _ => bail!("layer attention and generation state types do not match"),
         };
@@ -797,10 +807,28 @@ impl GigaChat4 {
         } else {
             false
         };
+        let shared_rotary = if *SHARED_ROPE_DECODE.get_or_init(|| {
+            !matches!(
+                std::env::var("GIGA_MLA_SHARED_ROPE").as_deref(),
+                Ok("off" | "legacy")
+            )
+        }) {
+            self.layers
+                .iter()
+                .find_map(|layer| match &layer.attention {
+                    Attention::Mla(attention) => {
+                        Some(attention.rotary_cache(state.position as i32))
+                    }
+                    Attention::GatedDeltaNet(_) => None,
+                })
+                .transpose()?
+        } else {
+            None
+        };
         for (index, (layer, layer_state)) in self.layers.iter().zip(&mut state.layers).enumerate() {
             if profile {
                 let start = Instant::now();
-                x = layer.forward(&x, layer_state)?;
+                x = layer.forward_with_rotary(&x, layer_state, shared_rotary.as_ref())?;
                 transforms::eval([&x])?;
                 eprintln!(
                     "GIGA_DECODE_PROFILE layer={index} kind={:?} seconds={:.6}",
@@ -808,7 +836,7 @@ impl GigaChat4 {
                     start.elapsed().as_secs_f64()
                 );
             } else {
-                x = layer.forward(&x, layer_state)?;
+                x = layer.forward_with_rotary(&x, layer_state, shared_rotary.as_ref())?;
             }
             if capture_features && DFLASH_TARGET_LAYERS.contains(&index) {
                 features.push(x.clone());

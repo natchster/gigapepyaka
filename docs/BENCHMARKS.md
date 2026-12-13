@@ -1854,7 +1854,7 @@ The same candidate does not qualify at warm 2K. Two ABBA rounds give control/can
 | Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
 |---|---|---:|---:|---|
 | Warm | applerum | 61.6 | 56.7 | `521f6c4a693679caea3076c96c41a5f80b4cf3628e79741cab8a9ae4080db93f` |
-| Warm | Gigapepyaka | **63.1** | **59.2** | `65373f7f877e65d094852670c9e6b5a30587bbf80fc41c9c9951e87ca20f874d` |
+| Warm | Gigapepyaka | **63.5** | **59.6** | `65373f7f877e65d094852670c9e6b5a30587bbf80fc41c9c9951e87ca20f874d` |
 | Cold | applerum | 61.7 | 55.1 | `521f6c4a693679caea3076c96c41a5f80b4cf3628e79741cab8a9ae4080db93f` |
 | Cold | Gigapepyaka | **64.0** | **57.7** | `65373f7f877e65d094852670c9e6b5a30587bbf80fc41c9c9951e87ca20f874d` |
 
@@ -2164,6 +2164,14 @@ The audit's second new candidate reuses the existing bitwise Metal GDN output no
 Two final unforced Q8 defaults pool to **46.7 decode / 44.1 round-trip tok/s**, with a 46.6–46.8 decode range and the golden hash. The path is automatic only for Q8; `GIGA_GDN_OUTNORM_DECODE=off` restores the exact fallback and `on` forces diagnostics on other quantizations. Raw reports are `target/gdn-decode-outnorm/`.
 
 At long context, Q4 8K is neutral at 54.3 tok/s and Q8 16K improves to **39.5 tok/s**, still behind applerum's current 40.2. The final Q8 16K TTFT pair averages 37.42 s despite no prefill change, so the established 35.72 s result remains the core TTFT row. Raw long reports use the same directory.
+
+## 0.9.21 shared MLA RoPE promotion and T=1 rejection
+
+The final audit candidate shares one position's BF16 cosine/sine arrays across all eight MLA layers in ordinary decode. Interleaved and split-half outputs, indexer prefixes, zero/large positions, and the 2048/2049 boundary are bitwise-equal to recomputation. `GIGA_MLA_SHARED_ROPE=off` retains the exact per-layer fallback. Prefill and batched decode are unchanged.
+
+At Q4 8K, seed-0 control/candidate decode is 54.5/54.9 and 54.4/54.9 tok/s; seed 1 is 54.5/54.6 and 54.3/54.5 tok/s. Every pair improves, with exact hashes. Two final defaults pool to **54.9 tok/s**, exceeding applerum's current 54.7 and closing Q4 8K decode. The established 13.90 s TTFT row is retained because prefill is unchanged. Final short Q4 fixed64 defaults are **63.5 decode / 59.6 round-trip tok/s**; Q8 remains **46.7/44.1**. Q8 16K shows no new win and remains at 39.5 versus 40.2 tok/s. Raw reports are `target/shared-rope-decode/`.
+
+The separate T=1 post-convolution GDN prologue was tested before this promotion. It changed Q4/Q8 fixed64 hashes to `1b363a153ead28d014c9bd862e035bd909e6d26cd1dd87dca7c82ab0bfb7d42a` and `218b5776aba0e7019a9b26673f68f8898963f713121711221fd77b80a834b3a5`, respectively, and was reverted without a long benchmark. Raw reports are `target/gdn-decode-prologue/`.
 
 ## Numerical and measurement limitations
 

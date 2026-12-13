@@ -486,8 +486,21 @@ impl Mla {
         })
     }
 
+    pub(crate) fn rotary_cache(&self, position: i32) -> Result<RotaryCache> {
+        RotaryCache::new(position, &self.frequencies)
+    }
+
     /// Decodes one already-normalized token hidden state and advances `state`.
     pub fn decode_token(&self, x: &Array, state: &mut MlaState) -> Result<Array> {
+        self.decode_token_with_rotary(x, state, None)
+    }
+
+    pub(crate) fn decode_token_with_rotary(
+        &self,
+        x: &Array,
+        state: &mut MlaState,
+        rotary_cache: Option<&RotaryCache>,
+    ) -> Result<Array> {
         validate_array("x", x, &[self.config.hidden_size])?;
         state.validate(&self.config)?;
         let profile_call = std::env::var_os("GIGA_PROFILE_MLA")
@@ -519,7 +532,10 @@ impl Mla {
             .reshape(&[self.config.num_heads, self.config.qk_head_dim()])?;
         let q_nope = q.try_index((.., 0..self.config.qk_nope_head_dim))?;
         let q_rope = q.try_index((.., self.config.qk_nope_head_dim..))?;
-        let q_rope = self.rotary(&q_rope, position, true)?;
+        let q_rope = match rotary_cache {
+            Some(cache) => rotary_with_cache(&q_rope, cache, true)?,
+            None => self.rotary(&q_rope, position, true)?,
+        };
         let q = ops::concatenate(&[&q_nope, &q_rope], -1)?;
 
         let kv = self.weights.kv_a_proj_with_mqa.forward(x)?;
@@ -538,7 +554,10 @@ impl Mla {
         ])?;
         let k_nope = kv.try_index((.., 0..self.config.qk_nope_head_dim))?;
         let v = kv.try_index((.., self.config.qk_nope_head_dim..))?;
-        let k_rope_shared = self.rotary(&k_rope, position, true)?;
+        let k_rope_shared = match rotary_cache {
+            Some(cache) => rotary_with_cache(&k_rope, cache, true)?,
+            None => self.rotary(&k_rope, position, true)?,
+        };
         let k_rope = k_rope_shared.reshape(&[1, self.config.qk_rope_head_dim])?;
         let k_rope = ops::broadcast_to(
             k_rope,
@@ -551,7 +570,10 @@ impl Mla {
             Some(&self.weights.indexer.k_norm),
             RMS_EPSILON,
         )?;
-        let index_key = self.rotary_prefix(&index_key, position)?;
+        let index_key = match rotary_cache {
+            Some(cache) => self.rotary_prefix_cached(&index_key, position, cache)?,
+            None => self.rotary_prefix(&index_key, position)?,
+        };
 
         state.append_history(
             k.expand_dims(0)?,
@@ -568,7 +590,14 @@ impl Mla {
         let (attended, mode, selected_indices) = if applerum_prefill_enabled() {
             let selection_start = Instant::now();
             let selected_indices = if history_len > self.config.index_topk {
-                Some(self.sparse_indices(x, &latent, &index_keys, position, profile_call)?)
+                Some(self.sparse_indices(
+                    x,
+                    &latent,
+                    &index_keys,
+                    position,
+                    profile_call,
+                    rotary_cache,
+                )?)
             } else {
                 None
             };
@@ -889,6 +918,20 @@ impl Mla {
         ops::concatenate(&[&rotated, &suffix], -1)?.reshape(&shape)
     }
 
+    fn rotary_prefix_cached(
+        &self,
+        x: &Array,
+        _position: i32,
+        cache: &RotaryCache,
+    ) -> Result<Array> {
+        let shape = x.shape().to_vec();
+        let matrix = x.reshape(&[-1, self.config.index_head_dim])?;
+        let prefix = matrix.try_index((.., 0..self.config.index_rope_head_dim))?;
+        let rotated = rotary_with_cache(&prefix, cache, false)?;
+        let suffix = matrix.try_index((.., self.config.index_rope_head_dim..))?;
+        ops::concatenate(&[&rotated, &suffix], -1)?.reshape(&shape)
+    }
+
     fn rotary_chunk(&self, x: &Array, position: i32, interleaved: bool) -> Result<Array> {
         let shape = x.shape().to_vec();
         let width = *shape
@@ -966,6 +1009,7 @@ impl Mla {
         index_keys: &Array,
         position: i32,
         profile_call: Option<u64>,
+        rotary_cache: Option<&RotaryCache>,
     ) -> Result<Array> {
         let query_start = Instant::now();
         let index_query = self
@@ -974,7 +1018,10 @@ impl Mla {
             .wq_b
             .forward(latent)?
             .reshape(&[self.config.index_num_heads, self.config.index_head_dim])?;
-        let index_query = self.rotary_prefix(&index_query, position)?;
+        let index_query = match rotary_cache {
+            Some(cache) => self.rotary_prefix_cached(&index_query, position, cache)?,
+            None => self.rotary_prefix(&index_query, position)?,
+        };
         profile_mla_phase(profile_call, "dsa_query", &index_query, query_start)?;
 
         let weights_start = Instant::now();
@@ -1144,6 +1191,54 @@ fn batched_sparse_mask(
     )?;
     let last = selected.try_index(rows - 1)?.reshape(&[top_k])?;
     Ok((mask, last))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RotaryCache {
+    cosine: Array,
+    sine: Array,
+}
+
+impl RotaryCache {
+    pub(crate) fn new(position: i32, frequencies: &Array) -> Result<Self> {
+        let angle = frequencies.multiply(array!(position as f32))?;
+        Ok(Self {
+            cosine: ops::cos(&angle)?.as_dtype(Dtype::Bfloat16)?,
+            sine: ops::sin(&angle)?.as_dtype(Dtype::Bfloat16)?,
+        })
+    }
+}
+
+fn rotary_with_cache(x: &Array, cache: &RotaryCache, interleaved: bool) -> Result<Array> {
+    let shape = x.shape().to_vec();
+    let width = *shape
+        .last()
+        .ok_or_else(|| Exception::custom("rotary input must have a feature axis"))?;
+    if width == 0 || width % 2 != 0 || cache.cosine.shape() != [width / 2] {
+        return Err(Exception::custom(
+            "cached rotary dimensions do not match input",
+        ));
+    }
+    let half = width / 2;
+    let matrix = x.reshape(&[-1, width])?;
+    let (first, second) = if interleaved {
+        (
+            matrix.try_index((.., (0..width).stride_by(2)))?,
+            matrix.try_index((.., (1..width).stride_by(2)))?,
+        )
+    } else {
+        (
+            matrix.try_index((.., 0..half))?,
+            matrix.try_index((.., half..))?,
+        )
+    };
+    let rotated_first = first
+        .multiply(&cache.cosine)?
+        .subtract(second.multiply(&cache.sine)?)?;
+    let rotated_second = second
+        .multiply(&cache.cosine)?
+        .add(first.multiply(&cache.sine)?)?;
+    ops::concatenate(&[&rotated_first, &rotated_second], -1)?.reshape(&shape)
 }
 
 /// Applies legacy YaRN RoPE. Interleaved inputs are reordered to split-half

@@ -233,6 +233,29 @@ fn rotary_matches_cpu_reference_at_zero_and_nonzero_positions() {
 }
 
 #[test]
+fn shared_rotary_cache_matches_recomputed_decode_bitwise() {
+    let frequencies = yarn_frequencies().unwrap();
+    let input = bf16_array(&[1.0, -2.0, 0.5, 3.0, -1.5, 0.25, 2.0, -0.75], &[2, 4]);
+    let mla = mini_mla(false);
+    for position in [0, 1, 2048, 2049, 32_768] {
+        let cache = RotaryCache::new(position, &frequencies.try_index(0..2).unwrap()).unwrap();
+        for interleaved in [false, true] {
+            let actual = rotary_with_cache(&input, &cache, interleaved).unwrap();
+            let expected = rotary(&input, &frequencies, position, interleaved).unwrap();
+            assert_eq!(values(&actual), values(&expected));
+        }
+        let index_input = bf16_array(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[6]);
+        assert_eq!(
+            values(
+                &mla.rotary_prefix_cached(&index_input, position, &cache)
+                    .unwrap()
+            ),
+            values(&mla.rotary_prefix(&index_input, position).unwrap())
+        );
+    }
+}
+
+#[test]
 fn indexer_rotates_only_non_interleaved_prefix() {
     let mla = mini_mla(false);
     let input = bf16_array(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[6]);
