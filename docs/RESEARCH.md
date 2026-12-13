@@ -1225,4 +1225,36 @@ Q6 RPS=1 wins both fixed64 ABBA rounds: 56.3/56.2 versus 56.0/56.0 tok/s, with m
 
 The 2K campaign was externally saturated, repeatedly rejected by the monitor, and reached its 30-minute limit without an accepted result; this is missing evidence, not a 2K performance rejection. The 80% target remains 960.4 tok/s. Raw reports are `target/util-q8-128-offsets/`, `target/util-q8-{128,512,1024,2048}-pipeline/`, `target/util-q8-128-pipeline-correct/`, `target/util-q6-rps-screen/`, `target/util-q6-rps1-abba/`, and `target/util-q6-outnorm-abba/`.
 
-The quiet runner now derives process and external CPU from the same per-PID `top` sample, replacing an incorrect cumulative `proc_pidinfo` conversion. Campaign reports retain all samples and retry decisions. Host-specific thresholds were explicit: an initial 10% gate proved below the machine's persistent background level, and later campaigns used 20% or 30% mean limits with corresponding spike thresholds. No unrelated process was stopped.
+The quiet runner now derives process and external CPU from the same per-PID `top` sample, replacing an incorrect cumulative `proc_pidinfo` conversion. Campaign reports retain all samples and retry decisions. Host-specific thresholds were explicit: an initial 10% gate proved below the machine's persistent background level, and later campaigns used 20% or 30% mean limits with corresponding spike thresholds. No unrelated process was stopped. A later lower-bit 16K attempt was stopped after external work left only 146 MB unused with 54 GB wired; this motivated adding system-wide free-memory gating and critical-pressure retries to the runner.
+
+
+## 66. Current warm-2K profile before staged-MoE work
+
+A fresh accepted profile of the current 2048 single-chunk path records the warm run at 6.15 s under forced per-phase synchronization. Feedforward totals 4.47 s, attention/input/output phases total 1.52 s, and remaining norm/residual fields account for the rest. This is not an additive production budget: the measured TTFT is 6.17 s, the accepted attempt had 29.5% mean external CPU and a retained 41.8% maximum, and free memory reached 46% during execution. The output hash remains `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
+
+The profile nevertheless confirms that feedforward is the dominant target, while recurrence-only work cannot supply the 2K 80% goal. The next experiment is a separate staged packed-weight MoE implementation with fixed-grid dispatch and stock fallbacks, not another offset tile or indirect-dispatch variant. Raw layer logs and contention samples are `target/util-q8-2k-current-profile.attempt4.log` and `target/util-q8-2k-current-profile-load.json`.
+
+
+## 67. Rejected unified-cache and Q4 down specializations
+
+A unified `[history,576]` latent/RoPE cache with one update and one selected-row gather passed logical-boundary and selected-order tests. Accepted Q8 16K candidates preserve the established hash but reach only 42.6/42.6 tok/s against a 42.6 separate-cache control. The final control was repeatedly contention-rejected and the campaign was stopped; there is no qualifying gain, so the unified implementation was removed rather than left as an unfinished option.
+
+A direct Q4 down-QMV kernel targeted the aligned `[8,768]→[8,2560]` shape with native packed arithmetic and no fused epilogue. The first real-shape test caught missing per-slot activation addressing; after correcting it, every output is bitwise-equal to stock MLX. Real fixed64 hashes also match, but two accepted ABBA pairs regress from 62.5/62.2 to 62.0/61.6 tok/s. The candidate was removed. This is a measured performance rejection, not evidence that every full-output Q4 specialization is impossible.
+
+Q8 16K RPS=1 has one exact accepted result at 42.7 tok/s versus a 42.6 control, but repeated external-load rejection prevented a useful second pair. It was stopped and RPS=2 remains default. None of these results changes a core benchmark row. Raw evidence is under `target/q8-16k-unified-latent/`, `target/util-q4-down-abba/`, and `target/q8-16k-rps1/`.
+
+
+## 68. Staged-MoE result and architectural interpretation
+
+The isolated staged-Q8 prototype used BM64/BN128 tiles, 16 simdgroups, 30 KiB of double-buffered threadgroup storage, and next-panel register loads without changing the existing row-major packed-weight representation. It matched stock MLX bitwise at both projection shapes, including 16,384 sorted rows and partial/empty experts. End-to-end warm 2K nevertheless regressed decisively: the accepted candidate reached **466.9 tok/s**, versus **660.0 tok/s** for its control, and another candidate showed the same direction before its contention retry. The campaign was stopped and the prototype removed. Register pressure, fixed-grid no-op tiles, and occupancy are plausible implementation causes, but no Metal occupancy counter was collected, so none is asserted as proven.
+
+This closes the tested staged-offset implementation, not Splash's entire design. Splash's tiled weight-plane representation and selective dense scheduling remain untried; copying only the staging loop did not transfer its utilization. A future attempt needs a replacement (not duplicate) tiled weight layout and isolated Metal occupancy/bandwidth traces before another end-to-end campaign.
+
+### Why 60% is not yet reached everywhere
+
+- **128-token warm prefill:** the model activates only eight of 192 experts per token, leaving an average of 5.33 rows per expert. This creates poor tile utilization and prevents large-M amortization. It is an LLM/MoE structural constraint, but the measured selected-bank traffic does not prove a hardware ceiling. Reaching 60% still requires route-adaptive small-expert execution and faster dense Q8 projections.
+- **Q4 decode:** fewer weight bytes do not remove packed decoding, activation scaling, QMV dispatch, or reduction work. The exact direct down kernel was slower, and earlier gate/up fusion changed real output. The current implementation—not a physical bandwidth law—keeps Q4 below 60% in this proxy.
+- **Long-context decode:** the weight-only proxy excludes recurrent-state reads/writes, DSA scoring/selection, gathers, and absorbed attention. Its percentage therefore cannot be interpreted as total DRAM utilization. Current profiles identify those additional software paths, but no hardware impossibility has been established.
+- **2K prefill:** the current path is feedforward-dominated under synchronized profiling, but the tested staged kernel was much slower. The 80% target requires a different packed layout and selective dense/attention implementation; the failed prototype does not prove 80% unattainable.
+
+No universal architectural impossibility is claimed. What the experiments establish is that the remaining gaps require materially different kernels and layouts, while small cache/launch changes and the two tested staging approaches do not close them. Actual Metal bandwidth, occupancy, and GPU idle counters are still needed before making a stronger hardware claim.

@@ -228,7 +228,7 @@ python3 tools/quiet_run.py \
   -- target/release/giga bench [arguments]
 ```
 
-It waits for three consecutive samples with external CPU usage at or below 10% of total CPU capacity before starting. During the run it records external CPU, process CPU, and one-minute load once per second. A completed run is retried when mean external CPU exceeds 10% or two consecutive samples exceed 20%; the default is two retries, and the process is never killed merely because it is slow. Logs are retained per attempt, and the JSON report identifies the accepted attempt. Adjust thresholds explicitly for local conditions. Run only one performance campaign at a time; the wrapper measures contention but cannot reserve the GPU or memory system.
+It waits for three consecutive samples with external CPU usage at or below 10% of total CPU capacity and system-wide free memory at or above 30% before starting. During the run it records external CPU, process CPU, free memory, and one-minute load once per second. A completed run is retried when mean external CPU exceeds 10%, two consecutive samples exceed 20%, or free memory falls below the critical 5% threshold; the default is two retries, and the process is never killed merely because it is slow. Logs are retained per attempt, and the JSON report identifies the accepted attempt. Adjust thresholds explicitly for local conditions. Run only one performance campaign at a time; the wrapper measures contention but cannot reserve the GPU or memory system.
 
 For two or four independent local requests, add `--parallel 2` or `--parallel 4` with `--prompt-tokens N`:
 

@@ -12,6 +12,17 @@ from pathlib import Path
 CPU_RE = re.compile(
     r"CPU usage:\s*[\d.]+% user,\s*[\d.]+% sys,\s*([\d.]+)% idle"
 )
+MEMORY_RE = re.compile(r"System-wide memory free percentage:\s*(\d+)%")
+
+
+def memory_free_percent():
+    result = subprocess.run(
+        ["memory_pressure", "-Q"], check=True, capture_output=True, text=True
+    )
+    match = MEMORY_RE.search(result.stdout)
+    if not match:
+        raise RuntimeError("could not parse memory_pressure output")
+    return float(match.group(1))
 
 
 def utc_now():
@@ -51,12 +62,13 @@ def wait_for_quiet(args, cores):
     quiet_samples = 0
     while quiet_samples < args.stable_samples:
         external, _ = cpu_percents(None, cores)
+        memory_free = memory_free_percent()
         load = os.getloadavg()[0]
-        quiet = external <= args.external_cpu_limit
+        quiet = external <= args.external_cpu_limit and memory_free >= args.min_free_percent
         quiet_samples = quiet_samples + 1 if quiet else 0
         print(
-            f"queue external_cpu={external:.2f}% load1={load:.2f} "
-            f"quiet_samples={quiet_samples}/{args.stable_samples}",
+            f"queue external_cpu={external:.2f}% memory_free={memory_free:.0f}% "
+            f"load1={load:.2f} quiet_samples={quiet_samples}/{args.stable_samples}",
             flush=True,
         )
         if not quiet:
@@ -80,15 +92,19 @@ def execute(args, cores, attempt):
         while process.poll() is None:
             time.sleep(args.poll_seconds)
             external, process_cpu = cpu_percents(process.pid, cores)
+            memory_free = memory_free_percent()
             load = os.getloadavg()[0]
             samples.append(
                 {
                     "time": utc_now(),
                     "external_cpu_percent": external,
                     "process_cpu_percent": process_cpu,
+                    "memory_free_percent": memory_free,
                     "load1": load,
                 }
             )
+            if memory_free < args.critical_free_percent:
+                reasons.append("critical memory pressure")
             if len(samples) >= 2 and all(
                 sample["external_cpu_percent"] > args.external_spike_limit
                 for sample in samples[-2:]
@@ -115,6 +131,8 @@ def main():
     )
     parser.add_argument("--external-cpu-limit", type=float, default=10.0)
     parser.add_argument("--external-spike-limit", type=float, default=20.0)
+    parser.add_argument("--min-free-percent", type=float, default=30.0)
+    parser.add_argument("--critical-free-percent", type=float, default=5.0)
     parser.add_argument("--stable-samples", type=int, default=3)
     parser.add_argument("--poll-seconds", type=float, default=1.0)
     parser.add_argument("--retries", type=int, default=2)
@@ -128,6 +146,8 @@ def main():
         parser.error("a command is required after --")
     if args.external_cpu_limit < 0 or args.external_spike_limit < 0:
         parser.error("CPU limits must be nonnegative")
+    if not 0 <= args.critical_free_percent <= args.min_free_percent <= 100:
+        parser.error("memory thresholds must satisfy 0 <= critical <= minimum <= 100")
     if args.retries < 0 or args.stable_samples < 1 or args.poll_seconds <= 0:
         parser.error("invalid retry, stable-sample, or polling setting")
     cores = os.cpu_count() or 1
@@ -163,6 +183,8 @@ def main():
         "cpu_cores": cores,
         "external_cpu_limit_percent": args.external_cpu_limit,
         "external_spike_limit_percent": args.external_spike_limit,
+        "min_free_percent": args.min_free_percent,
+        "critical_free_percent": args.critical_free_percent,
         "accepted": accepted,
         "attempts": attempts,
     }

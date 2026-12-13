@@ -42,7 +42,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/main.rs`: CLI and server entry points.
 - `examples/q8_prefill_bench.rs`: stock affine Q4/Q6/Q8 projection timing with real MLX quantization, despite its historical filename.
 - `tools/convert_q6_gguf_to_mlx.py`: explicit local Q6_K GGUF to MLX Q6 conversion with full tensor/layout validation; requires external `mlx` and `gguf` Python packages and is never run automatically.
-- `tools/quiet_run.py`: standard-library benchmark queue/monitor that waits for low external CPU load, records per-second process/external CPU and load, retains attempt logs, and retries contended completed runs without killing slow processes.
+- `tools/quiet_run.py`: standard-library benchmark queue/monitor that waits for low external CPU load, records per-second process/external CPU, free memory, and load, retains attempt logs, and retries contended completed runs without killing slow processes.
 - `docs/PLAN.md`: performance targets, architecture roadmap, and validation contract.
 - `README.md`: concise project introduction, requirements, main commands, and current core TTFT/prefill/decode summary.
 - `docs/BENCHMARKS.md`: detailed benchmark source of truth, historical controls, output hashes, rejected experiments, and reproduction.

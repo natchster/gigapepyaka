@@ -2244,7 +2244,7 @@ Every documented applerum performance comparison now leads under its explicitly 
 
 ## Utilization-campaign contention protocol
 
-All new performance runs use `python3 tools/quiet_run.py --report PATH --log-prefix PREFIX -- COMMAND`. The wrapper waits for three consecutive external-CPU samples at or below 10% of total CPU capacity, then records external/process CPU and one-minute load per second. A completed run is retried when mean external CPU exceeds 10% or two consecutive samples exceed 20%; two retries are allowed by default. Slow processes are not killed for being slow. One campaign runs at a time, and unrelated workloads are never stopped. The report identifies whether an attempt was accepted and retains every sample. `tools/quiet_run.py` smoke execution succeeds on this host. This contention policy supplements rather than replaces exact hashes, fresh-process ABBA, and outlier-inclusive means.
+All new performance runs use `python3 tools/quiet_run.py --report PATH --log-prefix PREFIX -- COMMAND`. The wrapper waits for three consecutive samples with external CPU at or below 10% and free memory at or above 30%, then records external/process CPU, free memory, and one-minute load per second. A completed run is retried when mean external CPU exceeds 10%, two consecutive samples exceed 20%, or free memory falls below the critical 5% threshold; two retries are allowed by default. Slow processes are not killed for being slow. One campaign runs at a time, and unrelated workloads are never stopped. The report identifies whether an attempt was accepted and retains every sample. `tools/quiet_run.py` smoke execution succeeds on this host. This contention policy supplements rather than replaces exact hashes, fresh-process ABBA, and outlier-inclusive means.
 
 ## 0.9.30 shared offsets, rejected Q8 pipeline, and Q6 RPS1
 
@@ -2255,6 +2255,14 @@ A proposed double-buffered/register-prefetch Q8 kernel initially appeared faster
 M=1 RPS=1/4 are bitwise-exact at real projection shapes. Q6 RPS=1 wins both fixed64 ABBA rounds, 56.3/56.2 versus 56.0/56.0 tok/s, with matching hashes and round-trip gains. RPS=4 is slower in screening. The final unforced Q6 default is **55.8 decode / 52.0 round-trip output tok/s**, replacing 55.1/51.3. Q6 Metal output norm is mixed and remains off. Q4/Q8 retain RPS=2. Raw reports are `target/util-q6-rps-screen/`, `target/util-q6-rps1-abba/`, and `target/util-q6-outnorm-abba/`.
 
 The quiet runner's process/external attribution now uses the same per-PID `top` sample. An earlier cumulative `proc_pidinfo` conversion was incorrect and was replaced before the larger campaigns. Reports retain every retry and contention sample.
+
+## Utilization-campaign audit and staged-MoE rejection
+
+A current warm-2K synchronized profile records 4.47 s feedforward and 1.52 s attention phases in a 6.15 s instrumented run. These are attribution values, not production-additive timings. The accepted attempt has 29.5% mean external CPU, a retained 41.8% maximum, and 46% minimum free memory; the exact 2K output hash is unchanged. Raw data are `target/util-q8-2k-current-profile.attempt4.log` and its `-load.json` report.
+
+The isolated staged-Q8 BM64/BN128 prototype is bitwise-equal to stock at both projection shapes, including 16,384 sorted rows and partial/empty experts. Its accepted end-to-end candidate nevertheless regresses to **466.9 tok/s** versus **660.0 tok/s** for control. The other candidate showed the same direction before a contention retry; the remaining campaign was stopped and the implementation removed. No 80% claim is made. Raw reports are `target/util-q8-2k-staged/`.
+
+The unified latent/RoPE cache passed boundary/gather tests but showed no meaningful Q8 16K gain; the direct Q4 down kernel passed real-shape and fixed64 hashes but regressed both decode pairs; Q8 RPS=1 showed no meaningful gain and was repeatedly contention-rejected. All were removed. `docs/RESEARCH.md` sections 67–68 record the architectural interpretation without asserting an unproven hardware ceiling.
 
 ## Numerical and measurement limitations
 
