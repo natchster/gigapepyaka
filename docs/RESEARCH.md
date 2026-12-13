@@ -998,7 +998,7 @@ The consistency across 4K and 8K strengthens the runtime-residency hypothesis fo
 
 [MLX-LM's pinned indexed-attention implementation](https://github.com/ml-explore/mlx-lm/blob/ba37bdb78c9990b248a22a3b9994eb30722ace08/mlx_lm/kernels/sparse_attention.py) remains the strongest gather-free absorbed-decode reference. Its Python wrapper works on the local real-width fixture using the M-series simdgroup variant. The Rust `mlx-rs` custom-kernel adaptation compiles but writes only head 0, including one-head and flattened-grid diagnostics. It was removed without timing.
 
-A future attempt should use a native primitive with explicit threadgroup dispatch or a minimal standalone custom-kernel reproducer before porting the full algorithm again. This is a correctness/binding issue, not evidence that indexed attention is slow. Wired Q8 4K/8K results are independent and remain promoted.
+A follow-up minimal reproducer passes plain grid dispatch and a corrected all-head store-only body, so launch geometry and final addressing are not sufficient explanations. The full attention computation still produces only head 0. A temporary native threadgroup-dispatch experiment was restored after it did not resolve the failure. Future work should bisect QK, online-softmax, and PV within the valid store harness before attempting another full port. This is a correctness issue, not evidence that indexed attention is slow. Wired Q8 4K/8K results are independent and remain promoted.
 
 
 ## 45. Wired memory closes Q6 cold 2K; Q4 refresh is separate
