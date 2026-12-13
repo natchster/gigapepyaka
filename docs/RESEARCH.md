@@ -599,9 +599,9 @@ This active-weight-only scenario corresponds to 29.45 ms TPOT. It excludes recur
 Active-weight equivalents are not measured DRAM counters:
 
 - MLX-VLM oQ4e: 42.4 × 2.914588 = 123.6 GB/s, 45.3% of theoretical bandwidth.
-- Current GigaChat Q8: 46.4 × 3.64 = 168.9 GB/s, 61.9%.
+- Current GigaChat Q8 with the qualified direct shared slot: 46.8 × 3.64 = 170.4 GB/s, 62.4%.
 
-Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 9.4% and this weight-only scenario by 36.5%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
+Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 10.4% and this weight-only scenario by 37.6%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
 
 Splash's 133.8 tok/s uses DFlash2 and streaming HTTP. Multiplying it by Q8 active bytes would imply 472.2 GB/s, above M4 Pro's theoretical bandwidth, because multiple accepted outputs can share target work. It is not an ordinary-decode bandwidth baseline and is excluded from this normalization.
 
@@ -614,7 +614,7 @@ GigaChat prefill tok/s = 769.6 × 6.643417 / 6.73
                        = 759.7 tok/s
 ```
 
-This corresponds to 1.35 s TTFT at 1024 tokens. Effective active-linear compute rates are 5.11 TFLOP/s for Splash Qwen4 and 4.66 TFLOP/s for current GigaChat. Current GigaChat reaches 92.7% of this compute-normalized reference, compared with 91.5% of raw Splash throughput.
+This corresponds to 1.35 s TTFT at 1024 tokens. Effective active-linear compute rates are 5.11 TFLOP/s for Splash Qwen4 and 4.74 TFLOP/s for current GigaChat. Current GigaChat reaches 92.7% of this compute-normalized reference, compared with 91.5% of raw Splash throughput.
 
 Expert reuse differs at 1K:
 
@@ -1151,3 +1151,63 @@ Two fresh processes per workload recheck the logical-history implementation on e
 | Q6 16K | 36.93 s | **49.0 tok/s** | 43.0 tok/s |
 
 Every measured hash remains its established seed-0 value. The Q8 4K/8K and Q4/Q6 16K outputs are stable across both fresh processes, and every displayed TTFT/decode comparison leads applerum. These pooled refreshes replace the older current rows rather than selecting a best-of sample. Q8 16K remains separately qualified at 34.94 s TTFT and 42.6 decode tok/s under its metric-specific configurations. Raw reports are `target/final-absorbed-audit/`.
+
+
+## 64. Theoretical bandwidth and compute utilization
+
+This analysis does not change inference. It compares the released 0.9.28 measurements with theoretical M4 Pro limits. The reference host is confirmed as a 14-CPU/20-GPU M4 Pro with 64 GiB RAM. [Apple specifies 273 GB/s unified-memory bandwidth](https://www.apple.com/newsroom/2024/10/apple-introduces-m4-pro-and-m4-max/). For an illustrative compute roof, [the 20-core GPU has 2560 FP32 lanes at 1578 MHz](https://nanoreview.net/en/gpu-compare/apple-m4-pro-gpu-20-core-vs-apple-m4-max-gpu-40-core), giving approximately **8.08 TFLOP/s** when counting a fused multiply-add as two operations. Apple does not publish this as an official LLM compute rating.
+
+The roofline formulas are:
+
+```text
+Active-weight bandwidth = decode tok/s × active linear GB/token
+Bandwidth utilization = active-weight bandwidth / 273 GB/s
+Active-linear compute = prefill tok/s × active linear GFLOP/token
+Compute utilization = active-linear compute / 8.08 TFLOP/s
+```
+
+These are model-bandwidth/model-compute proxies, not hardware-counter readings. They omit activations, recurrent-state reads and writes, attention histories, temporary buffers, cache hits, dequantization, and dispatch. The [roofline method](https://paths.grasp.study/public-courses/7ec13302-b922-4da7-a2c1-eb4cc29be197/modules/eb7d6c40-20c0-46d4-b9b9-a9e888b254c3/lessons/8d40884c-1739-4cee-94ce-d122dfd108ce) is useful for distinguishing memory and compute regimes, but theoretical peaks are not expected sustained application throughput. Apple's own [MLX inference discussion](https://machinelearning.apple.com/research/exploring-llms-mlx-m5) likewise separates compute-bound prefill from memory-bandwidth-bound decode.
+
+### Decode: parity with the best same-model MLX implementation
+
+GigaChat Q8 uses the audited **3.64 GB** of active linear storage per token. The existing lower-bit audit gives approximately **1.93 GB Q4** and **2.78 GB Q6**. The reference is applerum MLX-LM on the identical checkpoint and fixed64 workload, except for the separate Qwen row.
+
+| Workload | Active GB/token | Gigapepyaka | Best same-model MLX reference | Interpretation |
+|---|---:|---:|---:|---|
+| Q8 fixed64 | 3.64 | **170.4 GB/s / 62.4%** | applerum: 163.8 / 60.0% | Parity plus a 2.4-point lead |
+| Q4 fixed64 | 1.93 | **122.6 GB/s / 44.9%** | applerum: 118.9 / 43.5% | Parity plus a 1.3-point lead |
+| Q6 fixed64 | 2.78 | **153.2 GB/s / 56.1%** | applerum: 146.8 / 53.8% | Parity plus a 2.3-point lead |
+| Q8 16K decode | 3.64, weights only | **155.1 GB/s / 56.8%** | applerum: 146.3 / 53.6% | Parity plus a 3.2-point lead; omits growing state traffic |
+| Qwen4 MLX-VLM oQ4e fixed64 | GigaChat Q8: 3.64; Qwen: 2.91 | GigaChat Q8: **170.4 / 62.4%** | Qwen: 123.6 / 45.3% | GigaChat has higher weight-equivalent utilization, but different work per token |
+
+There is no remaining same-model MLX bandwidth gap in the documented decode comparisons. Q4's lower percentage is not evidence that Q4 is less efficient per useful byte: dequantization, QMV geometry, and launch overhead consume time that the simple weight-byte proxy does not model. Conversely, long-context percentages would increase if recurrent and DSA/attention traffic were included, so they must not be compared directly with actual DRAM counters.
+
+### Prefill: above applerum, with a remaining high-end reference gap
+
+This table uses **6.73 GFLOP/token** for GigaChat and **6.643417 GFLOP/token** for Qwen4. Applerum is the same-model MLX control. Splash is deliberately shown separately: it is a custom Metal engine on Qwen4 Q8, not an MLX implementation. Percentages use the illustrative 8.08 TFLOP/s roof and exclude nonlinear, normalization, dequantization, and attention-history work.
+
+| Prompt | Gigapepyaka Q8 | Applerum Q8 | Splash Qwen4 Q8, non-MLX | Result |
+|---|---:|---:|---:|---|
+| 128 | 3.06 TF/s / 37.8% | 2.82 / 34.9% | 2.34 / 29.0% | Gigapepyaka leads both effective-compute proxies |
+| 512 | 4.72 TF/s / 58.4% | 4.52 / 55.9% | 4.36 / 54.0% | Gigapepyaka leads both |
+| 1K | 4.74 TF/s / 58.7% | 4.56 / 56.5% | 5.11 / 63.3% | Above MLX parity; 7.3% below Splash effective compute |
+| 2K | 5.08 TF/s / 62.9% | 4.55 / 56.3% | 6.72 / 83.2% | Above MLX parity; 24.4% below Splash effective compute |
+
+The best overall prefill comparison is therefore mixed rather than a universal win. Gigapepyaka leads the best same-model MLX implementation at every size and leads Splash's effective-compute proxy at 128/512. The remaining gaps are 1K and especially 2K against Splash. At 1K the raw throughput gap is 8.5% (704.2 versus 769.6 tok/s); at 2K it is 25.4% (755.2 versus 1011.9 tok/s). Active-linear normalization removes only part of those gaps.
+
+### Host CPU utilization is not a bandwidth percentage
+
+The 14-core CPU and GPU share the same theoretical 273 GB/s memory system, so there is no meaningful standalone “CPU bandwidth used” value from tok/s alone. CPU utilization requires process CPU time divided by wall time and core count; memory bandwidth requires hardware counters. Existing profiling does not provide either measurement.
+
+Current Q8 16K generation instrumentation records **0.002 ms median candidate readback** versus **24.66 ms forward construction/submission**. Readback is therefore negligible, but the forward interval includes GPU execution and blocking and cannot be labeled CPU time. Historical instrumented prefill attributed about 0.99% of one 128-token run to host graph construction and about 1.9% of samples in one 1K run to work outside evaluation. Those are old phase-attribution results, not current whole-process CPU utilization.
+
+For a real counter-based audit, use [Xcode's GPU memory-bandwidth counters](https://developer.apple.com/documentation/xcode/measuring-the-gpus-use-of-memory-bandwidth) or an equivalent Metal System Trace, plus external process user/system CPU time around a steady-state decode interval. Add a sustained STREAM-like memory test to calibrate achievable rather than datasheet bandwidth. Do not infer CPU utilization from `async_eval` timing or MLX active-memory bytes.
+
+### Where the remaining gains can come from
+
+- **Q4/Q6 decode:** improve packed-weight tile occupancy, staged dequantization, and exact quant-specific MMA/GEMV schedules. Q4's lower weight-equivalent percentage suggests more implementation headroom, but no specific gain is guaranteed by the roofline.
+- **1K/2K prefill:** profile actual per-layer GPU time and expert padding, then improve shape-specific expert tiles, GDN/MLA scheduling, and command-buffer admission. The 2K gap needs better long-chunk execution, not only another small constant-cache or scalar-launch removal.
+- **Long-context decode:** measure DSA scoring, top-K, latent gathers, absorbed SDPA, and recurrent-state traffic together. Active-weight-only percentages hide these growing costs. Prior custom attention/scoring failures mean a new implementation needs isolated counters and exact-output tests rather than re-enabling a rejected flag.
+- **Host/runtime:** collect actual CPU time, GPU idle gaps, command counts, and memory counters in one trace. This will distinguish launch-bound work from true DRAM saturation and prevent incorrectly treating the remaining theoretical percentage as freely available throughput.
+
+The negative results in sections 59–62 remain constraints: constant reuse, packed MLA projections, and direct shared-slot fusion at 16K did not provide universal gains. The bandwidth proxies identify where to measure next; they do not resurrect those candidates.
