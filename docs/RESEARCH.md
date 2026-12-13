@@ -1045,3 +1045,12 @@ The final narrow Q6 prefill gaps were closed by changing expert scheduling rathe
 This is a model-specific Metal improvement that does not bypass mlx-rs. Other Q6 shapes retain their existing paths. The same mechanism can be considered for Q4 only after a separate bitwise/performance campaign; no transfer is assumed.
 
 Two side results remain negative: DFlash's 64.5% acceptance at Q8 16K still yields only 15.0 tok/s, and wired memory does not improve Q6 warm 128/512. Acceptance rate and isolated screening speed are not promotion evidence.
+
+
+## 51. Workload-specific command buffering closes Q4 8K TTFT
+
+`MLX_MAX_OPS_PER_BUFFER=80` improves every Q4 8K wired-graph TTFT pair on both seeds, pooling seed 0 to 13.90 s versus applerum's 14.05 s with exact hashes. Decode is 54.3 versus 55.4 tok/s and remains open. This is a scoped runtime configuration, not a global setting: Q8 16K decode regresses to 38.9 tok/s, and earlier short-context regressions remain valid.
+
+A current applerum Q8 16K refresh pools to 37.02 s and 40.2 tok/s. Gigapepyaka's 35.72 s TTFT leads, while 39.3 tok/s decode is the last documented long-context gap. Wired 56 lowers decode to 36.8/35.8 tok/s, and DFlash is slower on both Q4 8K and Q8 16K despite about 64% acceptance. A custom paired latent/RoPE gather is bitwise-exact but neutral-to-slower and was removed.
+
+These results narrow the remaining work to decode arithmetic/attention scheduling rather than prefill TTFT. No universal applerum completion is claimed yet.

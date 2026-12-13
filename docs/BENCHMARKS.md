@@ -1800,7 +1800,7 @@ Q8 retains the exact 4K hash `bd2188ed25a4de0e3a4bb69854ed6dcfe0dcde74d969436ee7
 | Model | Final TTFT | Final decode | Applerum TTFT / decode | Final peak |
 |---|---:|---:|---:|---:|
 | Q6 16K | **50.31 s** | **34.0 tok/s** | 37.35 s / 45.8 tok/s | 34.31 GiB |
-| Q8 16K | **118.22 s** | **10.2 tok/s** | 37.92 s / 39.9 tok/s | 43.06 GiB |
+| Q8 16K | **118.22 s** | **10.2 tok/s** | 37.92 s / 39.9 tok/s (historical) | 43.06 GiB |
 
 Q6's final 16K output hash `f43d1396642cb389452bfa23c4db33dce13b81c334bdba770bd609bb079772bb` matches applerum. Q8 retains `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1`, which differs from applerum. The final peaks remain well below the 64 GB host's RAM capacity: the 16K limitation is per-token DSA selection and decode work, not a need for more memory.
 
@@ -2126,6 +2126,14 @@ The new Metal kernel executes Q6 gate/up together on the existing expert-offset 
 Two fresh ABBA rounds on both seeds improve every pair. At 128, seed-0 control/candidate means are 444.2/453.9 and 444.0/453.7 tok/s; seed 1 is 441.3/451.1 and 441.2/450.3. At 512, seed 0 is 644.4/678.8 and 629.1/636.3, while seed 1 is 632.3/639.2 and 636.0/652.6 tok/s. The 512 host slowdown affects both arms and is retained rather than substituted for the clean screen. Two final unforced defaults per size pool to **453.7/691.6 tok/s**, with **0.28/0.74 s TTFT** and exact hashes. This exceeds applerum's 447.1/681.5 and 0.29/0.75. The paired path is now default only at warm Q6 128/512; `GIGA_MOE_Q6_PAIR=off` restores separate projections. Raw reports are `target/q6-offset-pair-7eaf9a9/`.
 
 Separate diagnostics remain negative. DFlash at wired Q8 16K has 64.5% accepted proposals but only 15.0 decode tok/s versus the ordinary 39.3, with the same output hash; draft/verification costs dominate. Wired Q6 warm 128 is neutral then slightly slower, and warm 512 has severe host-wide control/candidate slowdowns, so neither warm wired setting is promoted. Raw reports are `target/q8-16k-dflash-7eaf9a9/` and `target/q6-warm-wired-7eaf9a9/`.
+
+## 0.9.18 Q4 8K TTFT and current Q8 16K reference
+
+The Q4 8K wired graph was qualified with `MLX_MAX_OPS_PER_BUFFER=80`. Seed-0 control/candidate TTFT is 14.32/13.89 and 14.08/13.90 s; seed 1 is 13.90/13.86 and 13.89/13.86 s. Every pair improves and every hash matches. Pooled seed-0 TTFT is **13.90 s**, exceeding applerum's 14.05 s. Candidate decode is **54.3 tok/s** versus applerum's 55.4 and remains open. The setting is documented only for this workload, not enabled globally. Raw reports are `target/q4-8k-command80-11a4fcd/`.
+
+Two fresh applerum Q8 16K runs measure 37.07 s/40.3 tok/s and 36.97 s/40.2 tok/s, pooling to **37.02 s / 40.2 tok/s** with hash `1fce027ed2e54389f627575e3e411c87805a6f895d1f3344e39849282db3c6c4`. Gigapepyaka's current 35.72 s TTFT still leads, while 39.3 decode tok/s remains narrowly behind. Raw reports are `target/applerum-q8-16k-current-11a4fcd/`.
+
+Other screens are not promoted. Q4 8K DFlash has 63.6% acceptance but only 25.4 tok/s. A bitwise paired latent/RoPE gather reaches 39.2 Q8 16K and 53.8 Q4 8K tok/s, no improvement, and is removed. Wired 56 GiB lowers Q8 16K decode to 36.8/35.8 tok/s. Command-buffer 80 also lowers Q8 16K decode to 38.9 tok/s. Raw reports are `target/q4-8k-dflash-11a4fcd/`, `target/paired-latent-gather-11a4fcd/`, `target/q8-16k-wired56-11a4fcd/`, and `target/long-command-buffer-11a4fcd/`.
 
 ## Numerical and measurement limitations
 
