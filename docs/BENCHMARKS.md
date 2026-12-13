@@ -2141,6 +2141,8 @@ A diagnostic skip of Gigapepyaka's full-vocabulary validity reduction preserves 
 
 Reusing the Q4 small-batch GEMV/MMA kernels for one-token routed decode changes fixed64 to `753c77d2e2788dd469b954807629da3ed401184f50c3b735133f0fde81dfa075` and reaches only 62.7 tok/s. It is numerically rejected and reverted rather than used at 8K. Raw reports are `target/q4-batch-decode/`.
 
+NextN at the two remaining long workloads preserves exact greedy hashes and has 96.9% acceptance, but reaches only 25.9 Q4 8K and 12.6 Q8 16K tok/s. Draft and verification costs dominate; no speculation mode is promoted. Raw reports are `target/remaining-nextn-34f00c6/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
