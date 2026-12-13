@@ -2147,6 +2147,8 @@ NextN at the two remaining long workloads preserves exact greedy hashes and has 
 
 Steady-state layer profiling assigns Q4 8K/Q8 16K GDN means of 0.82/1.05 ms and MLA means of 1.08/1.60 ms per layer, with output hashes unchanged. The production rows remain separate because synchronization is expensive. New decode-MoE profiling at Q4 8K measures routing/grouped-experts/reduction/shared/total means of 0.65/0.27/0.13/0.17/1.42 ms per layer. Applerum's instrumented MoE mean is 1.80 ms under its own operation boundaries; these are not directly additive or proof of a universal Rust advantage, but they provide no slow stock expert operation to copy. Raw reports are `target/remaining-layer-profiles-bfb90f3/` and `target/q4-8k-moe-profile/`.
 
+A specialized oMLX one-pass SDPA candidate was also tested. Its initial launch requested only 32 threads and was clamped to one simdgroup; correcting this to 32,768 threads restores all heads and passes the real-width stock-SDPA tolerance. Real Q4/Q8 hashes match, but decode falls to 43.3 tok/s at Q4 8K and 33.0 tok/s at Q8 16K. The candidate was removed rather than retained as another diagnostic. Raw reports are `target/omlx-onepass-real/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
