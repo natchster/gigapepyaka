@@ -992,3 +992,10 @@ The result supports runtime memory residency as the immediate target for remaini
 The wired-48 benefit transfers to 8K. Two rounds on each seed preserve exact output and keep wired decode within 41.0–41.6 tok/s, while unwired controls reach only 25.8–32.4 tok/s with much slower TTFT. Pooled seed-0 results are 14.91 s TTFT and 41.3 decode tok/s, beating applerum's 16.84/40.8. This replaces the previous 16.23 s historical row and resolves the documented 8K comparison with the explicit graph/KV/wired configuration.
 
 The consistency across 4K and 8K strengthens the runtime-residency hypothesis for those workloads. It is not evidence that 16K or Q4/Q6 will improve by the same ratio. Each remaining cell still needs its own paired hash and throughput campaign.
+
+
+## 44. Indexed-attention binding blocker
+
+[MLX-LM's pinned indexed-attention implementation](https://github.com/ml-explore/mlx-lm/blob/ba37bdb78c9990b248a22a3b9994eb30722ace08/mlx_lm/kernels/sparse_attention.py) remains the strongest gather-free absorbed-decode reference. Its Python wrapper works on the local real-width fixture using the M-series simdgroup variant. The Rust `mlx-rs` custom-kernel adaptation compiles but writes only head 0, including one-head and flattened-grid diagnostics. It was removed without timing.
+
+A future attempt should use a native primitive with explicit threadgroup dispatch or a minimal standalone custom-kernel reproducer before porting the full algorithm again. This is a correctness/binding issue, not evidence that indexed attention is slow. Wired Q8 4K/8K results are independent and remain promoted.

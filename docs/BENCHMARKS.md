@@ -2075,6 +2075,10 @@ The qualified Q8 4K configuration was repeated at 8K without changing model arit
 
 Pooling both seed-0 processes gives **14.91 s TTFT / 41.3 decode tok/s**, exceeding applerum's 16.84/40.8. This supersedes the historical clean 16.23 s row and its later unwired outliers. The same explicit graph/KV/wired settings are required; no global memory limit is enabled. Raw reports are `target/q8-8k-wired-5110f65/`.
 
+## 0.9.11 indexed-attention prototype status
+
+MLX-LM's `simdgroup_matrix` indexed-attention source at `ba37bdb78c9990b248a22a3b9994eb30722ace08` was adapted for absorbed Q8 decode without gathering latent/RoPE histories. The upstream Python wrapper produces every head on a real-width 32×512 fixture. The Rust custom-kernel binding compiles but writes only head 0; explicit query, lane-ID, group-size, group-ID, and flattened-grid diagnostics did not resolve it. No model benchmark or performance claim is made, and the incomplete port was removed. Raw diagnostic logs are `target/indexed-mla/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
