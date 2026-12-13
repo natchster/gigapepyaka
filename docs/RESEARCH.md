@@ -1060,4 +1060,4 @@ These results narrow the remaining work to decode arithmetic/attention schedulin
 
 Identical applerum Q4 8K execution on MLX 0.32.2 and 0.32.5 produces the same hash and approximately 54.8/54.7 tok/s, respectively. The current 0.32.5 reference is refreshed to 14.79 s TTFT and 54.7 decode tok/s. Backend selection therefore does not explain Gigapepyaka's narrow 54.3 tok/s decode gap, while its 13.90 s TTFT continues to lead.
 
-The remaining comparisons are Q4 8K decode and Q8 16K decode. Custom indexed and one-pass attention, speculation, command-buffer variants, and validation removal have all failed to close them; no further backend-only claim is supported.
+The remaining comparisons are Q4 8K decode and Q8 16K decode. Custom indexed and one-pass attention, speculation, command-buffer variants, and validation removal have all failed to close them. Q8 16K's stock gate/up fallback is also slower at 39.1 versus 39.3 tok/s, so the promoted fusion remains enabled. No further backend-only claim is supported.

@@ -2155,6 +2155,8 @@ Identical applerum Q4 8K runs with MLX 0.32.2/0.32.5 preserve hash `aef2400c80e1
 
 Gigapepyaka's qualified **13.90 s** TTFT still leads, while **54.3 tok/s** decode remains narrowly behind. No source or runtime default changes. Raw reports are `target/q4-8k-backend-a7f2f61/`.
 
+A Q8 16K stock gate/up fallback (`GIGA_MOE_GATE_UP=off`) preserves the hash but reaches 39.1 tok/s versus the current 39.3 fused default. It remains off. Raw report: `target/q8-16k-gate-up-off.json`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
