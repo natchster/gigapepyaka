@@ -2198,6 +2198,19 @@ That attribution motivated a fresh qualification of the existing exact `GIGA_GDN
 
 Seed-0 TTFT control/candidate pairs are 37.52/36.40 and 35.49/35.42 s; seed 1 is 36.53/36.44 and 35.68/35.60 s. Every warmup and measured hash remains `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1` or `a71117dfb8306e94dd0ee9fd5c7392d61e0a0cff6dc1a3c244247822c94b6c3a`, respectively. The seed-0 row now exceeds applerum's current **40.2 tok/s**, closing the last documented performance gap. This does not promote prework globally: earlier short-context outlier campaigns remain applicable. The separate **34.94 s** TTFT row still uses 2048-token chunks. Raw reports are `target/q8-16k-prework-current/`.
 
+## 0.9.25 logical latent/RoPE history correction
+
+The absorbed MLA cache previously used physical padded length as the next latent/RoPE append position. After a 256-row growth boundary, logical attention could therefore include padding and omit the newest row. The direct regression now compares every latent/RoPE value through positions 256/257/258 with a nonzero prefix. The corrected implementation derives positions from logical `history_len` and uses `slice_update` after growing only when required; both array updates complete before either state field is replaced.
+
+The real Q8 16K output hash remains `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1`. Two ABBA rounds under the qualified prework/wired/cache configuration give:
+
+| Round | Correct slice/concatenate | Correct logical update | Update TTFT |
+|---|---:|---:|---:|
+| 0 | 40.4 tok/s | **42.5 tok/s** | 36.72 s |
+| 1 | 40.4 tok/s | **42.5 tok/s** | 35.69 s |
+
+Pooled decode is **42.5 tok/s**, exceeding applerum's current 40.2 by 5.8%. The corresponding slice/concatenate TTFT values are 37.60/35.40 s. Two additional seed-1 runs reach 42.4/42.5 tok/s and 36.67/36.30 s TTFT with hash `a71117dfb8306e94dd0ee9fd5c7392d61e0a0cff6dc1a3c244247822c94b6c3a`. The separate **34.94 s** TTFT row remains unchanged because prefill arithmetic is untouched. Raw reports are `target/q8-16k-latent-update/`, `target/q8-16k-latent-update-seed1/`, and `target/q8-16k-logical-latent.json`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

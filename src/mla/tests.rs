@@ -1076,6 +1076,39 @@ fn capacity_history_matches_concatenation_and_isolates_clones() {
 }
 
 #[test]
+fn latent_history_uses_logical_length_across_padding() {
+    let config = mini_config();
+    let mut state = MlaState::new(&config).unwrap();
+    let mut expected_latent = Vec::new();
+    let mut expected_rope = Vec::new();
+    for position in 0..258_i32 {
+        let base = (position % 16) as f32;
+        state
+            .append_history(
+                bf16_array(&vec![base; 12], &[1, 2, 6]),
+                bf16_array(&vec![base; 4], &[1, 2, 2]),
+                bf16_array(&vec![base; 6], &[1, 6]),
+            )
+            .unwrap();
+        let latent = bf16_array(&[base, base + 0.25], &[1, 2]);
+        let rope = bf16_array(&[base, base + 0.5, base + 1.0, base + 1.5], &[1, 4]);
+        expected_latent.extend([base, base + 0.25]);
+        expected_rope.extend([base, base + 0.5, base + 1.0, base + 1.5]);
+        state.append_latent_history(latent, rope).unwrap();
+
+        let (actual_latent, actual_rope) = state.latent_history().unwrap();
+        assert_eq!(actual_latent.shape(), [position + 1, 2]);
+        assert_eq!(actual_rope.shape(), [position + 1, 4]);
+        assert_eq!(
+            values(&actual_latent),
+            expected_latent,
+            "position={position}"
+        );
+        assert_eq!(values(&actual_rope), expected_rope, "position={position}");
+    }
+}
+
+#[test]
 fn rotary_chunk_matches_single_position_decode() {
     let mla = mini_mla(true);
     let x = bf16_array(&[0.25, -0.5, 0.75, 1.0], &[1, 4]);

@@ -308,25 +308,43 @@ impl MlaState {
     }
 
     fn append_latent_history(&mut self, latent: Array, rope: Array) -> Result<()> {
-        let previous_len = self.latent.as_ref().map_or(0, |array| array.shape()[0]);
-        let new_len = previous_len + latent.shape()[0];
+        let appended = latent.shape()[0];
+        if rope.shape()[0] != appended || appended > self.len() {
+            return Err(Exception::custom(
+                "latent history append does not match the logical attention history",
+            ));
+        }
+        let previous_len = self.len() - appended;
+        let new_len = self.len();
         let capacity =
             (new_len + HISTORY_CAPACITY_STEP - 1) / HISTORY_CAPACITY_STEP * HISTORY_CAPACITY_STEP;
-        let grow = |array: &Array| -> Result<Array> {
-            if array.shape()[0] >= new_len {
-                Ok(array.clone())
-            } else {
-                pad_history(array, capacity)
+        let append = |current: Option<Array>, value: Array| -> Result<Array> {
+            let Some(current) = current else {
+                if previous_len == 0 {
+                    return Ok(value);
+                }
+                return Err(Exception::custom(
+                    "latent history is missing a nonzero prefix",
+                ));
+            };
+            if current.shape()[0] < previous_len {
+                return Err(Exception::custom(
+                    "latent history is shorter than its logical prefix",
+                ));
             }
+            let current = if current.shape()[0] < new_len {
+                pad_history(&current, capacity)?
+            } else {
+                current
+            };
+            current
+                .try_index_update(previous_len..new_len, &value, UpdateMode::Replace)
+                .map_err(|error| Exception::custom(error.to_string()))
         };
-        self.latent = Some(grow(&match self.latent.take() {
-            Some(current) => ops::concatenate(&[&current, &latent], 0)?,
-            None => latent,
-        })?);
-        self.rope = Some(grow(&match self.rope.take() {
-            Some(current) => ops::concatenate(&[&current, &rope], 0)?,
-            None => rope,
-        })?);
+        let latent = append(self.latent.take(), latent)?;
+        let rope = append(self.rope.take(), rope)?;
+        self.latent = Some(latent);
+        self.rope = Some(rope);
         Ok(())
     }
 
