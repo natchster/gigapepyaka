@@ -1652,7 +1652,7 @@ The earlier matched cold campaign at `29268cb` used two fresh-process ABBA round
 | Ordinary decode, speculation off | 46.4 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 9.4% above ordinary Qwen4; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
-| 4K decode | Default 22.9 fixed64 / 24.9 over 256 outputs; opt-in graph 37.1 fixed64 | 41.6 fixed64 / 41.5 over 256 outputs, applerum | Opt-in decode remains behind; graph TTFT leads |
+| 4K decode | Opt-in graph + wired 48 GiB: **42.5 fixed64 tok/s**, 6.78 s TTFT | 41.6 fixed64 / 41.5 over 256 outputs, applerum | Opt-in decode and TTFT lead |
 | 8K decode | Default 18.5 fixed64; opt-in graph 32.1 | 40.8 fixed64, applerum | Exact 8K output matches; decode remains behind |
 
 ## Architecture-normalized interpretation
@@ -2062,6 +2062,12 @@ The production gate requires both the shape predicate and sorted-RHS dispatch. A
 The previous warm-512 BM24 seed-1 reversal did not reproduce under the current quiet-host campaign. Two fresh seed-1 ABBA rounds give control/candidate means of 676.3/682.1 and 676.4/680.4 tok/s. Seed 0 also improves both rounds, at 647.6/680.8 and 630.5/642.5 tok/s; the second-round host slowdown affects both arms and is retained. Every warmup/sample retains the appropriate seed hash. Two final unforced defaults pool to **680.8 tok/s / 0.75 s TTFT**, with a 680.5–681.2 tok/s range and hash `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe`. BM24 is automatic only for warm Q6 512; BM16 remains the warm-128 choice, and cold/other Q6 shapes do not change. Raw reports are `target/q6-warm512-requalify-ae3237b/`.
 
 A separate combination screen on the promoted warm-128 path measures control/residual-fusion/compiled-router/combined at 444.2/444.3/443.1/442.8 tok/s. All hashes match, but there is no meaningful residual-fusion gain and routing variants regress. Neither candidate is promoted. Raw reports are `target/q6-warm128-combo-ae3237b/`.
+
+## 0.9.10 Q8 4K wired-memory promotion
+
+The existing opt-in applerum graph was compared with and without `GIGA_WIRED_LIMIT_GIB=48`, retaining `GIGA_MLA_KV_B=bf16`, 1024-token prefill chunks, and speculation off. Seed-0 control/wired decode means are 36.8/42.6 and 36.5/42.4 tok/s; TTFT means are 7.22/6.51 and 7.50/7.04 s. Seed 1 gives 37.0/42.6 and 36.3/42.4 tok/s, with TTFT 7.11/6.51 and 8.05/6.55 s. Every warmup and measured sample retains the corresponding exact Q8 hash. Wired runs have tight decode ranges of 42.3–42.6 tok/s across both seeds, while the controls retain slower and occasionally bimodal samples.
+
+The published Q8 4K configuration now uses the opt-in graph plus wired 48 GiB. Pooling both seed-0 processes gives **42.5 decode tok/s / 6.78 s TTFT**, exceeding applerum's 41.6/9.80. This is a host-specific runtime configuration, not a new numerical mode or a claim about other prompt sizes. The setting remains explicit rather than globally enabled. Raw reports are `target/q8-4k-wired-84b480e/`.
 
 ## Numerical and measurement limitations
 

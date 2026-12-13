@@ -978,3 +978,10 @@ The warm-128 offset winner does not benefit from more graph flags. Residual fusi
 This narrows the long-context problem further: replacing QK/ReLU/reduction with a single straightforward scan is not enough on the M4 Pro. Future work needs a measurably better reduction/MMA schedule or must address runtime tails directly. A K-panel hoist is also explicitly rejected by oMLX because its threadgroup footprint hurts occupancy; it should not be presented as free bandwidth savings.
 
 The same campaign rejects mapped convolution for warm Q6 512. Its initial 683.9 tok/s screen reverses to 663.4 versus 677.3 control in the second ABBA round. Existing direct and promoted cold-only mappings remain unchanged.
+
+
+## 42. Wired memory resolves the qualified Q8 4K cell
+
+After several DSA candidates reversed under unwired long-context execution, `GIGA_WIRED_LIMIT_GIB=48` produced a much larger and stable effect. Two ABBA rounds on each seed sustain 42.3–42.6 decode tok/s, versus slower and sometimes bimodal controls. Pooled seed-0 performance is 42.5 tok/s and 6.78 s TTFT, beating applerum's 41.6/9.80 with exact hashes. This closes Q8 4K decode and TTFT without changing model arithmetic.
+
+The result supports runtime memory residency as the immediate target for remaining long-context outliers, but it does not prove the mechanism for every old tail or justify a global wired limit. The setting is still explicit and must be calibrated per 64+ GB host. Test 8K/16K separately and retain their existing results until matched wired campaigns qualify.
