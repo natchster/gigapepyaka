@@ -1044,6 +1044,20 @@ fn fused_prefill_prologue_impl(
     Ok(FusedPrefillPrologue { q, k, decay, beta })
 }
 
+fn recurrent_prefill_threadgroup_rows(tokens: i32) -> i32 {
+    static TWO_ROW_DECODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    recurrent_prefill_threadgroup_rows_for(
+        tokens,
+        decode_prework_enabled()
+            && *TWO_ROW_DECODE
+                .get_or_init(|| std::env::var("GIGA_GDN_RECURRENT_TG").as_deref() != Ok("1")),
+    )
+}
+
+fn recurrent_prefill_threadgroup_rows_for(tokens: i32, two_row_decode: bool) -> i32 {
+    if tokens == 1 && two_row_decode { 2 } else { 1 }
+}
+
 fn decode_prework_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_GDN_PREWORK").as_deref() == Ok("on"))
@@ -1346,7 +1360,7 @@ fn fused_recurrent_prefill_with_beta(
                 },
             ],
             (32, 16, 32),
-            (32, 1, 1),
+            (32, recurrent_prefill_threadgroup_rows(tokens), 1),
             Default::default(),
         )?
     };

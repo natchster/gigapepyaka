@@ -410,6 +410,15 @@ fn shifted_convolution_default_is_warm_or_qualified_cold_lower_bit() {
 }
 
 #[test]
+fn recurrent_threadgroup_uses_two_rows_only_for_one_token_decode() {
+    assert_eq!(recurrent_prefill_threadgroup_rows_for(1, true), 2);
+    assert_eq!(recurrent_prefill_threadgroup_rows_for(1, false), 1);
+    for tokens in [2, 4, 8, 128, 2048] {
+        assert_eq!(recurrent_prefill_threadgroup_rows_for(tokens, true), 1);
+    }
+}
+
+#[test]
 fn direct_convolution_dispatch_excludes_decode_long_prompts_and_legacy_fallback() {
     for legacy in [false, true] {
         assert!(!use_direct_convolution(

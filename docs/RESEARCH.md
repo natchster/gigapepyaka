@@ -1107,3 +1107,24 @@ The op-for-op audit found that absorbed MLA derived the next latent/RoPE append 
 The corrected implementation uses `history_len` for logical positions, grows only when the logical length exceeds physical capacity, and writes the new rows with the same `slice_update` operation already used by expanded MLA histories. `latent_history` continues to expose exactly `0..history_len`. Computing both updates before assigning either field avoids a partially updated latent/RoPE pair on construction failure. No DSA or attention arithmetic changes.
 
 A real Q8 16K run retains the established hash. Two fresh-process ABBA rounds then compare correct slice/concatenate and logical update implementations under the promoted prework/wired/cache configuration. Slice/concatenate reaches 40.4/40.4 tok/s; logical updates reach **42.5/42.5 tok/s**, with 36.72/35.69 s TTFT versus 37.60/35.40 s. The pooled **42.5 tok/s** result exceeds applerum's current 40.2 by 5.8%. Two seed-1 runs also reach 42.4/42.5 tok/s with their established hash. This is both a boundary correctness fix and a scheduling improvement, not evidence that physical padding was harmless. Raw reports are `target/q8-16k-latent-update/` and `target/q8-16k-latent-update-seed1/`.
+
+
+## 59. Constant-cache candidates are exact but slower
+
+Two launch-reduction hypotheses from the decode audit were tested independently on top of logical latent updates and fused GDN prework. Hoisting FP32 `exp(a_log)` and `dt_bias` conversions removes 72 constant operations per token across 24 GDN layers, and caching MLA's BF16 rank/attention scales removes another group of repeated scalar operations. Focused decay arithmetic is bitwise-equal, and both candidates preserve the real Q8 16K hash.
+
+Neither graph reuse helps on this backend. GDN decay caching reaches 41.7/42.0 tok/s against 42.4/42.5 controls in two ABBA rounds. MLA scale caching reaches 42.4/42.4 against 42.4/42.5. All pairs retain their outputs, but the consistent non-improvement rejects promotion. These results show that removing small operations is not sufficient when reused arrays change command scheduling or memory residency; neither diagnostic remains in the source. Raw reports are `target/q8-16k-decay-cache/` and `target/q8-16k-scale-cache/`.
+
+
+## 60. Packed MLA projections are exact but do not improve throughput
+
+The projection-packing experiment initially failed its own dispatch audit: `indexer.weights_proj` is BF16, so asking the affine packer to include it returned `None` and the first ABBA campaign measured only unchanged execution. That campaign is discarded rather than treated as a packing result. Excluding the BF16 projection leaves two valid Q8 groups: same-input `q_a`/`kv_a`/`wk`/`gate` at 6,336 output rows, and `q_b`/`indexer.wq_b` at 14,336 rows. The corrected model reports `packed_decode=true` on every constructed MLA layer and 0.34 GiB additional active memory.
+
+Both real outputs and the generic packed-row test are bitwise unchanged. However, two corrected Q8 16K ABBA rounds give 42.6/42.5 tok/s for packing versus 42.5/42.5 for separate projections: one small gain and one small regression. The candidate adds weight copies without a repeatable speedup and is removed. This is also a dispatch-validation case study: environment flags and source predicates alone did not prove execution. Raw diagnostics and reports are `target/q8-pack-dispatch-active.log` and `target/q8-16k-pack-active-abba/`.
+
+
+## 61. Two-simdgroup recurrent decode is a scoped win
+
+The newer local MLX-LM packed GDN reference uses `(32,2,1)` threadgroups for the same `(32,16,32)` T=1 grid. Gigapepyaka's shader has no threadgroup memory or cross-simdgroup communication; row addressing uses grid position and SIMD-lane index, so this launch-only change preserves arithmetic. A policy test covers T=1, the explicit fallback, and multi-token prefill.
+
+Ordinary fixed64 is mixed: control/candidate means are 46.7/46.7 and 46.5/46.8 decode tok/s. Although the pooled candidate mean is slightly higher, one pair regresses, so no global default is justified. Under the qualified Q8 16K prework configuration, both pairs instead improve: 42.4→42.6 and 42.5→42.7 tok/s, pooling to **42.6 versus 42.4**. The established hash remains unchanged. Two additional seed-1 runs reach 42.5/42.6 tok/s with their established hash. Two-row recurrence is therefore enabled only when fused prework is active; `GIGA_GDN_RECURRENT_TG=1` retains the exact one-row fallback. Raw reports are `target/gdn-recurrent-tg2/`, `target/q8-16k-recurrent-tg2/`, and `target/q8-16k-recurrent-tg2-seed1/`.

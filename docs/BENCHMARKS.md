@@ -2211,6 +2211,14 @@ The real Q8 16K output hash remains `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c
 
 Pooled decode is **42.5 tok/s**, exceeding applerum's current 40.2 by 5.8%. The corresponding slice/concatenate TTFT values are 37.60/35.40 s. Two additional seed-1 runs reach 42.4/42.5 tok/s and 36.67/36.30 s TTFT with hash `a71117dfb8306e94dd0ee9fd5c7392d61e0a0cff6dc1a3c244247822c94b6c3a`. The separate **34.94 s** TTFT row remains unchanged because prefill arithmetic is untouched. Raw reports are `target/q8-16k-latent-update/`, `target/q8-16k-latent-update-seed1/`, and `target/q8-16k-logical-latent.json`.
 
+## 0.9.26 decode-candidate matrix and scoped recurrent launch
+
+Two constant-reuse candidates preserve the Q8 16K hash but regress both ABBA pairs. Cached GDN decay constants reach 41.7/42.0 tok/s against 42.4/42.5 controls; cached MLA rank/attention scales reach 42.4/42.4 against 42.4/42.5. Both implementations were removed. Raw reports are `target/q8-16k-decay-cache/` and `target/q8-16k-scale-cache/`.
+
+Packed MLA projections also preserve the hash but are not faster. The first campaign was invalid because the BF16 `indexer.weights_proj` made the affine packer return `None`. After excluding it, dispatch diagnostics confirm packing and 0.34 GiB additional active memory. Corrected control/candidate decode is 42.5/42.6 and 42.5/42.5 tok/s; one pair regresses slightly, so packing is removed. Raw reports are `target/q8-16k-pack-active-abba/` and `target/q8-pack-dispatch-active.log`.
+
+The promoted candidate is a launch-only T=1 recurrent change from one to two simdgroups. Ordinary fixed64 control/candidate means are 46.7/46.7 and 46.5/46.8 decode tok/s, so the change is not global. Under the qualified Q8 16K prework configuration, control/candidate rates are 42.4/42.6 and 42.5/42.7 tok/s, pooling to **42.6 versus 42.4** with the exact hash. The current seed-0 row is therefore **42.6 tok/s**. Two seed-1 runs reach 42.5/42.6 tok/s with their established hash. `GIGA_GDN_RECURRENT_TG=1` restores one simdgroup, and execution without prework is unchanged. Raw reports are `target/gdn-recurrent-tg2/`, `target/q8-16k-recurrent-tg2/`, and `target/q8-16k-recurrent-tg2-seed1/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
