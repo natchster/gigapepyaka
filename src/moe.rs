@@ -273,6 +273,97 @@ impl GroupedLinear {
         Ok(outputs.remove(0))
     }
 
+    fn gather_offset_pair_q6(
+        &self,
+        other: &Self,
+        x: &Array,
+        ids: &Array,
+        tile_rows: i32,
+    ) -> Result<(Array, Array)> {
+        let rows = ids.shape()[0];
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        if !matches!(tile_rows, 8 | 16 | 24 | 32)
+            || self.bits != 6
+            || other.bits != 6
+            || other.weight.shape() != self.weight.shape()
+            || x.ndim() != 3
+            || x.shape() != [rows, 1, inputs]
+            || x.dtype() != Dtype::Bfloat16
+            || ids.ndim() != 1
+            || ids.dtype() != Dtype::Uint32
+            || self.weight.shape() != [experts, outputs, inputs * 6 / 32]
+            || self.scales.shape() != [experts, outputs, inputs / 64]
+            || self.biases.shape() != self.scales.shape()
+            || other.scales.shape() != self.scales.shape()
+            || other.biases.shape() != self.biases.shape()
+            || inputs % 32 != 0
+            || outputs % 32 != 0
+        {
+            return Err(Exception::custom(
+                "paired Q6 offset tiles require matching aligned sorted projections",
+            ));
+        }
+        let offsets = expert_offsets(ids, experts)?;
+        let kernel = MetalKernel::new(
+            "giga_moe_offset_pair_q6",
+            &[
+                "x", "w0", "scales0", "biases0", "w1", "scales1", "biases1", "offsets",
+            ],
+            &["out0", "out1"],
+            metal::OFFSET_PAIR_Q6,
+            MetalKernelOptions {
+                ensure_row_contiguous: true,
+                ..Default::default()
+            },
+        )?;
+        let tiles = std::cmp::min(rows, (rows + tile_rows - 1) / tile_rows + experts - 1);
+        let outputs_array = unsafe {
+            // SAFETY: both projections use identical sorted offsets and bounded affine shapes;
+            // shared activation loads and disjoint output tiles preserve the independent kernels.
+            kernel.apply(
+                &[
+                    x,
+                    &self.weight,
+                    &self.scales,
+                    &self.biases,
+                    &other.weight,
+                    &other.scales,
+                    &other.biases,
+                    &offsets,
+                ],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![rows, 1, outputs],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![rows, 1, outputs],
+                        dtype: Dtype::Bfloat16,
+                    },
+                ],
+                ((outputs / 32) * 64, tiles, 1),
+                (64, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("BM".into(), TemplateArg::Int(tile_rows)),
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("N".into(), TemplateArg::Int(outputs)),
+                        ("M".into(), TemplateArg::Int(rows)),
+                        ("E".into(), TemplateArg::Int(experts)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        let mut outputs_array = outputs_array.into_iter();
+        Ok((
+            outputs_array.next().expect("paired gate output"),
+            outputs_array.next().expect("paired up output"),
+        ))
+    }
+
     fn gather_mlx(
         &self,
         x: &Array,
@@ -603,6 +694,16 @@ fn q6_offset_all_for_shape(tokens: i32, warm_prefill: bool) -> bool {
     (warm_prefill && matches!(tokens, 128 | 512)) || (!warm_prefill && tokens == 2048)
 }
 
+fn q6_offset_pair_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("GIGA_MOE_Q6_PAIR").as_deref(),
+            Ok("off" | "separate")
+        )
+    })
+}
+
 fn offset_all_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("all"))
@@ -790,7 +891,18 @@ impl GroupedExperts {
             Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
             None if gather_rhs && sorted => {
                 let gathered = input.take_axis(&lhs_indices, 0)?;
-                let (gate, up) = if stock_rhs
+                let (gate, up) = if q6_offset_all
+                    && q6_offset_pair_enabled()
+                    && warm_prefill
+                    && matches!(tokens, 128 | 512)
+                {
+                    self.gate_proj.gather_offset_pair_q6(
+                        &self.up_proj,
+                        &gathered,
+                        &ids,
+                        stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill),
+                    )?
+                } else if stock_rhs
                     && ((q8 && stock_offset_all_enabled(tokens, warm_prefill))
                         || q4_offset_all
                         || q6_offset_all)

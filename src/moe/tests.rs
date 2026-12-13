@@ -484,6 +484,26 @@ fn assert_offset_down_matches_mlx(linear: &GroupedLinear, ids: &[u32]) {
     }
 }
 
+fn assert_offset_pair_q6_matches_mlx(
+    gate: &GroupedLinear,
+    up: &GroupedLinear,
+    ids: &[u32],
+    tile_rows: i32,
+) {
+    let rows = ids.len() as i32;
+    let inputs = gate.weight.shape()[2] * 32 / 6;
+    let values = (0..rows as usize * inputs as usize)
+        .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[rows, 1, inputs]);
+    let ids = Array::from_slice(ids, &[rows]);
+    let expected_gate = gate.gather_mlx(&x, &ids, None, true).unwrap();
+    let expected_up = up.gather_mlx(&x, &ids, None, true).unwrap();
+    let (actual_gate, actual_up) = gate.gather_offset_pair_q6(up, &x, &ids, tile_rows).unwrap();
+    assert_same_bf16(&actual_gate, &expected_gate);
+    assert_same_bf16(&actual_up, &expected_up);
+}
+
 #[test]
 fn expert_offset_down_matches_stock_bitwise_at_row_and_expert_boundaries() {
     let linear = grouped_q8_linear(7, 64, 128);
@@ -525,6 +545,15 @@ fn expert_offset_down_matches_stock_bitwise_at_gigachat_shape() {
         assert_offset_down_matches_mlx(&linear, &ids);
         let gate_up = grouped_affine_linear_with_seed(192, 768, 2560, bits, 0);
         assert_offset_down_matches_mlx(&gate_up, &ids);
+        if bits == 6 {
+            let up = grouped_affine_linear_with_seed(192, 768, 2560, bits, 1);
+            assert_offset_pair_q6_matches_mlx(&gate_up, &up, &ids, 16);
+            let wide_ids = ids
+                .iter()
+                .flat_map(|&id| std::iter::repeat_n(id, 4))
+                .collect::<Vec<_>>();
+            assert_offset_pair_q6_matches_mlx(&gate_up, &up, &wide_ids, 24);
+        }
     }
 }
 

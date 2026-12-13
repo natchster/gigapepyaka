@@ -1036,3 +1036,12 @@ The successful blocked-prefill variant is deliberately narrower than the removed
 Under the stable wired graph, Q8 4K TTFT improves to 6.51 s, Q6 8K to 14.86 s with 48.5 decode tok/s, and Q4 4K to 6.16 s with 56.2 tok/s. Q6 4K TTFT is effectively tied but still 0.01 s behind at displayed precision; Q4 8K remains behind on TTFT and decode. Batched top-K is now the applerum-graph default with `GIGA_DSA_BATCH_TOPK=off` as the exact fallback.
 
 The matched Q4 campaign also fills the previous 4K/8K coverage hole. No universal long-context parity is inferred from those cells. Remaining work is Q8 16K decode, Q6 4K TTFT, Q4 8K TTFT/decode, and the narrow Q6 warm-128/512 prefill comparisons.
+
+
+## 50. Paired Q6 offset projections close warm 128/512
+
+The final narrow Q6 prefill gaps were closed by changing expert scheduling rather than adding runtime flags. One paired Metal launch computes gate and up on the same expert-offset tile, shares the gathered activation tile and matrix fragments, and preserves independent arithmetic. Bitwise real-shape tests cover both promoted tile geometries. Every ABBA pair on both seeds improves; final defaults are 453.7/691.6 tok/s and 0.28/0.74 s TTFT, exceeding applerum's 447.1/681.5 and 0.29/0.75. `GIGA_MOE_Q6_PAIR=off` is the exact separate fallback.
+
+This is a model-specific Metal improvement that does not bypass mlx-rs. Other Q6 shapes retain their existing paths. The same mechanism can be considered for Q4 only after a separate bitwise/performance campaign; no transfer is assumed.
+
+Two side results remain negative: DFlash's 64.5% acceptance at Q8 16K still yields only 15.0 tok/s, and wired memory does not improve Q6 warm 128/512. Acceptance rate and isolated screening speed are not promotion evidence.

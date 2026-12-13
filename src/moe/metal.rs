@@ -1,5 +1,7 @@
 // Metal sources for the grouped MoE bindings in the parent module.
 
+pub(super) const OFFSET_PAIR_Q6: &str = include_str!("offset_pair.metal");
+
 pub(super) const ROUTE_WEIGHTS: &str = r#"
 uint lane = thread_index_in_simdgroup;
 float selected = lane < 8 ? scores[ids[lane]] : 0.0f;

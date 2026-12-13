@@ -1871,9 +1871,9 @@ No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 447.1 | 681.5 | 678.5 | 661.2 |
-| Warm | Gigapepyaka | Prefill tok/s | 444.1 | 680.8 | **695.4** | **736.8** |
+| Warm | Gigapepyaka | Prefill tok/s | **453.7** | **691.6** | **695.4** | **736.8** |
 | Warm | applerum | TTFT s | 0.29 | 0.75 | 1.51 | 3.10 |
-| Warm | Gigapepyaka | TTFT s | **0.29** | **0.75** | **1.47** | **2.78** |
+| Warm | Gigapepyaka | TTFT s | **0.28** | **0.74** | **1.47** | **2.78** |
 | Cold | applerum | Prefill tok/s | 209.7 | 482.6 | 579.7 | **673.5** |
 | Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | **692.9** |
 | Cold | applerum | TTFT s | 0.61 | 1.06 | 1.77 | 3.04 |
@@ -2112,6 +2112,14 @@ Wired Q8 4K ABBA gives control/candidate TTFT of 6.68/6.33 and 6.92/6.69 s on se
 The same default improves wired Q6 4K from 6.70 to **6.54 s** while retaining 50.0 decode tok/s, narrowly behind applerum's 6.53 s TTFT but ahead of 47.9 tok/s. Q6 8K improves from 15.96 to **14.86 s** and 48.2 to **48.5 tok/s**, beating applerum's 15.22/47.0. Reports are `target/q6-midlong-wired-0411c3c/` and the batched directory above.
 
 Fresh matched Q4 measurements establish the previously missing cells. At 4K, current batched Gigapepyaka reaches **6.16 s / 56.2 tok/s** versus applerum's 6.25/56.3: TTFT leads, decode is a near tie. At 8K, Gigapepyaka reaches **14.27 s / 54.4 tok/s** versus applerum's 14.05/55.4, so both remain open. Both Q4 hashes match applerum exactly. Reports are `target/q4-midlong-wired-0411c3c/` and the batched directory above.
+
+## 0.9.17 paired Q6 gate/up offset promotion
+
+The new Metal kernel executes Q6 gate/up together on the existing expert-offset schedule, sharing the gathered activation tile and matrix fragments while preserving independent projection arithmetic. Focused real-shape tests are bitwise-equal to stock at BM16/1,024 slots and BM24/4,096 slots. Screening reaches 454.4/691.8 tok/s at warm 128/512 with exact hashes.
+
+Two fresh ABBA rounds on both seeds improve every pair. At 128, seed-0 control/candidate means are 444.2/453.9 and 444.0/453.7 tok/s; seed 1 is 441.3/451.1 and 441.2/450.3. At 512, seed 0 is 644.4/678.8 and 629.1/636.3, while seed 1 is 632.3/639.2 and 636.0/652.6 tok/s. The 512 host slowdown affects both arms and is retained rather than substituted for the clean screen. Two final unforced defaults per size pool to **453.7/691.6 tok/s**, with **0.28/0.74 s TTFT** and exact hashes. This exceeds applerum's 447.1/681.5 and 0.29/0.75. The paired path is now default only at warm Q6 128/512; `GIGA_MOE_Q6_PAIR=off` restores separate projections. Raw reports are `target/q6-offset-pair-7eaf9a9/`.
+
+Separate diagnostics remain negative. DFlash at wired Q8 16K has 64.5% accepted proposals but only 15.0 decode tok/s versus the ordinary 39.3, with the same output hash; draft/verification costs dominate. Wired Q6 warm 128 is neutral then slightly slower, and warm 512 has severe host-wide control/candidate slowdowns, so neither warm wired setting is promoted. Raw reports are `target/q8-16k-dflash-7eaf9a9/` and `target/q6-warm-wired-7eaf9a9/`.
 
 ## Numerical and measurement limitations
 
