@@ -969,3 +969,12 @@ The promotion also demonstrates why flagged candidate timings are insufficient. 
 Quiet-host requalification changes the disposition of warm Q6 512 BM24: both seeds now improve in both ABBA rounds, and final unforced defaults reach 680.8 tok/s / 0.75 s TTFT. This is a 1.0% improvement over the previous 674.0 core row and a displayed TTFT tie with applerum, but not a prefill lead over 681.5. BM24 remains restricted to this exact warm shape; the mixed cold-2K and earlier host-sensitive results are not erased.
 
 The warm-128 offset winner does not benefit from more graph flags. Residual fusion is neutral at 444.3 versus 444.2 tok/s, compiled routing reaches 443.1, and their combination reaches 442.8. No combination is promoted. These results close those neutral combinations and leave the remaining small Q6 warm gaps to genuinely different expert or attention mechanisms.
+
+
+## 41. Fused DSA score source and outcome
+
+[oMLX's pinned DSA decode scan](https://github.com/jundot/omlx/blob/5872dbca35ec1f74e64229e7c0caa9c8f33b6c2f/omlx/custom_kernels/sparse_index/csrc/dsa_indexer.metal) is directly relevant: it caches a 32-head query in threadgroup memory, streams keys with vector loads, and fuses ReLU plus head weights. Gigapepyaka tested a 64-head/FP32-weight adaptation with explicit BF16 QK rounding and runtime history shape. It preserves focused selections and real Q8 output, but ABBA is neutral then negative. The implementation is removed rather than retained as another unstable option.
+
+This narrows the long-context problem further: replacing QK/ReLU/reduction with a single straightforward scan is not enough on the M4 Pro. Future work needs a measurably better reduction/MMA schedule or must address runtime tails directly. A K-panel hoist is also explicitly rejected by oMLX because its threadgroup footprint hurts occupancy; it should not be presented as free bandwidth savings.
+
+The same campaign rejects mapped convolution for warm Q6 512. Its initial 683.9 tok/s screen reverses to 663.4 versus 677.3 control in the second ABBA round. Existing direct and promoted cold-only mappings remain unchanged.

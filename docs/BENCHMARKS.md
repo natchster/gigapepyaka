@@ -2045,6 +2045,12 @@ A fourth candidate replaces the FP32 DSA matrix-vector product with applerum's m
 
 A shapeless compiled version of that reduction also preserves focused selections across two shapes and the real Q8 hash, but performs worse. Control/candidate decode means are 34.5/23.1 and 26.9/18.4 tok/s, with severe tails in both arms. It is removed rather than retained as a diagnostic. Raw reports are `target/dsa-compiled-reduce/`.
 
+## 0.9.9 GDN layout and fused DSA score rejection
+
+On the promoted Q6 paths, warm-128 control/mapped/shifted convolution is 444.3/444.3/444.0 tok/s, so no layout changes there. Warm-512 mapped convolution initially reaches 683.9 tok/s versus 680.7 for direct, but ABBA reverses: 680.8/683.9 in round 0 and 677.3/663.4 tok/s in round 1. Shifted convolution is only 681.3 tok/s in its screen. Every hash matches; no GDN default changes. Raw reports are `target/q6-warm-gdn-layout-cfa76d5/` and `target/q6-warm512-mapped-cfa76d5/`.
+
+An oMLX-derived fused DSA score kernel caches the 64-head BF16 query, streams each key once, applies an explicit BF16 QK rounding point, and reduces FP32 head weights in one launch. Runtime history shape avoids per-token recompilation. Focused selections at two history lengths and the real Q8 fixed64 hash match. Nevertheless, control/candidate decode means are 36.2/36.5 and 34.4/33.7 tok/s. The candidate is removed after the second-round regression; no runtime flag remains. Raw reports are `target/dsa-fused-score/`.
+
 ## 0.9.8 Q6 warm-128 offset promotion
 
 A current-tree warm-128 screen measures stock/BM8/BM16/BM24 at 426.2/432.9/444.2/411.9 tok/s. BM16 is therefore the only qualification candidate. Two fresh-process ABBA rounds improve every seed-0 pair: control/candidate means are 425.8/444.4 and 425.9/444.0 tok/s. Seed 1 also improves both rounds: 421.3/441.9 and 421.6/441.4 tok/s. All warmups and samples retain `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61` on seed 0 and `835fffb424ecd8ce58b25232dd5a9957ba754c6ed92ad0e48261ba95466cd059` on seed 1. The earlier host-sensitive BM16 reversal did not reproduce in this campaign; it remains historical evidence rather than a permanent rejection of the current tree.
