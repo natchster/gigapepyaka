@@ -1837,9 +1837,9 @@ Warm rows use one warmup and three samples; cold rows are independent fresh proc
 | Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
 | Warm | Gigapepyaka | TTFT s | **0.22** | **0.69** | **1.35** | **2.69** |
 | Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
-| Cold | Gigapepyaka | Prefill tok/s | **503.4** | **701.4** | **727.9** | 730.5 |
+| Cold | Gigapepyaka | Prefill tok/s | **503.4** | **701.4** | **727.9** | **746.9** |
 | Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
-| Cold | Gigapepyaka | TTFT s | **0.26** | **0.73** | **1.41** | 2.80 |
+| Cold | Gigapepyaka | TTFT s | **0.26** | **0.73** | **1.41** | **2.74** |
 
 Two fresh-process ABBA rounds promote Metal GDN output norm for lower-bit warm single chunks at 128/512/1024. Candidate/control prefill is 445.7/444.0 at 128, 700.9/693.3 at 512, and 700.4/683.7 tok/s at 1024. Every pair improves and hashes remain exact. Router compilation is inconsistent at 1K (728.1/727.9 in round 0 and 710.6/730.1 in round 1) and is not promoted. Raw reports are `target/q4-candidate-matrix/` and `target/q4-abba/`.
 
@@ -1875,9 +1875,9 @@ No published MLX Q6 checkpoint was found. The official `ai-sage/GigaChat4-37B-A4
 | Warm | applerum | TTFT s | 0.29 | 0.75 | 1.51 | 3.10 |
 | Warm | Gigapepyaka | TTFT s | **0.29** | **0.75** | **1.47** | **2.78** |
 | Cold | applerum | Prefill tok/s | 209.7 | 482.6 | 579.7 | **673.5** |
-| Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | 573.4 |
-| Cold | applerum | TTFT s | 0.61 | 1.06 | 1.77 | **3.04** |
-| Cold | Gigapepyaka | TTFT s | **0.55** | **1.04** | **1.62** | 3.57 |
+| Cold | Gigapepyaka | Prefill tok/s | **233.2** | **493.3** | **632.5** | **692.9** |
+| Cold | applerum | TTFT s | 0.61 | 1.06 | 1.77 | 3.04 |
+| Cold | Gigapepyaka | TTFT s | **0.55** | **1.04** | **1.62** | **2.96** |
 
 | Regime | Implementation | Decode tok/s | Round-trip output tok/s | Output SHA-256 |
 |---|---|---:|---:|---|
@@ -2078,6 +2078,12 @@ Pooling both seed-0 processes gives **14.91 s TTFT / 41.3 decode tok/s**, exceed
 ## 0.9.11 indexed-attention prototype status
 
 MLX-LM's `simdgroup_matrix` indexed-attention source at `ba37bdb78c9990b248a22a3b9994eb30722ace08` was adapted for absorbed Q8 decode without gathering latent/RoPE histories. The upstream Python wrapper produces every head on a real-width 32×512 fixture. The Rust custom-kernel binding compiles but writes only head 0; explicit query, lane-ID, group-size, group-ID, and flattened-grid diagnostics did not resolve it. No model benchmark or performance claim is made, and the incomplete port was removed. Raw diagnostic logs are `target/indexed-mla/`.
+
+## 0.9.12 cold-2K wired Q6 and fresh Q4 defaults
+
+Cold single-chunk Q6 2K benefits materially from `GIGA_WIRED_LIMIT_GIB=48`. Seed-0 control/wired results are 653.2/692.2 and 658.1/693.6 tok/s, with TTFT 3.14/2.96 and 3.11/2.95 s. Seed 1 gives 652.6/694.5 and 653.5/694.5 tok/s, with TTFT 3.14/2.95 and 3.13/2.95 s. Every hash matches its established seed-specific value. The published wired seed-0 row is **692.9 tok/s / 2.96 s TTFT**, exceeding applerum's 673.5/3.04. Raw reports are `target/q6-cold2k-wired-49b11b8/`.
+
+The same setting does not improve Q4. Seed-0 control/wired means are 746.3/745.5 and 747.5/746.0 tok/s, with TTFT 2.74/2.75 s in both rounds. Fresh unforced Q4 defaults nevertheless exceed applerum's established 734.8 tok/s and 2.79 s: the two seed-0 controls pool to **746.9 tok/s / 2.74 s**, and seed-1 controls also lead at 742.4/2.76. The core Q4 row is refreshed to the current unforced seed-0 default; no wired Q4 configuration is promoted. Raw reports are `target/q4-cold2k-wired-49b11b8/`.
 
 ## Numerical and measurement limitations
 

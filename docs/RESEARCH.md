@@ -999,3 +999,10 @@ The consistency across 4K and 8K strengthens the runtime-residency hypothesis fo
 [MLX-LM's pinned indexed-attention implementation](https://github.com/ml-explore/mlx-lm/blob/ba37bdb78c9990b248a22a3b9994eb30722ace08/mlx_lm/kernels/sparse_attention.py) remains the strongest gather-free absorbed-decode reference. Its Python wrapper works on the local real-width fixture using the M-series simdgroup variant. The Rust `mlx-rs` custom-kernel adaptation compiles but writes only head 0, including one-head and flattened-grid diagnostics. It was removed without timing.
 
 A future attempt should use a native primitive with explicit threadgroup dispatch or a minimal standalone custom-kernel reproducer before porting the full algorithm again. This is a correctness/binding issue, not evidence that indexed attention is slow. Wired Q8 4K/8K results are independent and remain promoted.
+
+
+## 45. Wired memory closes Q6 cold 2K; Q4 refresh is separate
+
+Wired 48 GiB improves cold single-chunk Q6 2K from 653.2/658.1 to 692.2/693.6 tok/s on seed 0, with equivalent seed-1 wins and exact hashes. The published 692.9 tok/s / 2.96 s row beats applerum's 673.5/3.04. This extends the residency benefit beyond long-context decode to lower-bit cold prefill.
+
+Q4 must not inherit that configuration: its wired means regress slightly in both seed-0 rounds. Instead, two current unforced seed-0 controls pool to 746.9 tok/s / 2.74 s and replace the older conservative 730.5/2.80 core row. This is a fresh-default benchmark refresh, not a code optimization or a wired-memory claim. All current cold-2K comparisons now lead, while Q6 warm 128/512 and long-context cells outside qualified Q8 4K/8K remain open.
