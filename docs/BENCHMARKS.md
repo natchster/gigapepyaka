@@ -2149,6 +2149,12 @@ Steady-state layer profiling assigns Q4 8K/Q8 16K GDN means of 0.82/1.05 ms and 
 
 A specialized oMLX one-pass SDPA candidate was also tested. Its initial launch requested only 32 threads and was clamped to one simdgroup; correcting this to 32,768 threads restores all heads and passes the real-width stock-SDPA tolerance. Real Q4/Q8 hashes match, but decode falls to 43.3 tok/s at Q4 8K and 33.0 tok/s at Q8 16K. The candidate was removed rather than retained as another diagnostic. Raw reports are `target/omlx-onepass-real/`.
 
+## 0.9.19 Q4 8K backend control and reference refresh
+
+Identical applerum Q4 8K runs with MLX 0.32.2/0.32.5 preserve hash `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce`. Old/new results are 14.53 s/54.9 tok/s and 14.88 s/54.5 tok/s in round 0, then 15.02/54.7 and 14.69/54.9 in round 1. The current applerum 0.32.5 reference therefore pools to **14.79 s TTFT / 54.7 decode tok/s**. Backend revision does not explain the remaining gap.
+
+Gigapepyaka's qualified **13.90 s** TTFT still leads, while **54.3 tok/s** decode remains narrowly behind. No source or runtime default changes. Raw reports are `target/q4-8k-backend-a7f2f61/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
