@@ -2113,6 +2113,8 @@ The same default improves wired Q6 4K from 6.70 to **6.54 s** while retaining 50
 
 Fresh matched Q4 measurements establish the previously missing cells. At 4K, current batched Gigapepyaka reaches **6.16 s / 56.2 tok/s** versus applerum's 6.25/56.3: TTFT leads, decode is a near tie. At 8K, Gigapepyaka reaches **14.27 s / 54.4 tok/s** versus applerum's 14.05/55.4, so both remain open. Both Q4 hashes match applerum exactly. Reports are `target/q4-midlong-wired-0411c3c/` and the batched directory above.
 
+A follow-up full-block QK/head-reduction prototype is numerically rejected. Full scoring, QK-only batching, and reduction-only batching produce three distinct non-golden Q8 4K hashes despite passing the miniature causal-mask test. The candidate was removed without performance promotion. Thus the qualified boundary remains per-token score arithmetic with batched top-K/masks. Raw reports are `full-score-q8.json`, `qk-q8.json`, and `reduce-q8.json` under `target/dsa-batch-topk/`.
+
 ## 0.9.17 paired Q6 gate/up offset promotion
 
 The new Metal kernel executes Q6 gate/up together on the existing expert-offset schedule, sharing the gathered activation tile and matrix fragments while preserving independent projection arithmetic. Focused real-shape tests are bitwise-equal to stock at BM16/1,024 slots and BM24/4,096 slots. Screening reaches 454.4/691.8 tok/s at warm 128/512 with exact hashes.
