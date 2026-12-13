@@ -1035,7 +1035,7 @@ The successful blocked-prefill variant is deliberately narrower than the removed
 
 Under the stable wired graph, Q8 4K TTFT improves to 6.51 s, Q6 8K to 14.86 s with 48.5 decode tok/s, and Q4 4K to 6.16 s with 56.2 tok/s. Q6 4K TTFT is effectively tied but still 0.01 s behind at displayed precision; Q4 8K remains behind on TTFT and decode. Batched top-K is now the applerum-graph default with `GIGA_DSA_BATCH_TOPK=off` as the exact fallback.
 
-The matched Q4 campaign also fills the previous 4K/8K coverage hole. Full-block QK, reduction-only, and combined batching all change real Q8 output despite passing miniature causal tests, so they are numerically rejected and removed. The exact score-arithmetic boundary must remain per token until a bitwise-compatible batched implementation exists. Remaining work is Q8 16K decode, Q6 4K TTFT, and Q4 8K TTFT/decode; Q6 warm 128/512 were subsequently closed by paired offset experts in 0.9.17.
+The matched Q4 campaign also fills the previous 4K/8K coverage hole. Full-block QK, reduction-only, and combined batching all change real Q8 output despite passing miniature causal tests, so they are numerically rejected and removed. The exact score-arithmetic boundary must remain per token until a bitwise-compatible batched implementation exists. Increasing the qualified top-K block from 256 to 512 preserves hashes but reverses one Q6 and one Q4 pair, so 256 remains the default. Fresh Q6 4K defaults tie applerum's displayed 6.53 s TTFT and lead decode at 49.7 tok/s. Remaining strict wins are Q8 16K decode and Q4 8K TTFT/decode; Q6 warm 128/512 were subsequently closed by paired offset experts in 0.9.17.
 
 
 ## 50. Paired Q6 offset projections close warm 128/512

@@ -1788,7 +1788,7 @@ Longer decode is also exercised at 4K with 256 output tokens. Gigapepyaka's warm
 
 | Model / workload | Legacy Gigapepyaka | Opt-in graph | Applerum |
 |---|---:|---:|---:|
-| Q6 4K TTFT / decode | 28.88 s / 26.4 tok/s | 6.54 s / **50.0 tok/s** | **6.53 s** / 47.9 tok/s |
+| Q6 4K TTFT / decode | 28.88 s / 26.4 tok/s | **6.53 s** / **49.7 tok/s** | **6.53 s** / 47.9 tok/s |
 | Q6 8K TTFT / decode | 87.75 s / 24.6 tok/s | **14.86 s / 48.5 tok/s** | 15.22 s / 47.0 tok/s |
 | Q8 4K TTFT / decode | 28.74 s / 22.9 tok/s | **6.51 s / 42.5 tok/s** | 9.80 s / 41.6 tok/s |
 | Q8 8K TTFT / decode | 110.27 s / 18.5 tok/s | **14.91 s / 41.3 tok/s** | 16.84 s / 40.8 tok/s |
@@ -2114,6 +2114,10 @@ The same default improves wired Q6 4K from 6.70 to **6.54 s** while retaining 50
 Fresh matched Q4 measurements establish the previously missing cells. At 4K, current batched Gigapepyaka reaches **6.16 s / 56.2 tok/s** versus applerum's 6.25/56.3: TTFT leads, decode is a near tie. At 8K, Gigapepyaka reaches **14.27 s / 54.4 tok/s** versus applerum's 14.05/55.4, so both remain open. Both Q4 hashes match applerum exactly. Reports are `target/q4-midlong-wired-0411c3c/` and the batched directory above.
 
 A follow-up full-block QK/head-reduction prototype is numerically rejected. Full scoring, QK-only batching, and reduction-only batching produce three distinct non-golden Q8 4K hashes despite passing the miniature causal-mask test. The candidate was removed without performance promotion. Thus the qualified boundary remains per-token score arithmetic with batched top-K/masks. Raw reports are `full-score-q8.json`, `qk-q8.json`, and `reduce-q8.json` under `target/dsa-batch-topk/`.
+
+## 0.9.16 follow-up: 512-query block qualification
+
+A block-size experiment initially preserves Q6 4K and Q4 8K hashes and reaches 6.49 s/14.05 s TTFT. The first implementation incorrectly mixed a 512 step with a hardcoded 256 stop and was discarded as a configuration error before timing. Corrected ABBA is mixed: Q6 seed 1 reverses from 6.87 to 7.00 s in round 0 before improving to 6.63 from 6.73 s in round 1; Q4 seed 1 reverses from 13.87 to 13.90 s in round 1. Decode movements are retained even though this is a prefill path. The default therefore stays at 256 queries. Separate fresh unforced Q6 4K defaults are 6.53/6.52 s with 49.7 decode tok/s, a displayed TTFT tie with applerum's 6.53 and a decode lead over 47.9. Raw reports are `target/dsa-block-512-9394f52/` and `target/long-remaining-defaults-9394f52/`.
 
 ## 0.9.17 paired Q6 gate/up offset promotion
 
