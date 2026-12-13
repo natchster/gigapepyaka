@@ -2079,7 +2079,7 @@ Pooling both seed-0 processes gives **14.91 s TTFT / 41.3 decode tok/s**, exceed
 
 MLX-LM's `simdgroup_matrix` indexed-attention source at `ba37bdb78c9990b248a22a3b9994eb30722ace08` was adapted for absorbed decode without gathering latent/RoPE histories. The initial failure was root-caused to missing singleton query axes: the kernel received `[32, 512]` and interpreted `q_shape[1]=512` as its query length. Explicit `[32, 1, 512]`/`[32, 1, 64]` reshapes fix the real-width comparison and preserve real Q4/Q8 hashes.
 
-Correctness did not translate into speed. Indexed Q8 16K reaches **37.0 tok/s**, below the current 39.3; Q4 8K reaches **50.4 tok/s**, below its current 54.3–54.4. Both were rejected and the port was removed. Raw diagnostics and real reports are `target/indexed-mla/` and `target/indexed-mla-real-15da64d/`.
+Correctness did not translate into speed. Indexed Q8 16K reaches **37.0 tok/s**, below the current 39.3; Q4 8K reaches **50.4 tok/s**, below its current 54.3–54.4. A WN=4 schedule selected by an isolated kernel sweep is slower still at **35.5/48.1 tok/s**, despite exact hashes. Both were rejected and the port was removed. Raw diagnostics and real reports are `target/indexed-mla/`, `target/indexed-mla-real-15da64d/`, and `target/indexed-mla-wn4/`.
 
 ## 0.9.12 cold-2K wired Q6 and fresh Q4 defaults
 

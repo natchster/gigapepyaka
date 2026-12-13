@@ -998,7 +998,7 @@ The consistency across 4K and 8K strengthens the runtime-residency hypothesis fo
 
 [MLX-LM's pinned indexed-attention implementation](https://github.com/ml-explore/mlx-lm/blob/ba37bdb78c9990b248a22a3b9994eb30722ace08/mlx_lm/kernels/sparse_attention.py) was initially misbound because the absorbed query arrived as `[32, 512]` while the kernel expected `[32, 1, 512]`. Its `q_shape[1]` query length therefore became 512 instead of 1, causing invalid addressing. Explicit singleton-axis reshapes resolve the real-width stock-SDPA comparison and preserve real Q4/Q8 hashes.
 
-The corrected implementation is nevertheless slower on the M4 Pro: 37.0 versus 39.3 tok/s at Q8 16K and 50.4 versus 54.3–54.4 tok/s at Q4 8K. It was removed after measurement, not left as a diagnostic. Indexed attention is not the remedy for the two remaining gaps; a future attempt would need a materially different M4-specific online-softmax/PV schedule. Wired Q8 4K/8K results are independent and remain promoted.
+The corrected implementation is nevertheless slower on the M4 Pro: 37.0 versus 39.3 tok/s at Q8 16K and 50.4 versus 54.3–54.4 tok/s at Q4 8K. A WN=4 variant selected by an isolated kernel sweep is worse still at 35.5/48.1 tok/s, showing that isolated attention timing does not predict this model's end-to-end result. Both were removed after measurement, not left as diagnostics. Indexed attention is not the remedy for the two remaining gaps; a future attempt would need a materially different M4-specific online-softmax/PV schedule. Wired Q8 4K/8K results are independent and remain promoted.
 
 
 ## 45. Wired memory closes Q6 cold 2K; Q4 refresh is separate
