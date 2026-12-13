@@ -2135,6 +2135,8 @@ Two fresh applerum Q8 16K runs measure 37.07 s/40.3 tok/s and 36.97 s/40.2 tok/s
 
 Other screens are not promoted. Q4 8K DFlash has 63.6% acceptance but only 25.4 tok/s. A bitwise paired latent/RoPE gather reaches 39.2 Q8 16K and 53.8 Q4 8K tok/s, no improvement, and is removed. Wired 56 GiB lowers Q8 16K decode to 36.8/35.8 tok/s. Command-buffer 80 also lowers Q8 16K decode to 38.9 tok/s. Raw reports are `target/q4-8k-dflash-11a4fcd/`, `target/paired-latent-gather-11a4fcd/`, `target/q8-16k-wired56-11a4fcd/`, and `target/long-command-buffer-11a4fcd/`.
 
+The final command-buffer screens also fail: Q4 8K at 160 operations reaches 54.4 tok/s, while Q8 16K at 20 operations reaches 38.7 tok/s and 37.50 s TTFT. Both retain their hashes. No additional runtime setting is promoted. Raw reports are `target/remaining-decode-command-711c7e9/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
