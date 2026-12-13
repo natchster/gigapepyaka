@@ -2043,6 +2043,8 @@ Three absorbed-path candidates were tested and removed. Skipping expanded decode
 
 A fourth candidate replaces the FP32 DSA matrix-vector product with applerum's multiply-plus-axis-sum graph. Focused scores/selection and both real Q8 4K seeds retain their hashes. Seed-0 control/candidate means improve from 33.4/33.6 to 36.8/36.8 tok/s, but seed 1 reverses across rounds: 37.3/36.7 and 35.2/36.2 tok/s. The initial failed control-path harness is excluded as a configuration error; clean second-seed reports are separate. The candidate is reverted because cross-seed no-regression fails. Raw reports are `target/dsa-weighted-sum/` and `target/dsa-weighted-sum-seed1/`.
 
+A shapeless compiled version of that reduction also preserves focused selections across two shapes and the real Q8 hash, but performs worse. Control/candidate decode means are 34.5/23.1 and 26.9/18.4 tok/s, with severe tails in both arms. It is removed rather than retained as a diagnostic. Raw reports are `target/dsa-compiled-reduce/`.
+
 ## 0.9.8 Q6 warm-128 offset promotion
 
 A current-tree warm-128 screen measures stock/BM8/BM16/BM24 at 426.2/432.9/444.2/411.9 tok/s. BM16 is therefore the only qualification candidate. Two fresh-process ABBA rounds improve every seed-0 pair: control/candidate means are 425.8/444.4 and 425.9/444.0 tok/s. Seed 1 also improves both rounds: 421.3/441.9 and 421.6/441.4 tok/s. All warmups and samples retain `5653b3656068ba074f4eae29ba047cd32645ede1d02fd183a792e70d9d6a4e61` on seed 0 and `835fffb424ecd8ce58b25232dd5a9957ba754c6ed92ad0e48261ba95466cd059` on seed 1. The earlier host-sensitive BM16 reversal did not reproduce in this campaign; it remains historical evidence rather than a permanent rejection of the current tree.
