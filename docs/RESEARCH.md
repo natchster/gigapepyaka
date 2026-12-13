@@ -985,3 +985,10 @@ The same campaign rejects mapped convolution for warm Q6 512. Its initial 683.9 
 After several DSA candidates reversed under unwired long-context execution, `GIGA_WIRED_LIMIT_GIB=48` produced a much larger and stable effect. Two ABBA rounds on each seed sustain 42.3–42.6 decode tok/s, versus slower and sometimes bimodal controls. Pooled seed-0 performance is 42.5 tok/s and 6.78 s TTFT, beating applerum's 41.6/9.80 with exact hashes. This closes Q8 4K decode and TTFT without changing model arithmetic.
 
 The result supports runtime memory residency as the immediate target for remaining long-context outliers, but it does not prove the mechanism for every old tail or justify a global wired limit. The setting is still explicit and must be calibrated per 64+ GB host. Test 8K/16K separately and retain their existing results until matched wired campaigns qualify.
+
+
+## 43. Wired Q8 8K stability
+
+The wired-48 benefit transfers to 8K. Two rounds on each seed preserve exact output and keep wired decode within 41.0–41.6 tok/s, while unwired controls reach only 25.8–32.4 tok/s with much slower TTFT. Pooled seed-0 results are 14.91 s TTFT and 41.3 decode tok/s, beating applerum's 16.84/40.8. This replaces the previous 16.23 s historical row and resolves the documented 8K comparison with the explicit graph/KV/wired configuration.
+
+The consistency across 4K and 8K strengthens the runtime-residency hypothesis for those workloads. It is not evidence that 16K or Q4/Q6 will improve by the same ratio. Each remaining cell still needs its own paired hash and throughput campaign.

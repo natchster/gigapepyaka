@@ -1653,7 +1653,7 @@ The earlier matched cold campaign at `29268cb` used two fresh-process ABBA round
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
 | 4K decode | Opt-in graph + wired 48 GiB: **42.5 fixed64 tok/s**, 6.78 s TTFT | 41.6 fixed64 / 41.5 over 256 outputs, applerum | Opt-in decode and TTFT lead |
-| 8K decode | Default 18.5 fixed64; opt-in graph 32.1 | 40.8 fixed64, applerum | Exact 8K output matches; decode remains behind |
+| 8K decode | Opt-in graph + wired 48 GiB: **41.3 fixed64 tok/s**, 14.91 s TTFT | 40.8 fixed64 / 16.84 s TTFT, applerum | Exact 8K output matches; decode and TTFT lead |
 
 ## Architecture-normalized interpretation
 
@@ -2068,6 +2068,12 @@ A separate combination screen on the promoted warm-128 path measures control/res
 The existing opt-in applerum graph was compared with and without `GIGA_WIRED_LIMIT_GIB=48`, retaining `GIGA_MLA_KV_B=bf16`, 1024-token prefill chunks, and speculation off. Seed-0 control/wired decode means are 36.8/42.6 and 36.5/42.4 tok/s; TTFT means are 7.22/6.51 and 7.50/7.04 s. Seed 1 gives 37.0/42.6 and 36.3/42.4 tok/s, with TTFT 7.11/6.51 and 8.05/6.55 s. Every warmup and measured sample retains the corresponding exact Q8 hash. Wired runs have tight decode ranges of 42.3–42.6 tok/s across both seeds, while the controls retain slower and occasionally bimodal samples.
 
 The published Q8 4K configuration now uses the opt-in graph plus wired 48 GiB. Pooling both seed-0 processes gives **42.5 decode tok/s / 6.78 s TTFT**, exceeding applerum's 41.6/9.80. This is a host-specific runtime configuration, not a new numerical mode or a claim about other prompt sizes. The setting remains explicit rather than globally enabled. Raw reports are `target/q8-4k-wired-84b480e/`.
+
+## 0.9.11 Q8 8K wired-memory promotion
+
+The qualified Q8 4K configuration was repeated at 8K without changing model arithmetic. Seed-0 control/wired results are 25.64/14.60 s TTFT and 30.7/41.6 decode tok/s in round 0, followed by 21.22/15.22 s and 32.4/41.0 tok/s in round 1. Seed 1 gives 36.88/14.66 s and 30.0/41.4 tok/s, then 29.94/15.17 s and 25.8/41.4 tok/s. Every warmup/sample retains the exact seed-specific hash, and wired decode remains within 41.0–41.6 tok/s.
+
+Pooling both seed-0 processes gives **14.91 s TTFT / 41.3 decode tok/s**, exceeding applerum's 16.84/40.8. This supersedes the historical clean 16.23 s row and its later unwired outliers. The same explicit graph/KV/wired settings are required; no global memory limit is enabled. Raw reports are `target/q8-8k-wired-5110f65/`.
 
 ## Numerical and measurement limitations
 
