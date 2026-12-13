@@ -2173,6 +2173,8 @@ At Q4 8K, seed-0 control/candidate decode is 54.5/54.9 and 54.4/54.9 tok/s; seed
 
 The separate T=1 post-convolution GDN prologue was tested before this promotion. It changed Q4/Q8 fixed64 hashes to `1b363a153ead28d014c9bd862e035bd909e6d26cd1dd87dca7c82ab0bfb7d42a` and `218b5776aba0e7019a9b26673f68f8898963f713121711221fd77b80a834b3a5`, respectively, and was reverted without a long benchmark. Raw reports are `target/gdn-decode-prologue/`.
 
+Shapeless compilation of MLA's FP32 sigmoid, attended multiplication, and BF16 cast also changes both fixed64 hashes, to `ecb53364ce3339b7890f99c3eac4b61a4594f735ae29fdbbd66d86cebdfa5a9f` for Q4 and `3ef77d6dd7547c0acacd4760a2c9b3483b27f56b14df9933fa0456b69f18c75f` for Q8. It is numerically rejected and reverted without long timing. Raw reports are `target/mla-compiled-output/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
