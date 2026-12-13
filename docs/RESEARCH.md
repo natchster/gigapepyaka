@@ -1061,3 +1061,10 @@ These results narrow the remaining work to decode arithmetic/attention schedulin
 Identical applerum Q4 8K execution on MLX 0.32.2 and 0.32.5 produces the same hash and approximately 54.8/54.7 tok/s, respectively. The current 0.32.5 reference is refreshed to 14.79 s TTFT and 54.7 decode tok/s. Backend selection therefore does not explain Gigapepyaka's narrow 54.3 tok/s decode gap, while its 13.90 s TTFT continues to lead.
 
 The remaining comparisons are Q4 8K decode and Q8 16K decode. Custom indexed and one-pass attention, speculation, command-buffer variants, and validation removal have all failed to close them. Q8 16K's stock gate/up fallback is also slower at 39.1 versus 39.3 tok/s, so the promoted fusion remains enabled. No further backend-only claim is supported.
+
+
+## 53. New decode audit and Q8 output-norm win
+
+An independent source audit found three previously untested decode cells. The first completed candidate, Metal GDN output norm after recurrent decode, is quantization-specific: Q4 regresses in both ABBA rounds, while Q8 wins both. Final Q8 defaults are 46.7 decode/44.1 round-trip tok/s with the golden hash, and `GIGA_GDN_OUTNORM_DECODE=off` is the exact fallback. Q4/Q6 remain unchanged.
+
+Q8 16K improves from 39.3 to 39.5 tok/s but remains behind applerum's current 40.2. Q4 8K is neutral at 54.3 versus 54.7. The remaining independent candidates are the exact T=1 post-convolution GDN prologue and sharing position-specific BF16 RoPE cosine/sine arrays across MLA layers. Both require separate exact-output and ABBA qualification; no composition is assumed from the output-norm result.

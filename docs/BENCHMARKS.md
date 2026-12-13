@@ -1611,7 +1611,7 @@ Qwen4 Q8 uses 12 shards totaling 59.88 GB. MLX-VLM 0.8.3 reaches about 60.7 GB a
 
 Splash warm prefill uses two warmups and five globally unique prompts per size, rejecting every cache hit. Warm TTFT means are 0.36/0.78/1.33/2.02 s and throughput means are 352.8/656.6/769.6/1011.9 tok/s. Cold values pool two fresh servers per size. Raw reports are `target/splash-q8-prefill-unique.json` and `target/comparison-cold/splash-*.json`.
 
-For the raw Russian fixed64 fixture, the refreshed matched campaign measures **45.0 applerum decode tok/s** and **41.6 round-trip output tok/s**, versus **46.4/43.8** for this version and 25.4/— for warm previous Python. MLX-VLM oQ4e measures **42.4 warm decode tok/s** and **39.6 warm round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its cold values are 38.7/20.7 tok/s. Splash Q8 measures **133.8 warm decode tok/s** and **116.3 warm round-trip output tok/s**, with 64 outputs and `finish_reason=length` in every sample and zero cached tokens. The HTTP harness records output text rather than token IDs, so it does not claim an output-ID hash comparison. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Current applerum reports remain in `target/full-gigachat-55a032d/`; current Gigapepyaka fixed64 defaults are under `target/promoted-gate-up-clean-default/`; earlier local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py`, `target/qwen_raw_bench.py`, and `target/splash_http_bench.py`. Splash fixed64 reports are `target/splash-q8-fixed64.json` and `target/comparison-cold/splash-fixed64-*.json`.
+For the raw Russian fixed64 fixture, the refreshed matched campaign measures **45.0 applerum decode tok/s** and **41.6 round-trip output tok/s**, versus **46.7/44.1** for this version and 25.4/— for warm previous Python. MLX-VLM oQ4e measures **42.4 warm decode tok/s** and **39.6 warm round-trip output tok/s** on the same explicit 19-ID/64-output fixture; its cold values are 38.7/20.7 tok/s. Splash Q8 measures **133.8 warm decode tok/s** and **116.3 warm round-trip output tok/s**, with 64 outputs and `finish_reason=length` in every sample and zero cached tokens. The HTTP harness records output text rather than token IDs, so it does not claim an output-ID hash comparison. Applerum's first seven IDs match `[9375,10383,2356,3712,783,21900,16]`, but its full fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, so full-sequence equivalence is not claimed. Current applerum reports remain in `target/full-gigachat-55a032d/`; current Gigapepyaka fixed64 defaults are under `target/promoted-gate-up-clean-default/`; earlier local reports are `target/applerum-prefill*.json`, `target/applerum-fixed64*.json`, and `target/qwen4-prefill.json` and `target/qwen4-fixed64-raw19.json`; the ignored harnesses are `target/applerum_raw_bench.py`, `target/qwen_raw_bench.py`, and `target/splash_http_bench.py`. Splash fixed64 reports are `target/splash-q8-fixed64.json` and `target/comparison-cold/splash-fixed64-*.json`.
 
 ### Cross-runtime TTFT and cold prefill
 
@@ -1649,7 +1649,7 @@ The earlier matched cold campaign at `29268cb` used two fresh-process ABBA round
 |---|---:|---:|---|
 | 1K prefill | 704.2 tok/s | 769.6 tok/s, Splash Q8 | 91.5% raw; 92.7% compute-normalized |
 | 1K TTFT | 1.45 s | 1.33 s, Splash Q8 HTTP | Raw parity not reached |
-| Ordinary decode, speculation off | 46.4 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 9.4% above ordinary Qwen4; above applerum's 45.0 |
+| Ordinary decode, speculation off | 46.7 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 10.1% above ordinary Qwen4; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
 | 4K decode | Opt-in graph + wired 48 GiB: **42.5 fixed64 tok/s**, 6.78 s TTFT | 41.6 fixed64 / 41.5 over 256 outputs, applerum | Opt-in decode and TTFT lead |
@@ -2156,6 +2156,14 @@ Identical applerum Q4 8K runs with MLX 0.32.2/0.32.5 preserve hash `aef2400c80e1
 Gigapepyaka's qualified **13.90 s** TTFT still leads, while **54.3 tok/s** decode remains narrowly behind. No source or runtime default changes. Raw reports are `target/q4-8k-backend-a7f2f61/`.
 
 A Q8 16K stock gate/up fallback (`GIGA_MOE_GATE_UP=off`) preserves the hash but reaches 39.1 tok/s versus the current 39.3 fused default. It remains off. Raw report: `target/q8-16k-gate-up-off.json`.
+
+## 0.9.20 Q8 decode output-norm promotion
+
+The audit's second new candidate reuses the existing bitwise Metal GDN output norm after recurrent decode, preserving the BF16 round trip and noncontiguous Z layout. Q4 regresses in both fixed64 ABBA rounds: control/candidate means are 63.0/62.6 and 62.9/62.8 tok/s, so Q4 stays stock. Q8 improves both rounds: 38.7/46.5 and 46.4/46.7 tok/s, with the first control's low outlier retained. Every hash matches.
+
+Two final unforced Q8 defaults pool to **46.7 decode / 44.1 round-trip tok/s**, with a 46.6–46.8 decode range and the golden hash. The path is automatic only for Q8; `GIGA_GDN_OUTNORM_DECODE=off` restores the exact fallback and `on` forces diagnostics on other quantizations. Raw reports are `target/gdn-decode-outnorm/`.
+
+At long context, Q4 8K is neutral at 54.3 tok/s and Q8 16K improves to **39.5 tok/s**, still behind applerum's current 40.2. The final Q8 16K TTFT pair averages 37.42 s despite no prefill change, so the established 35.72 s result remains the core TTFT row. Raw long reports use the same directory.
 
 ## Numerical and measurement limitations
 

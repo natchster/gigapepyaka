@@ -185,6 +185,30 @@ impl GatedDeltaNet {
     }
 
     fn decode_output(&self, out: &Array, z: &Array) -> Result<Array> {
+        static METAL_DECODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let metal_decode = METAL_DECODE
+            .get_or_init(
+                || match std::env::var("GIGA_GDN_OUTNORM_DECODE").as_deref() {
+                    Ok("on") => Some(true),
+                    Ok("off") => Some(false),
+                    _ => None,
+                },
+            )
+            .unwrap_or(self.weights.out_proj.bits() == 8);
+        if metal_decode {
+            let out = out
+                .as_dtype(Dtype::Bfloat16)?
+                .as_dtype(Dtype::Float32)?
+                .reshape(&[1, self.shape.num_value_heads, self.shape.head_dim])?;
+            let z = z.reshape(&[
+                1,
+                self.shape.num_key_heads,
+                self.shape.head_dim * self.shape.head_repeat(),
+            ])?;
+            let gated = metal_gated_output_norm(&out, &z, &self.weights.norm_weight, &self.shape)?
+                .reshape(&[-1])?;
+            return self.weights.out_proj.forward(&gated);
+        }
         let out = out.as_dtype(Dtype::Bfloat16)?.as_dtype(Dtype::Float32)?;
         let norm_weight = self.weights.norm_weight.as_dtype(Dtype::Float32)?;
         let out = fast::rms_norm(&out, Some(&norm_weight), RMS_EPSILON)?;
