@@ -994,11 +994,11 @@ The wired-48 benefit transfers to 8K. Two rounds on each seed preserve exact out
 The consistency across 4K and 8K strengthens the runtime-residency hypothesis for those workloads. It is not evidence that 16K or Q4/Q6 will improve by the same ratio. Each remaining cell still needs its own paired hash and throughput campaign.
 
 
-## 44. Indexed-attention binding blocker
+## 44. Indexed-attention root cause and performance rejection
 
-[MLX-LM's pinned indexed-attention implementation](https://github.com/ml-explore/mlx-lm/blob/ba37bdb78c9990b248a22a3b9994eb30722ace08/mlx_lm/kernels/sparse_attention.py) remains the strongest gather-free absorbed-decode reference. Its Python wrapper works on the local real-width fixture using the M-series simdgroup variant. The Rust `mlx-rs` custom-kernel adaptation compiles but writes only head 0, including one-head and flattened-grid diagnostics. It was removed without timing.
+[MLX-LM's pinned indexed-attention implementation](https://github.com/ml-explore/mlx-lm/blob/ba37bdb78c9990b248a22a3b9994eb30722ace08/mlx_lm/kernels/sparse_attention.py) was initially misbound because the absorbed query arrived as `[32, 512]` while the kernel expected `[32, 1, 512]`. Its `q_shape[1]` query length therefore became 512 instead of 1, causing invalid addressing. Explicit singleton-axis reshapes resolve the real-width stock-SDPA comparison and preserve real Q4/Q8 hashes.
 
-A follow-up minimal reproducer passes plain grid dispatch and a corrected all-head store-only body, so launch geometry and final addressing are not sufficient explanations. The full attention computation still produces only head 0. A temporary native threadgroup-dispatch experiment was restored after it did not resolve the failure. Future work should bisect QK, online-softmax, and PV within the valid store harness before attempting another full port. This is a correctness issue, not evidence that indexed attention is slow. Wired Q8 4K/8K results are independent and remain promoted.
+The corrected implementation is nevertheless slower on the M4 Pro: 37.0 versus 39.3 tok/s at Q8 16K and 50.4 versus 54.3–54.4 tok/s at Q4 8K. It was removed after measurement, not left as a diagnostic. Indexed attention is not the remedy for the two remaining gaps; a future attempt would need a materially different M4-specific online-softmax/PV schedule. Wired Q8 4K/8K results are independent and remain promoted.
 
 
 ## 45. Wired memory closes Q6 cold 2K; Q4 refresh is separate

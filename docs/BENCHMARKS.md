@@ -2077,7 +2077,9 @@ Pooling both seed-0 processes gives **14.91 s TTFT / 41.3 decode tok/s**, exceed
 
 ## 0.9.11 indexed-attention prototype status
 
-MLX-LM's `simdgroup_matrix` indexed-attention source at `ba37bdb78c9990b248a22a3b9994eb30722ace08` was adapted for absorbed Q8 decode without gathering latent/RoPE histories. The upstream Python wrapper produces every head on a real-width 32×512 fixture. The Rust custom-kernel binding compiles but writes only head 0 in the full computation. A follow-up minimal reproducer passes plain dispatch and a corrected all-head store-only body, so launch/addressing alone is not the cause. A temporary native threadgroup-dispatch experiment was also restored. No model benchmark or performance claim is made, and the incomplete port was removed. Raw diagnostic logs are `target/indexed-mla/`.
+MLX-LM's `simdgroup_matrix` indexed-attention source at `ba37bdb78c9990b248a22a3b9994eb30722ace08` was adapted for absorbed decode without gathering latent/RoPE histories. The initial failure was root-caused to missing singleton query axes: the kernel received `[32, 512]` and interpreted `q_shape[1]=512` as its query length. Explicit `[32, 1, 512]`/`[32, 1, 64]` reshapes fix the real-width comparison and preserve real Q4/Q8 hashes.
+
+Correctness did not translate into speed. Indexed Q8 16K reaches **37.0 tok/s**, below the current 39.3; Q4 8K reaches **50.4 tok/s**, below its current 54.3–54.4. Both were rejected and the port was removed. Raw diagnostics and real reports are `target/indexed-mla/` and `target/indexed-mla-real-15da64d/`.
 
 ## 0.9.12 cold-2K wired Q6 and fresh Q4 defaults
 
