@@ -1082,3 +1082,10 @@ The other audit candidate, an exact T=1 post-convolution GDN prologue, changed b
 A 2048-token prefill chunk preserves Q8 16K hashes and pools seed-0 TTFT to 34.94 s, ahead of applerum's current 37.02 s. Its decode is slower, so the 1024-chunk 39.5 tok/s result remains the decode row. Chunk 512 changes the output hash and is rejected. This is a benchmark configuration choice, not a new code default.
 
 The sole remaining performance gap is Q8 16K decode at 39.5 versus 40.2 tok/s. No universal completion is claimed while that cell remains behind.
+
+
+## 56. Post-prefill cleanup improves but does not close Q8 16K decode
+
+Clearing MLX's cache after each prefill improves both Q8 16K decode pairs to 40.1/40.0 tok/s from 39.7 controls, with exact hashes and cache memory falling from 14.67 to 3.57 GiB. The current row is 40.0 tok/s versus applerum's 40.2, so the goal remains open. `GIGA_CLEAR_AFTER_PREFILL=on` is explicit rather than a global default.
+
+Once-only cleanup is slower, while adding 2048-token chunks or command-buffer 80 does not exceed 40.0 tok/s. TTFT remains on its separate 34.94 s 2048-chunk configuration. The remaining work is a narrow decode gap after cache cleanup, not an unresolved large allocator effect.

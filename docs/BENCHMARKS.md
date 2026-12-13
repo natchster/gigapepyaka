@@ -2179,6 +2179,12 @@ Shapeless compilation of MLA's FP32 sigmoid, attended multiplication, and BF16 c
 
 Using 2048-token prefill chunks with the existing wired graph preserves the Q8 16K seed-0 hash. Two runs measure 34.32 and 35.55 s TTFT, pooling to **34.94 s** and exceeding applerum's current 37.02 s. Seed 1 reaches 34.75/33.89 s with its own stable hash. Decode under this chunking is 38.3/39.1 tok/s on seed 0, so the faster 1024-chunk **39.5 tok/s** result remains the decode row. Chunk 512 changes output to `3d14c1dfe0fc26fadddeebd4ee90f5c01d99178113d7699e5c6a6f8f06f4ffb7` and is rejected. No chunk-size default changes in code. Raw reports are `target/q8-16k-chunk2048.json` and `target/q8-16k-chunk2048-qualify/`.
 
+## 0.9.23 Q8 16K post-prefill cleanup
+
+Opt-in `GIGA_CLEAR_AFTER_PREFILL=on` clears MLX's cache after every prefill without changing model arithmetic. Seed-0 control/candidate TTFT/decode is 35.72 s/39.7 tok/s versus 37.31 s/40.1 tok/s in round 0, then 35.81/39.7 versus 35.38/40.0 in round 1. Both decode pairs improve and hashes match; cache memory falls from 14.67 to 3.57 GiB. The current decode row is **40.0 tok/s**, still narrowly behind applerum's current 40.2. TTFT is mixed, so the established 34.94 s 2048-chunk configuration remains separate. Raw reports are `target/q8-16k-clear-cache-abba/`.
+
+Once-only cleanup is slower at 39.6/39.9 tok/s and was removed. Clear-plus-2048 reaches 40.0 tok/s, and adding command-buffer 80 reaches 40.0 as well; neither closes the gap. Raw reports are `target/q8-16k-clear-cache-once.json`, `target/q8-16k-clear-cache-2048.json`, and `target/q8-16k-clear-cache-2048-ops80.json`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

@@ -112,6 +112,10 @@ impl GigaChat4 {
                     draft_state.as_mut(),
                 )?
             };
+        let clear_cache = std::env::var("GIGA_CLEAR_AFTER_PREFILL").as_deref() == Ok("on");
+        if clear_cache {
+            mlx_rs::memory::clear_cache()?;
+        }
         let mut candidate = greedy_candidate(&logits, false)?;
         let pipeline = speculation == SpeculationMode::Off
             && pipelined_prefill_decode_enabled(warm_prefill)

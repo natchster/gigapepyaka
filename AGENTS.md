@@ -24,7 +24,7 @@ Do not edit or depend on generated files under `old/`; they are ignored historic
 - `src/moe/router.rs`: router scoring/selection/normalization, routing telemetry, compiled routing, fused M=1 route weights, and a default Q6 lazy FP32-weight cast cache.
 - `src/moe/metal.rs`: MoE Metal shader sources only; operand layouts, launch geometry, and expert dispatch remain in `src/moe.rs`.
 - `src/engine.rs`: full 32-layer model/runtime state, default joint all-weight evaluation followed by MLX cache cleanup with grouped/eager/off fallbacks, independent state, default shared per-position MLA RoPE arrays in ordinary decode, bounded exact hybrid prefix snapshots, single/packed prefill, cold-only ordinary prefill→decode pipelining, opt-in one-layer-ahead cold prefill, and opt-in per-phase prefill/two-step decode profiling with optional warmup skipping. Tests are in `src/engine/tests.rs`.
-- `src/engine/generate.rs`: single-request ordinary, NextN, and DFlash generation entry points and greedy decode orchestration.
+- `src/engine/generate.rs`: single-request ordinary, NextN, and DFlash generation entry points, greedy decode orchestration, and opt-in post-prefill MLX cache cleanup.
 - `src/engine/weights.rs`: strict local tensor-to-layer construction, including GDN/MLA/MoE mappings and NextN weights.
 - `src/batch.rs`: bounded ordinary-greedy cohort sessions, stable request IDs, cancellation/EOS/limit removal, exact-output tests, and per-request timing.
 - `src/bench.rs`: repeated single-request local round trips, per-prompt output hashes, local JSON reports, and opt-in per-generation macOS resource counters; public local/HTTP entry points dispatch to focused modules.
