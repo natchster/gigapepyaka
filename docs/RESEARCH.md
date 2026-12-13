@@ -1137,3 +1137,17 @@ The first ninth-slot implementation appended shared weights to the grouped route
 The replacement adds separate shared Q8 weights/scales/biases to a distinct Metal kernel and writes a separate shared-hidden output. Routed arithmetic, byte strides, clipped SwiGLU, both down projections, FP32 routed reduction, and final addition remain unchanged. A real-shape test compares every routed and shared output bitwise against stock execution. Active memory is unchanged.
 
 Two fixed64 ABBA rounds improve every decode and round-trip pair. Control/candidate decode means are 46.4/46.8 and 46.7/46.9 tok/s, pooling to **46.8 versus 46.6**; round trip pools to **44.2 versus 44.0** output tok/s with the golden hash. At Q8 16K the same candidate instead regresses both pairs: 42.0/42.0 versus 42.4/42.4 tok/s. It remains an explicit `GIGA_MOE_SHARED_SLOT=on` option for the short row and is off for long context. Raw reports are `target/moe-shared-direct-abba/` and `target/q8-16k-shared-direct/`; the rejected memory sample is `target/shared-slot.sample`.
+
+
+## 63. Final absorbed-graph audit improves every long-context decode row
+
+Two fresh processes per workload recheck the logical-history implementation on every documented absorbed model path. Q8 uses fused prework and two-simdgroup recurrence; Q4/Q6 retain their existing qualified configurations without those Q8-specific options. Direct shared-slot fusion is off for every long-context row.
+
+| Workload | TTFT, two-run mean | Decode, two-run mean | Applerum decode |
+|---|---:|---:|---:|
+| Q8 4K | 6.63 s | **43.7 tok/s** | 41.6 tok/s |
+| Q8 8K | 14.80 s | **43.3 tok/s** | 40.8 tok/s |
+| Q4 16K | 36.07 s | **54.5 tok/s** | 44.3 tok/s |
+| Q6 16K | 36.93 s | **49.0 tok/s** | 43.0 tok/s |
+
+Every measured hash remains its established seed-0 value. The Q8 4K/8K and Q4/Q6 16K outputs are stable across both fresh processes, and every displayed TTFT/decode comparison leads applerum. These pooled refreshes replace the older current rows rather than selecting a best-of sample. Q8 16K remains separately qualified at 34.94 s TTFT and 42.6 decode tok/s under its metric-specific configurations. Raw reports are `target/final-absorbed-audit/`.

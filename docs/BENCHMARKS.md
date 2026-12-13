@@ -1649,11 +1649,11 @@ The earlier matched cold campaign at `29268cb` used two fresh-process ABBA round
 |---|---:|---:|---|
 | 1K prefill | 704.2 tok/s | 769.6 tok/s, Splash Q8 | 91.5% raw; 92.7% compute-normalized |
 | 1K TTFT | 1.45 s | 1.33 s, Splash Q8 HTTP | Raw parity not reached |
-| Ordinary decode, speculation off | 46.7 tok/s | 42.4 tok/s, MLX-VLM oQ4e | 10.1% above ordinary Qwen4; above applerum's 45.0 |
+| Ordinary decode, speculation off | 46.8 tok/s with direct shared slot | 42.4 tok/s, MLX-VLM oQ4e | 10.4% above ordinary Qwen4; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
-| 4K decode | Opt-in graph + wired 48 GiB: **42.5 fixed64 tok/s**, 6.78 s TTFT | 41.6 fixed64 / 41.5 over 256 outputs, applerum | Opt-in decode and TTFT lead |
-| 8K decode | Opt-in graph + wired 48 GiB: **41.3 fixed64 tok/s**, 14.91 s TTFT | 40.8 fixed64 / 16.84 s TTFT, applerum | Exact 8K output matches; decode and TTFT lead |
+| 4K decode | Opt-in graph + wired 48 GiB: **43.7 fixed64 tok/s**, 6.63 s TTFT | 41.6 fixed64 / 41.5 over 256 outputs, applerum | Opt-in decode and TTFT lead |
+| 8K decode | Opt-in graph + wired 48 GiB: **43.3 fixed64 tok/s**, 14.80 s TTFT | 40.8 fixed64 / 16.84 s TTFT, applerum | Exact 8K output matches; decode and TTFT lead |
 
 ## Architecture-normalized interpretation
 
@@ -2226,6 +2226,21 @@ A grouped ninth-slot implementation was rejected before timing: appending the sh
 Two fixed64 ABBA rounds give control/candidate decode means of 46.4/46.8 and 46.7/46.9 tok/s, with every round-trip pair also improving. Pooled candidate performance is **46.8 decode / 44.2 round-trip output tok/s**, versus 46.6/44.0 for controls, with the golden hash. This updates the short Q8 core row using explicit `GIGA_MOE_SHARED_SLOT=on`.
 
 At Q8 16K, candidate decode is 42.0/42.0 tok/s versus 42.4/42.4 controls, so the option stays off for the long-context row, which remains **42.6 tok/s**. Raw reports are `target/moe-shared-direct-abba/` and `target/q8-16k-shared-direct/`; `target/shared-slot.sample` records the rejected copy-based stall.
+
+## 0.9.28 final absorbed-graph comparison audit
+
+Two fresh processes per workload verify every absorbed path after logical latent/RoPE updates. Q8 includes its qualified prework/recurrent configuration; Q4/Q6 do not inherit those Q8-specific diagnostics. Direct shared-slot fusion remains off for all long-context runs.
+
+| Workload | Decode run 0 / run 1 | Pooled TTFT | Pooled decode | Applerum TTFT / decode |
+|---|---:|---:|---:|---:|
+| Q8 4K | 43.5 / 43.8 tok/s | **6.63 s** | **43.7 tok/s** | 9.80 s / 41.6 tok/s |
+| Q8 8K | 43.3 / 43.3 tok/s | **14.80 s** | **43.3 tok/s** | 16.84 s / 40.8 tok/s |
+| Q4 16K | 54.4 / 54.6 tok/s | **36.07 s** | **54.5 tok/s** | 37.84 s / 44.3 tok/s |
+| Q6 16K | 49.0 / 49.0 tok/s | **36.93 s** | **49.0 tok/s** | 39.90 s / 43.0 tok/s |
+
+All hashes remain the established seed-0 values, including Q8 4K `bd2188ed25a4de0e3a4bb69854ed6dcfe0dcde74d969436ee79f3ded534697f9`, Q8 8K `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce`, Q4 16K `f39e26eebd4922cfbf1c4d121231159b1e4a283b3a96abdbcefbb5de67d89f64`, and Q6 16K `f43d1396642cb389452bfa23c4db33dce13b81c334bdba770bd609bb079772bb`. Peaks are 40.46/41.28 GiB for Q8 4K/8K and 25.82/34.63 GiB for Q4/Q6 16K. Raw reports are `target/final-absorbed-audit/`.
+
+Every documented applerum performance comparison now leads under its explicitly documented configuration. The Q8 16K rows remain **34.94 s TTFT** and **42.6 decode tok/s** under their separate chunk configurations.
 
 ## Numerical and measurement limitations
 
