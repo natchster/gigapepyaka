@@ -1006,3 +1006,10 @@ A future attempt should use a native primitive with explicit threadgroup dispatc
 Wired 48 GiB improves cold single-chunk Q6 2K from 653.2/658.1 to 692.2/693.6 tok/s on seed 0, with equivalent seed-1 wins and exact hashes. The published 692.9 tok/s / 2.96 s row beats applerum's 673.5/3.04. This extends the residency benefit beyond long-context decode to lower-bit cold prefill.
 
 Q4 must not inherit that configuration: its wired means regress slightly in both seed-0 rounds. Instead, two current unforced seed-0 controls pool to 746.9 tok/s / 2.74 s and replace the older conservative 730.5/2.80 core row. This is a fresh-default benchmark refresh, not a code optimization or a wired-memory claim. All current cold-2K comparisons now lead, while Q6 warm 128/512 and long-context cells outside qualified Q8 4K/8K remain open.
+
+
+## 46. Q6 16K stability resolved by the qualified wired graph
+
+Two fresh Q6 16K processes per seed now produce tight TTFT/decode distributions with exact hashes. Pooled seed-0 performance is 36.71 s and 45.5 tok/s versus applerum's current 39.90 s and 43.0 tok/s. This closes both Q6 16K comparisons and removes the earlier 52.60 s/26.0 recheck as the current result.
+
+No new kernel is involved. The result uses the existing opt-in applerum graph, BF16 split KV, 1024-token chunks, speculation off, and wired 48 GiB. Earlier long-context tails should not be attributed permanently to DSA arithmetic without repeating the workload under this qualified runtime configuration. Q4/Q8 16K still require their own current measurements.

@@ -2085,6 +2085,12 @@ Cold single-chunk Q6 2K benefits materially from `GIGA_WIRED_LIMIT_GIB=48`. Seed
 
 The same setting does not improve Q4. Seed-0 control/wired means are 746.3/745.5 and 747.5/746.0 tok/s, with TTFT 2.74/2.75 s in both rounds. Fresh unforced Q4 defaults nevertheless exceed applerum's established 734.8 tok/s and 2.79 s: the two seed-0 controls pool to **746.9 tok/s / 2.74 s**, and seed-1 controls also lead at 742.4/2.76. The core Q4 row is refreshed to the current unforced seed-0 default; no wired Q4 configuration is promoted. Raw reports are `target/q4-cold2k-wired-49b11b8/`.
 
+## 0.9.13 stable Q6 16K promotion
+
+The opt-in Q6 16K graph with `GIGA_WIRED_LIMIT_GIB=48` and BF16 split KV was rerun under quiet host conditions. Seed 0 reaches 36.89 s TTFT/45.8 decode tok/s and 36.53 s/45.2 tok/s in two fresh processes. Seed 1 reaches 36.54/45.9 and 36.19/45.8. Seed-0 output retains applerum-matching hash `f43d1396642cb389452bfa23c4db33dce13b81c334bdba770bd609bb079772bb`; seed 1 is also stable at `17881d94da6d41866e0036cc5c388af0dd2be3118b6adb2213cb3f03ca999973`. Peak memory is 34.37 GiB.
+
+Pooling seed 0 gives **36.71 s TTFT / 45.5 decode tok/s**, exceeding applerum's current 39.90/43.0. This supersedes both the historical 36.99 s TTFT-only result and the later 52.60 s/26.0 tok/s recheck. The qualified graph, BF16 split, 1024-token chunks, speculation off, and wired limit are all required for reproduction. Raw reports are `target/q6-16k-wired-4faeba0/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
