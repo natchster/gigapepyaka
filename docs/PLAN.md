@@ -130,6 +130,25 @@ Qualify ordinary, non-speculative decode before speculative modes.
 | Warm-run variability | Current 128/512/1K/2K ranges 0.37–0.41/0.93–1.00/1.73–2.03/2.64–2.85 s; CV is 2.1%/2.1%/4.5%/2.6%; earlier fresh 1K/2K CV was 30.3%/36.2% | — | <=5% CV in two clean rounds |
 | Correctness | Local self-agreement | — | Official per-op oracle and greedy agreement |
 
+### Utilization targets for the current campaign
+
+The target proxies and their limitations are defined in `docs/RESEARCH.md` section 64. The 60% target applies to steady-state warm prefill and decode, not cold TTFT containing one-time model/JIT/residency work. Warm prefill uses the derived 8.08 TFLOP/s roof; decode uses 273 GB/s and active-weight bytes. The 2K stretch target is 80%, not a claim that every model or shape can sustain it.
+
+| Workload | Current utilization | Throughput needed for target |
+|---|---:|---:|
+| Q8 warm 128 | 37.8% | 720.3 tok/s for 60% (+58.6%) |
+| Q8 warm 512 | 58.4% | 720.3 tok/s for 60% (+2.7%) |
+| Q8 warm 1K | 58.7% | 720.3 tok/s for 60% (+2.3%) |
+| Q8 warm 2K | 62.9% | 960.4 tok/s for 80% (+27.2%) |
+| Q4 fixed64 / 16K | 44.9% / 38.5% | 84.9 tok/s for 60% (+33.7% / +55.7%) |
+| Q6 fixed64 / 16K | 56.1% / 49.9% | 58.9 tok/s for 60% (+6.9% / +20.2%) |
+| Q8 4K / 8K / 16K decode | 58.3% / 57.7% / 56.8% | 45.0 tok/s for 60% |
+| Q4 warm 128 | 47.4% | 720.3 tok/s for 60% (+26.5%) |
+| Q6 warm 128 | 37.8% | 720.3 tok/s for 60% (+58.8%) |
+| Q6 warm 512 / 1K | 57.6% / 57.9% | 720.3 tok/s for 60% (+4.2% / +3.6%) |
+
+Prioritize the lowest current cells first, but do not infer that equal percentages imply equal attainable ceilings. Quantization, attention history, expert occupancy, and one-time cold work change the actual hardware path. Every timing uses `tools/quiet_run.py`, with its external-load report and retries preserved.
+
 The Qwen4 references are controlled local measurements, but quantization, engine, HTTP, and speculative-mode differences remain explicit. Any refreshed comparison must use identical token IDs, output lengths, warmups, cache state, and synchronization. Do not download models automatically.
 
 Raw Splash parity remains a stretch goal, not an architecture-adjusted requirement. The size-aware analysis in `docs/RESEARCH.md` derives an ordinary-decode scenario of **34.0 tok/s** from measured oQ4e bytes and a 1K prefill planning band of **about 720–760 tok/s**, with **1.35–1.42 s TTFT**, using active weight bytes, FLOPs, and expert-padding assumptions. These are normalization scenarios, not measured replacements for the local references. Splash DFlash2 decode is excluded from ordinary bandwidth normalization.

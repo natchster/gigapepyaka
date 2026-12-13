@@ -2242,6 +2242,10 @@ All hashes remain the established seed-0 values, including Q8 4K `bd2188ed25a4de
 
 Every documented applerum performance comparison now leads under its explicitly documented configuration. The Q8 16K rows remain **34.94 s TTFT** and **42.6 decode tok/s** under their separate chunk configurations.
 
+## Utilization-campaign contention protocol
+
+All new performance runs use `python3 tools/quiet_run.py --report PATH --log-prefix PREFIX -- COMMAND`. The wrapper waits for three consecutive external-CPU samples at or below 10% of total CPU capacity, then records external/process CPU and one-minute load per second. A completed run is retried when mean external CPU exceeds 10% or two consecutive samples exceed 20%; two retries are allowed by default. Slow processes are not killed for being slow. One campaign runs at a time, and unrelated workloads are never stopped. The report identifies whether an attempt was accepted and retains every sample. `tools/quiet_run.py` smoke execution succeeds on this host. This contention policy supplements rather than replaces exact hashes, fresh-process ABBA, and outlier-inclusive means.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

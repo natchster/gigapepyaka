@@ -219,6 +219,17 @@ Use exactly one prompt form. The model loads once. `--speculation off|nextn|dfla
 
 Decode uses `N-1` intervals when prefill supplies the first token; round-trip TPS uses all emitted tokens. One-token prefill benchmarks do not measure decode throughput.
 
+Use the quiet-run wrapper for performance campaigns, including external applerum commands:
+
+```bash
+python3 tools/quiet_run.py \
+  --report target/quiet-report.json \
+  --log-prefix target/quiet-run \
+  -- target/release/giga bench [arguments]
+```
+
+It waits for three consecutive samples with external CPU usage at or below 10% of total CPU capacity before starting. During the run it records external CPU, process CPU, and one-minute load once per second. A completed run is retried when mean external CPU exceeds 10% or two consecutive samples exceed 20%; the default is two retries, and the process is never killed merely because it is slow. Logs are retained per attempt, and the JSON report identifies the accepted attempt. Adjust thresholds explicitly for local conditions. Run only one performance campaign at a time; the wrapper measures contention but cannot reserve the GPU or memory system.
+
 For two or four independent local requests, add `--parallel 2` or `--parallel 4` with `--prompt-tokens N`:
 
 ```bash
