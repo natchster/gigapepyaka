@@ -2097,6 +2097,12 @@ Q4 16K was rerun with the same opt-in graph, BF16 split KV, 1024-token chunks, s
 
 Pooled seed-0 performance is **34.64 s TTFT / 51.0 decode tok/s**, exceeding applerum's 37.84/44.3. This supersedes the previous 42.75 s TTFT and 49.9 decode tok/s row and closes both Q4 16K comparisons. Raw reports are `target/q4-16k-wired-73b5db7/`.
 
+## 0.9.15 stable Q8 16K refresh and remaining decode gap
+
+Q8 16K with the opt-in graph, BF16 split KV, wired 48 GiB, and 1024-token chunks reaches 35.82 s TTFT/39.1 decode tok/s and 35.63 s/39.4 tok/s on seed 0. Seed 1 reaches 36.02/38.6 and 35.88/39.2. Seed hashes remain `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1` and `a71117dfb8306e94dd0ee9fd5c7392d61e0a0cff6dc1a3c244247822c94b6c3a`. Peak memory is 43.06 GiB.
+
+Pooled seed-0 performance is **35.72 s TTFT / 39.3 decode tok/s**. TTFT exceeds applerum's 37.92 s; decode remains narrowly behind 39.9 tok/s. This supersedes the historical 40.67 s/18.5 tok/s row. A wired weighted-sum DSA screen retains the hash but regresses to 37.23 s/38.9 tok/s and is reverted. Raw reports are `target/q8-16k-wired-e7e0318/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

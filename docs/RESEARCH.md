@@ -1020,3 +1020,10 @@ No new kernel is involved. The result uses the existing opt-in applerum graph, B
 The stable wired-48 campaign also closes Q4 16K. Two runs per seed preserve exact hashes; pooled seed-0 TTFT/decode is 34.64 s and 51.0 tok/s versus applerum's 37.84 s and 44.3 tok/s. Peak memory is 25.57 GiB. This supersedes the old 42.75 s TTFT gap and 49.9 tok/s decode result.
 
 The qualified runtime configuration, not a new lower-bit kernel, explains the current win. Q4/Q6 16K now both lead, while Q8 16K remains open. Its 40.67 s/18.5 tok/s historical wired row should not be generalized from these lower-bit results.
+
+
+## 48. Q8 16K TTFT leads; decode is the last long-context gap
+
+Quiet wired-48 Q8 16K runs produce 35.72 s TTFT and 39.3 decode tok/s on pooled seed 0, with stable exact hashes on both seeds. TTFT beats applerum's 37.92 s, but decode remains just behind 39.9. This replaces the historical 40.67 s/18.5 tok/s result.
+
+Retrying weighted-sum DSA under the now-stable wired configuration does not close the gap: 37.23 s and 38.9 tok/s, so the candidate stays rejected. The remaining long-context work is specifically Q8 16K decode; Q8 4K/8K and Q4/Q6 16K already lead under their documented configurations. Indexed attention remains a correctness-blocked future native primitive, not a measured remedy.
