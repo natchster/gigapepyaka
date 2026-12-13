@@ -1089,3 +1089,12 @@ The sole remaining performance gap is Q8 16K decode at 39.5 versus 40.2 tok/s. N
 Clearing MLX's cache after each prefill improves both Q8 16K decode pairs to 40.1/40.0 tok/s from 39.7 controls, with exact hashes and cache memory falling from 14.67 to 3.57 GiB. The current row is 40.0 tok/s versus applerum's 40.2, so the goal remains open. `GIGA_CLEAR_AFTER_PREFILL=on` is explicit rather than a global default.
 
 Once-only cleanup is slower, while adding 2048-token chunks or command-buffer 80 does not exceed 40.0 tok/s. TTFT remains on its separate 34.94 s 2048-chunk configuration. The remaining work is a narrow decode gap after cache cleanup, not an unresolved large allocator effect.
+
+
+## 57. Generation attribution and fused GDN prework close the last gap
+
+`GIGA_PROFILE_GENERATION=1` separates ordinary decode forward construction/submission from candidate readback without adding another synchronization point. On the measured Q8 16K sample, the last 63 forward phases have 24.66 ms median and 24.97 ms mean, while readback has 0.002 ms median and mean. The first forward is a retained 42.32 ms outlier. Thus candidate readback is not the bottleneck; forward execution/submission accounts for effectively all steady-state decode time. Raw logs are `target/q8-16k-generation-profile.log` and `target/q8-16k-layer-profile.log`.
+
+The synchronized two-step layer profile is attribution rather than an additive production budget. Excluding layer 0, whose timing also absorbs upstream work, per-layer medians are 0.86 ms for the other 23 GDN layers and 1.30 ms for the eight MLA layers. This new attribution justified rechecking the existing exact fused GDN prework under the now-stable wired/cache graph instead of reviving its contested short-context result unchanged.
+
+Two fresh-process ABBA rounds on each seed improve every Q8 16K decode pair. Seed-0 control/candidate rates are 39.9/40.5 and 39.9/40.4 tok/s; seed 1 is 39.9/40.5 and 40.0/40.5. Pooled seed-0 throughput is **40.4 tok/s**, exceeding applerum's current 40.2, with the established seed-specific hashes unchanged. The configuration explicitly adds `GIGA_GDN_PREWORK=on` to wired 48 GiB, the applerum graph, BF16 split KV, post-prefill cleanup, 1024-token chunks, and disabled speculation. The old short-context outliers still prevent a global default; this is a scoped opt-in promotion. The separate TTFT row remains 34.94 s with 2048-token chunks.

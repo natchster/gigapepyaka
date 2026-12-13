@@ -2185,6 +2185,19 @@ Opt-in `GIGA_CLEAR_AFTER_PREFILL=on` clears MLX's cache after every prefill with
 
 Once-only cleanup is slower at 39.6/39.9 tok/s and was removed. Clear-plus-2048 reaches 40.0 tok/s, and adding command-buffer 80 reaches 40.0 as well; neither closes the gap. Raw reports are `target/q8-16k-clear-cache-once.json`, `target/q8-16k-clear-cache-2048.json`, and `target/q8-16k-clear-cache-2048-ops80.json`.
 
+## 0.9.24 generation attribution and Q8 16K prework qualification
+
+The new `GIGA_PROFILE_GENERATION=1` diagnostic separates forward construction/submission from candidate readback. For the last 63 measured Q8 16K steps, forward time is **24.66 ms median / 24.97 ms mean**, with a 24.53–42.32 ms range; readback is **0.002 ms median and mean**. The maximum is the first-step outlier. A separate synchronized layer profile attributes 0.86 ms median to each noninitial GDN layer and 1.30 ms to each MLA layer; these synchronized values are not an additive production budget. Raw logs are `target/q8-16k-generation-profile.log` and `target/q8-16k-layer-profile.log`.
+
+That attribution motivated a fresh qualification of the existing exact `GIGA_GDN_PREWORK=on` under wired 48 GiB, the applerum graph, BF16 split KV, post-prefill cleanup, 1024-token chunks, and disabled speculation. Two fresh-process ABBA rounds on each seed improve every pair:
+
+| Seed | Round 0 control / prework | Round 1 control / prework | Pooled prework |
+|---|---:|---:|---:|
+| 0 | 39.9 / 40.5 tok/s | 39.9 / 40.4 tok/s | **40.4 tok/s** |
+| 1 | 39.9 / 40.5 tok/s | 40.0 / 40.5 tok/s | **40.5 tok/s** |
+
+Seed-0 TTFT control/candidate pairs are 37.52/36.40 and 35.49/35.42 s; seed 1 is 36.53/36.44 and 35.68/35.60 s. Every warmup and measured hash remains `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1` or `a71117dfb8306e94dd0ee9fd5c7392d61e0a0cff6dc1a3c244247822c94b6c3a`, respectively. The seed-0 row now exceeds applerum's current **40.2 tok/s**, closing the last documented performance gap. This does not promote prework globally: earlier short-context outlier campaigns remain applicable. The separate **34.94 s** TTFT row still uses 2048-token chunks. Raw reports are `target/q8-16k-prework-current/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
@@ -2257,6 +2270,28 @@ target/release/giga bench \
 ```
 
 For the matched NextN comparison, run the same command with `--speculation nextn`, then repeat in sequential ABBA order (`off`, `nextn`, `nextn`, `off`). For DFlash use `--speculation dflash` and ABBA order (`off`, `dflash`, `dflash`, `off`). For the eager decode fallback, prefix the benchmark with `GIGA_MOE_DECODE=eager`; leave it unset or use `router` for the default fused normalization. Use `GIGA_MOE_DECODE=packed` or `occupancy` for those unpromoted experiments, and use fresh ABBA processes for warm or cold comparisons. Use `--output PATH` outside the repository to retain raw telemetry and per-run hashes. `generate` accepts all three speculation modes; `serve` has no speculation option and remains off.
+
+Q8 16K decode configuration:
+
+```bash
+GIGA_WIRED_LIMIT_GIB=48 \
+GIGA_MLA_GRAPH=applerum \
+GIGA_MLA_KV_B=bf16 \
+GIGA_CLEAR_AFTER_PREFILL=on \
+GIGA_GDN_PREWORK=on \
+target/release/giga bench \
+  --model-dir "$MODEL" \
+  --prompt-tokens 16384 \
+  --prompt-seed 0 \
+  --max-tokens 64 \
+  --eos-token-id 4294967295 \
+  --prefill-chunk-size 1024 \
+  --speculation off \
+  --warmups 1 \
+  --samples 1
+```
+
+Repeat with seed 1 and interleave `GIGA_GDN_PREWORK=off` controls in two fresh-process ABBA rounds. Use 2048-token chunks without prework for the separate TTFT row. Add `GIGA_PROFILE_GENERATION=1` only for forward/readback attribution, not final timing.
 
 With a separately running server:
 

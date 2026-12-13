@@ -138,7 +138,10 @@ impl GigaChat4 {
             SpeculationMode::Off => {
                 let mut output_ids = Vec::with_capacity(max_tokens);
                 let mut stopped_on_eos = false;
+                let profile_generation =
+                    std::env::var("GIGA_PROFILE_GENERATION").as_deref() == Ok("1");
                 while output_ids.len() < max_tokens {
+                    let forward_start = Instant::now();
                     let following = if output_ids.len() + 1 >= max_tokens {
                         None
                     } else if let Some(following) = pipelined_following.take() {
@@ -149,7 +152,17 @@ impl GigaChat4 {
                         transforms::async_eval([&following.valid, &following.token])?;
                         Some(following)
                     };
+                    let forward_elapsed = forward_start.elapsed();
+                    let read_start = Instant::now();
                     let next = candidate.read()?;
+                    if profile_generation {
+                        eprintln!(
+                            "generation profile token={} forward_ms={:.3} read_ms={:.3}",
+                            output_ids.len(),
+                            forward_elapsed.as_secs_f64() * 1000.0,
+                            read_start.elapsed().as_secs_f64() * 1000.0,
+                        );
+                    }
                     if prefill_elapsed.is_none() {
                         prefill_elapsed = Some(prefill_start.elapsed());
                     }
