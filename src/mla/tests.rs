@@ -901,6 +901,38 @@ fn nonzero_token_decodes_match_cpu_reference_through_sparse_transition() {
 }
 
 #[test]
+fn batched_sparse_mask_matches_per_token_causal_prefixes_and_order() {
+    let history = 7_i32;
+    let index_keys = bf16_array(&pattern(history as usize * 4, 3, 1), &[history, 4]);
+    let query = bf16_array(&pattern(3 * 2 * 4, 5, 2), &[3, 2, 4]);
+    let weights = bf16_array(&pattern(3 * 2, 7, 1), &[3, 2]);
+    let (actual_mask, actual_last) =
+        batched_sparse_mask(&index_keys, &query, &weights, 2, 0, 3, 1, history, 2, 0.5).unwrap();
+    let mut expected_masks = Vec::new();
+    let mut expected_last = None;
+    for token in 0..3 {
+        let inclusive = 1 + 2 + token + 1;
+        let selected = sparse_indices_from_index_scaled(
+            &index_keys.try_index(0..inclusive).unwrap(),
+            &query.try_index(token).unwrap(),
+            &weights.try_index(token).unwrap(),
+            2,
+            0.5,
+        )
+        .unwrap();
+        let mask = ops::zeros_dtype(&[history], Dtype::Bool).unwrap();
+        expected_masks.push(mask.put_along_axis(&selected, array!(true), 0).unwrap());
+        expected_last = Some(selected);
+    }
+    let expected_mask = ops::stack(&expected_masks, 0).unwrap();
+    assert_eq!(values(&actual_mask), values(&expected_mask));
+    assert_eq!(
+        actual_last.to_vec_exact::<u32>().unwrap(),
+        expected_last.unwrap().to_vec_exact::<u32>().unwrap()
+    );
+}
+
+#[test]
 fn dsa_selection_preserves_argpartition_top_k_semantics() {
     let relevance = Array::from_slice(&[0.1_f32, 4.0, -2.0, 3.0, 5.0, 1.0], &[6]);
 

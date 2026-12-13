@@ -1027,3 +1027,12 @@ The qualified runtime configuration, not a new lower-bit kernel, explains the cu
 Quiet wired-48 Q8 16K runs produce 35.72 s TTFT and 39.3 decode tok/s on pooled seed 0, with stable exact hashes on both seeds. TTFT beats applerum's 37.92 s, but decode remains just behind 39.9. This replaces the historical 40.67 s/18.5 tok/s result.
 
 Retrying weighted-sum DSA under the now-stable wired configuration does not close the gap: 37.23 s and 38.9 tok/s, so the candidate stays rejected. The remaining long-context work is specifically Q8 16K decode; Q8 4K/8K and Q4/Q6 16K already lead under their documented configurations. Indexed attention remains a correctness-blocked future native primitive, not a measured remedy.
+
+
+## 49. Exact batched causal DSA top-K
+
+The successful blocked-prefill variant is deliberately narrower than the removed DSA prototypes. It keeps each token's BF16 QK, ReLU/cast, FP32 head reduction, scale, causal prefix, and index ordering; only the top-K launch and boolean mask construction are batched per existing 256-query block. Focused tests compare all mask bits and final ordered IDs, and real Q4/Q6/Q8 hashes match. This avoids attributing a speedup to changed score arithmetic.
+
+Under the stable wired graph, Q8 4K TTFT improves to 6.51 s, Q6 8K to 14.86 s with 48.5 decode tok/s, and Q4 4K to 6.16 s with 56.2 tok/s. Q6 4K TTFT is effectively tied but still 0.01 s behind at displayed precision; Q4 8K remains behind on TTFT and decode. Batched top-K is now the applerum-graph default with `GIGA_DSA_BATCH_TOPK=off` as the exact fallback.
+
+The matched Q4 campaign also fills the previous 4K/8K coverage hole. No universal long-context parity is inferred from those cells. Remaining work is Q8 16K decode, Q6 4K TTFT, Q4 8K TTFT/decode, and the narrow Q6 warm-128/512 prefill comparisons.

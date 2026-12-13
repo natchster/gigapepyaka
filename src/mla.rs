@@ -189,6 +189,16 @@ fn applerum_prefill_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("GIGA_MLA_GRAPH").as_deref() == Ok("applerum"))
 }
 
+fn batched_dsa_topk_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("GIGA_DSA_BATCH_TOPK").as_deref(),
+            Ok("off" | "legacy")
+        )
+    })
+}
+
 /// Per-layer, per-sequence history with logical lengths independent of capacity.
 
 #[derive(Debug, Clone)]
@@ -772,6 +782,25 @@ impl Mla {
                 for block_start in (0..sparse_tokens).step_by(256) {
                     let block_stop = (block_start + 256).min(sparse_tokens);
                     let (index_query, index_weights) = sparse_index.as_ref().unwrap();
+                    if batched_dsa_topk_enabled() {
+                        let (mask, last) = batched_sparse_mask(
+                            &index_keys,
+                            index_query,
+                            index_weights,
+                            dense_tokens,
+                            block_start,
+                            block_stop,
+                            position,
+                            history_len,
+                            self.config.index_topk,
+                            1.0 / (self.config.index_head_dim as f32).sqrt(),
+                        )?;
+                        let queries =
+                            q.try_index((dense_tokens + block_start)..(dense_tokens + block_stop))?;
+                        blocks.push(applerum_attention(&keys, &values, &queries, &mask, scale)?);
+                        last_selected = Some(last);
+                        continue;
+                    }
                     let mut masks = Vec::with_capacity((block_stop - block_start) as usize);
                     for sparse_token in block_start..block_stop {
                         let token = dense_tokens + sparse_token;
@@ -1049,6 +1078,18 @@ fn sparse_indices_from_index(
     sparse_indices_from_index_scaled(index_keys, index_query, index_weights, top_k, 1.0)
 }
 
+fn sparse_relevance_from_index_scaled(
+    index_keys: &Array,
+    index_query: &Array,
+    index_weights: &Array,
+    scale: f32,
+) -> Result<Array> {
+    let relevance = index_keys.matmul(index_query.t())?;
+    let relevance = ops::maximum(relevance, array!(0.0).as_dtype(Dtype::Bfloat16)?)?
+        .as_dtype(Dtype::Float32)?;
+    relevance.matmul(index_weights)?.multiply(array!(scale))
+}
+
 fn sparse_indices_from_index_scaled(
     index_keys: &Array,
     index_query: &Array,
@@ -1056,11 +1097,53 @@ fn sparse_indices_from_index_scaled(
     top_k: i32,
     scale: f32,
 ) -> Result<Array> {
-    let relevance = index_keys.matmul(index_query.t())?;
-    let relevance = ops::maximum(relevance, array!(0.0).as_dtype(Dtype::Bfloat16)?)?
-        .as_dtype(Dtype::Float32)?;
-    let relevance = relevance.matmul(index_weights)?.multiply(array!(scale))?;
+    let relevance =
+        sparse_relevance_from_index_scaled(index_keys, index_query, index_weights, scale)?;
     select_dsa_indices(&relevance, top_k)
+}
+
+fn batched_sparse_mask(
+    index_keys: &Array,
+    index_query: &Array,
+    index_weights: &Array,
+    dense_tokens: i32,
+    block_start: i32,
+    block_stop: i32,
+    position: i32,
+    history_len: i32,
+    top_k: i32,
+    score_scale: f32,
+) -> Result<(Array, Array)> {
+    let rows = block_stop - block_start;
+    let mut scores = Vec::with_capacity(rows as usize);
+    for sparse_token in block_start..block_stop {
+        let token = dense_tokens + sparse_token;
+        let inclusive_history = position + token + 1;
+        let prefix = index_keys.try_index(0..inclusive_history)?;
+        let score = sparse_relevance_from_index_scaled(
+            &prefix,
+            &index_query.try_index(sparse_token)?,
+            &index_weights.try_index(sparse_token)?,
+            score_scale,
+        )?;
+        let missing = history_len - inclusive_history;
+        let score = if missing > 0 {
+            let padding = ops::broadcast_to(array!(f32::NEG_INFINITY), &[missing])?;
+            ops::concatenate(&[&score, &padding], 0)?
+        } else {
+            score
+        };
+        scores.push(score);
+    }
+    let scores = ops::stack(&scores, 0)?;
+    let selected = ops::argpartition_axis(-scores, top_k - 1, 1)?.try_index((.., ..top_k))?;
+    let mask = ops::zeros_dtype(&[rows, history_len], Dtype::Bool)?.put_along_axis(
+        &selected,
+        array!(true),
+        1,
+    )?;
+    let last = selected.try_index(rows - 1)?.reshape(&[top_k])?;
+    Ok((mask, last))
 }
 
 /// Applies legacy YaRN RoPE. Interleaved inputs are reordered to split-half

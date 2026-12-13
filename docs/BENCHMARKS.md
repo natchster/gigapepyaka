@@ -1788,10 +1788,10 @@ Longer decode is also exercised at 4K with 256 output tokens. Gigapepyaka's warm
 
 | Model / workload | Legacy Gigapepyaka | Opt-in graph | Applerum |
 |---|---:|---:|---:|
-| Q6 4K TTFT / decode | 28.88 s / 26.4 tok/s | **7.22 s / 44.1 tok/s** | 6.53 s / 47.9 tok/s |
-| Q6 8K TTFT / decode | 87.75 s / 24.6 tok/s | **16.65 s / 42.4 tok/s** | 15.22 s / 47.0 tok/s |
-| Q8 4K TTFT / decode | 28.74 s / 22.9 tok/s | **7.31 s / 35.8 tok/s** | 9.80 s / 41.6 tok/s |
-| Q8 8K TTFT / decode | 110.27 s / 18.5 tok/s | **16.23 s / 32.1 tok/s** | 16.84 s / 40.8 tok/s |
+| Q6 4K TTFT / decode | 28.88 s / 26.4 tok/s | 6.54 s / **50.0 tok/s** | **6.53 s** / 47.9 tok/s |
+| Q6 8K TTFT / decode | 87.75 s / 24.6 tok/s | **14.86 s / 48.5 tok/s** | 15.22 s / 47.0 tok/s |
+| Q8 4K TTFT / decode | 28.74 s / 22.9 tok/s | **6.51 s / 42.5 tok/s** | 9.80 s / 41.6 tok/s |
+| Q8 8K TTFT / decode | 110.27 s / 18.5 tok/s | **14.91 s / 41.3 tok/s** | 16.84 s / 40.8 tok/s |
 
 Q8 retains the exact 4K hash `bd2188ed25a4de0e3a4bb69854ed6dcfe0dcde74d969436ee79f3ded534697f9` and 8K hash `aef2400c80e14294f7576faa083e48627c2714080bf3b2e733cd84389e414cce`; the latter also matches applerum. Removing the redundant expanded decode gather raises Q8 4K decode to **37.1 tok/s** with the same hash. Q6 produces different opt-in hashes from both its legacy path and applerum, so the Q6 graph remains an explicitly non-default numerical experiment. Peaks are 40.44/41.18 GiB at 4K/8K for Q8 and 31.69/32.44 GiB for Q6. A later Q8 8K run reached 32.34 s instead of the validated 16.23 s; that outlier is retained in `final-q8-8192.json` rather than substituted as a new baseline. Raw reports are `target/q6-long/`.
 
@@ -2102,6 +2102,16 @@ Pooled seed-0 performance is **34.64 s TTFT / 51.0 decode tok/s**, exceeding app
 Q8 16K with the opt-in graph, BF16 split KV, wired 48 GiB, and 1024-token chunks reaches 35.82 s TTFT/39.1 decode tok/s and 35.63 s/39.4 tok/s on seed 0. Seed 1 reaches 36.02/38.6 and 35.88/39.2. Seed hashes remain `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1` and `a71117dfb8306e94dd0ee9fd5c7392d61e0a0cff6dc1a3c244247822c94b6c3a`. Peak memory is 43.06 GiB.
 
 Pooled seed-0 performance is **35.72 s TTFT / 39.3 decode tok/s**. TTFT exceeds applerum's 37.92 s; decode remains narrowly behind 39.9 tok/s. This supersedes the historical 40.67 s/18.5 tok/s row. A wired weighted-sum DSA screen retains the hash but regresses to 37.23 s/38.9 tok/s and is reverted. Raw reports are `target/q8-16k-wired-e7e0318/`.
+
+## 0.9.16 batched causal DSA top-K promotion
+
+Unlike the removed earlier DSA prototype, this candidate preserves every per-token QK/head-reduction operation and only batches top-K plus mask construction inside each existing 256-query block. A focused test compares every causal-prefix mask bit and final selected-ID order against the per-token path. Real Q4/Q6/Q8 fixed64 hashes match on both seeds where measured. `GIGA_DSA_BATCH_TOPK=off` retains the exact fallback.
+
+Wired Q8 4K ABBA gives control/candidate TTFT of 6.68/6.33 and 6.92/6.69 s on seed 0; seed 1 gives 6.51/6.31 and 6.50/6.32 s. The candidate's pooled seed-0 TTFT is **6.51 s**. Decode has no code change and retains the established **42.5 tok/s** row. Raw reports are `target/dsa-batch-topk/`.
+
+The same default improves wired Q6 4K from 6.70 to **6.54 s** while retaining 50.0 decode tok/s, narrowly behind applerum's 6.53 s TTFT but ahead of 47.9 tok/s. Q6 8K improves from 15.96 to **14.86 s** and 48.2 to **48.5 tok/s**, beating applerum's 15.22/47.0. Reports are `target/q6-midlong-wired-0411c3c/` and the batched directory above.
+
+Fresh matched Q4 measurements establish the previously missing cells. At 4K, current batched Gigapepyaka reaches **6.16 s / 56.2 tok/s** versus applerum's 6.25/56.3: TTFT leads, decode is a near tie. At 8K, Gigapepyaka reaches **14.27 s / 54.4 tok/s** versus applerum's 14.05/55.4, so both remain open. Both Q4 hashes match applerum exactly. Reports are `target/q4-midlong-wired-0411c3c/` and the batched directory above.
 
 ## Numerical and measurement limitations
 
