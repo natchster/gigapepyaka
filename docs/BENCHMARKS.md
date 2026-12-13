@@ -2091,6 +2091,12 @@ The opt-in Q6 16K graph with `GIGA_WIRED_LIMIT_GIB=48` and BF16 split KV was rer
 
 Pooling seed 0 gives **36.71 s TTFT / 45.5 decode tok/s**, exceeding applerum's current 39.90/43.0. This supersedes both the historical 36.99 s TTFT-only result and the later 52.60 s/26.0 tok/s recheck. The qualified graph, BF16 split, 1024-token chunks, speculation off, and wired limit are all required for reproduction. Raw reports are `target/q6-16k-wired-4faeba0/`.
 
+## 0.9.14 stable Q4 16K promotion
+
+Q4 16K was rerun with the same opt-in graph, BF16 split KV, 1024-token chunks, speculation off, and wired 48 GiB used for the stable Q6 campaign. Seed 0 reaches 34.48 s TTFT/51.1 decode tok/s and 34.79 s/50.8 tok/s. Seed 1 reaches 34.64/51.2 and 34.23/51.2. Hashes are stable at `f39e26eebd4922cfbf1c4d121231159b1e4a283b3a96abdbcefbb5de67d89f64` and `231cc8d5bb388c232d01b4a11910bc83c563b07572da3d0e21728fa18424b8f9`, respectively; peak memory is 25.57 GiB.
+
+Pooled seed-0 performance is **34.64 s TTFT / 51.0 decode tok/s**, exceeding applerum's 37.84/44.3. This supersedes the previous 42.75 s TTFT and 49.9 decode tok/s row and closes both Q4 16K comparisons. Raw reports are `target/q4-16k-wired-73b5db7/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

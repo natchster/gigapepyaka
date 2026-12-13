@@ -1013,3 +1013,10 @@ Q4 must not inherit that configuration: its wired means regress slightly in both
 Two fresh Q6 16K processes per seed now produce tight TTFT/decode distributions with exact hashes. Pooled seed-0 performance is 36.71 s and 45.5 tok/s versus applerum's current 39.90 s and 43.0 tok/s. This closes both Q6 16K comparisons and removes the earlier 52.60 s/26.0 recheck as the current result.
 
 No new kernel is involved. The result uses the existing opt-in applerum graph, BF16 split KV, 1024-token chunks, speculation off, and wired 48 GiB. Earlier long-context tails should not be attributed permanently to DSA arithmetic without repeating the workload under this qualified runtime configuration. Q4/Q8 16K still require their own current measurements.
+
+
+## 47. Q4 16K closes under the wired graph
+
+The stable wired-48 campaign also closes Q4 16K. Two runs per seed preserve exact hashes; pooled seed-0 TTFT/decode is 34.64 s and 51.0 tok/s versus applerum's 37.84 s and 44.3 tok/s. Peak memory is 25.57 GiB. This supersedes the old 42.75 s TTFT gap and 49.9 tok/s decode result.
+
+The qualified runtime configuration, not a new lower-bit kernel, explains the current win. Q4/Q6 16K now both lead, while Q8 16K remains open. Its 40.67 s/18.5 tok/s historical wired row should not be generalized from these lower-bit results.
