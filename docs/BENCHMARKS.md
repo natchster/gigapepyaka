@@ -2175,6 +2175,10 @@ The separate T=1 post-convolution GDN prologue was tested before this promotion.
 
 Shapeless compilation of MLA's FP32 sigmoid, attended multiplication, and BF16 cast also changes both fixed64 hashes, to `ecb53364ce3339b7890f99c3eac4b61a4594f735ae29fdbbd66d86cebdfa5a9f` for Q4 and `3ef77d6dd7547c0acacd4760a2c9b3483b27f56b14df9933fa0456b69f18c75f` for Q8. It is numerically rejected and reverted without long timing. Raw reports are `target/mla-compiled-output/`.
 
+## 0.9.22 Q8 16K chunk-specific TTFT qualification
+
+Using 2048-token prefill chunks with the existing wired graph preserves the Q8 16K seed-0 hash. Two runs measure 34.32 and 35.55 s TTFT, pooling to **34.94 s** and exceeding applerum's current 37.02 s. Seed 1 reaches 34.75/33.89 s with its own stable hash. Decode under this chunking is 38.3/39.1 tok/s on seed 0, so the faster 1024-chunk **39.5 tok/s** result remains the decode row. Chunk 512 changes output to `3d14c1dfe0fc26fadddeebd4ee90f5c01d99178113d7699e5c6a6f8f06f4ffb7` and is rejected. No chunk-size default changes in code. Raw reports are `target/q8-16k-chunk2048.json` and `target/q8-16k-chunk2048-qualify/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.

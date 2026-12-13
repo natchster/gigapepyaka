@@ -1075,3 +1075,10 @@ Q8 16K improves from 39.3 to 39.5 tok/s but remains behind applerum's current 40
 Sharing one position's BF16 cosine/sine arrays across eight MLA layers is numerically exact and improves every Q4 8K decode pair on both seeds. Final defaults reach 54.9 tok/s versus applerum's current 54.7, closing Q4 8K decode. Short Q4 fixed64 also reaches 63.5 decode/59.6 round-trip tok/s. Q8 remains 46.7/44.1, and Q8 16K remains open at 39.5 versus 40.2 tok/s. `GIGA_MLA_SHARED_ROPE=off` is the exact fallback; prefill and batched decode do not use the cache.
 
 The other audit candidate, an exact T=1 post-convolution GDN prologue, changed both real Q4/Q8 fixed64 hashes and was reverted without long timing. Shapeless compilation of MLA's sigmoid/multiply/cast output segment also changed both hashes and was rejected without long timing. These are numerical failures, not performance evidence. Remaining work is specifically Q8 16K decode; no universal parity claim is made.
+
+
+## 55. Q8 16K prefill chunking is metric-specific
+
+A 2048-token prefill chunk preserves Q8 16K hashes and pools seed-0 TTFT to 34.94 s, ahead of applerum's current 37.02 s. Its decode is slower, so the 1024-chunk 39.5 tok/s result remains the decode row. Chunk 512 changes the output hash and is rejected. This is a benchmark configuration choice, not a new code default.
+
+The sole remaining performance gap is Q8 16K decode at 39.5 versus 40.2 tok/s. No universal completion is claimed while that cell remains behind.
