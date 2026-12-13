@@ -2139,6 +2139,8 @@ The final command-buffer screens also fail: Q4 8K at 160 operations reaches 54.4
 
 A diagnostic skip of Gigapepyaka's full-vocabulary validity reduction preserves output but reaches only 54.6 Q4 8K tok/s and 38.9 Q8 16K tok/s. Thus even free validation could not close the current gaps; the diagnostic was reverted and no check-free mode is exposed. Raw reports are `target/greedy-validation-diagnostic-10297e2/`.
 
+Reusing the Q4 small-batch GEMV/MMA kernels for one-token routed decode changes fixed64 to `753c77d2e2788dd469b954807629da3ed401184f50c3b735133f0fde81dfa075` and reaches only 62.7 tok/s. It is numerically rejected and reverted rather than used at 8K. Raw reports are `target/q4-batch-decode/`.
+
 ## Numerical and measurement limitations
 
 - Custom direct Q8 arithmetic is not bitwise-identical to MLX. Small-shape tests use absolute-plus-relative bounds of `1 + 5%|expected|`; GigaChat-shape tests use `4 + 5%|expected|`. The new BK=64, BM=48, and adaptive paths are additionally required to match the original custom BK=32 outputs bit-for-bit. Output hashes above remained unchanged.
