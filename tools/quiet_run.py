@@ -29,13 +29,34 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def cpu_percents(pid, cores):
-    command = ["top", "-l", "1", "-n", "0"]
-    if pid is not None:
+def process_tree(root):
+    result = subprocess.run(
+        ["ps", "-axo", "pid=,ppid="], check=True, capture_output=True, text=True
+    )
+    children = {}
+    for line in result.stdout.splitlines():
+        child, parent = map(int, line.split())
+        children.setdefault(parent, []).append(child)
+    result = {root}
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        for child in children.get(parent, []):
+            if child not in result:
+                result.add(child)
+                pending.append(child)
+    return result
+
+
+def cpu_percents(pid, cores, track_tree):
+    command = ["top", "-l", "2", "-n", "0"]
+    if pid is not None and track_tree:
+        command = ["top", "-l", "2", "-n", "1000", "-stats", "pid,cpu"]
+    elif pid is not None:
         command = [
             "top",
             "-l",
-            "1",
+            "2",
             "-n",
             "1",
             "-pid",
@@ -44,24 +65,33 @@ def cpu_percents(pid, cores):
             "pid,cpu",
         ]
     result = subprocess.run(command, check=True, capture_output=True, text=True)
-    match = CPU_RE.search(result.stdout)
+    latest_start = result.stdout.rfind("Processes:")
+    if latest_start < 0:
+        raise RuntimeError("could not locate the latest top sample")
+    latest = result.stdout[latest_start:]
+    match = CPU_RE.search(latest)
     if not match:
         raise RuntimeError("could not parse top CPU usage")
     total = 100.0 - float(match.group(1))
     process = 0.0
-    if pid is not None:
+    if pid is not None and track_tree:
+        tree = process_tree(pid)
+        for found_pid, cpu in re.findall(r"(?m)^\s*(\d+)\s+([\d.]+)\s*$", latest):
+            if int(found_pid) in tree:
+                process += float(cpu) / cores
+    elif pid is not None:
         process_match = re.search(
-            rf"(?m)^\s*{re.escape(str(pid))}\s+([\d.]+)\s*$", result.stdout
+            rf"(?m)^\s*{re.escape(str(pid))}\s+([\d.]+)\s*$", latest
         )
         if process_match:
-            process = float(process_match.group(1)) * 100.0 / cores
+            process = float(process_match.group(1)) / cores
     return max(0.0, total - process), process
 
 
 def wait_for_quiet(args, cores):
     quiet_samples = 0
     while quiet_samples < args.stable_samples:
-        external, _ = cpu_percents(None, cores)
+        external, _ = cpu_percents(None, cores, False)
         memory_free = memory_free_percent()
         load = os.getloadavg()[0]
         quiet = external <= args.external_cpu_limit and memory_free >= args.min_free_percent
@@ -91,7 +121,7 @@ def execute(args, cores, attempt):
     try:
         while process.poll() is None:
             time.sleep(args.poll_seconds)
-            external, process_cpu = cpu_percents(process.pid, cores)
+            external, process_cpu = cpu_percents(process.pid, cores, args.track_tree)
             memory_free = memory_free_percent()
             load = os.getloadavg()[0]
             samples.append(
@@ -136,6 +166,11 @@ def main():
     parser.add_argument("--stable-samples", type=int, default=3)
     parser.add_argument("--poll-seconds", type=float, default=1.0)
     parser.add_argument("--retries", type=int, default=2)
+    parser.add_argument(
+        "--track-tree",
+        action="store_true",
+        help="include child processes such as xctrace-launched workloads",
+    )
     parser.add_argument("--report", required=True)
     parser.add_argument("--log-prefix")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -185,6 +220,8 @@ def main():
         "external_spike_limit_percent": args.external_spike_limit,
         "min_free_percent": args.min_free_percent,
         "critical_free_percent": args.critical_free_percent,
+        "track_tree": args.track_tree,
+        "top_samples": 2,
         "accepted": accepted,
         "attempts": attempts,
     }

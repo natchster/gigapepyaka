@@ -1225,7 +1225,7 @@ Q6 RPS=1 wins both fixed64 ABBA rounds: 56.3/56.2 versus 56.0/56.0 tok/s, with m
 
 The 2K campaign was externally saturated, repeatedly rejected by the monitor, and reached its 30-minute limit without an accepted result; this is missing evidence, not a 2K performance rejection. The 80% target remains 960.4 tok/s. Raw reports are `target/util-q8-128-offsets/`, `target/util-q8-{128,512,1024,2048}-pipeline/`, `target/util-q8-128-pipeline-correct/`, `target/util-q6-rps-screen/`, `target/util-q6-rps1-abba/`, and `target/util-q6-outnorm-abba/`.
 
-The quiet runner now derives process and external CPU from the same per-PID `top` sample, replacing an incorrect cumulative `proc_pidinfo` conversion. Campaign reports retain all samples and retry decisions. Host-specific thresholds were explicit: an initial 10% gate proved below the machine's persistent background level, and later campaigns used 20% or 30% mean limits with corresponding spike thresholds. No unrelated process was stopped. A later lower-bit 16K attempt was stopped after external work left only 146 MB unused with 54 GB wired; this motivated adding system-wide free-memory gating and critical-pressure retries to the runner.
+The quiet runner now derives process and external CPU from the latest of two `top` samples, with optional descendant-tree tracking and core-count normalization. Earlier cumulative `proc_pidinfo`, first-sample `top`, and percentage-unit conversions were incorrect. Campaign reports retain all samples and retry decisions. Host-specific thresholds were explicit: an initial 10% gate proved below the machine's persistent background level, and later campaigns used 20% or 30% mean limits with corresponding spike thresholds. No unrelated process was stopped. A later lower-bit 16K attempt was stopped after external work left only 146 MB unused with 54 GB wired; this motivated adding system-wide free-memory gating and critical-pressure retries to the runner.
 
 
 ## 66. Current warm-2K profile before staged-MoE work
@@ -1257,4 +1257,58 @@ This closes the tested staged-offset implementation, not Splash's entire design.
 - **Long-context decode:** the weight-only proxy excludes recurrent-state reads/writes, DSA scoring/selection, gathers, and absorbed attention. Its percentage therefore cannot be interpreted as total DRAM utilization. Current profiles identify those additional software paths, but no hardware impossibility has been established.
 - **2K prefill:** the current path is feedforward-dominated under synchronized profiling, but the tested staged kernel was much slower. The 80% target requires a different packed layout and selective dense/attention implementation; the failed prototype does not prove 80% unattainable.
 
-No universal architectural impossibility is claimed. What the experiments establish is that the remaining gaps require materially different kernels and layouts, while small cache/launch changes and the two tested staging approaches do not close them. Actual Metal bandwidth, occupancy, and GPU idle counters are still needed before making a stronger hardware claim.
+No universal architectural impossibility is claimed. What the experiments establish is that the remaining gaps require materially different kernels and layouts, while small cache/launch changes and the two tested staging approaches do not close them. Section 69 records the attempted Metal measurements and the current toolchain's unsupported counters; neither a traced busy fraction nor a hardware ceiling is inferred.
+
+## 69. Metal 2K measurements and counter availability
+
+A current-engine Q8 trace at `adc14df` used the deterministic 2048-token seed-zero prompt, one 2048-token chunk, one warmup, one measured token, and no speculation. Both passes retain SHA-256 `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. The host is the reference M4 Pro/64 GiB running macOS 27.0 with Instruments 27.2. This was a diagnostic capture, not a new performance row.
+
+The stock **Metal System Trace** template has `Counter Set: null` and `Shader Timeline: Disabled`. Its complete cold command window is bounded at relative timestamps 14,597,656,666–55,572,075,791 ns. The benchmark emits no Metal signposts, so these are command-boundary estimates based on model-load and inter-run gaps, not exact function markers. The later warm pass is incomplete because recording stopped after 60 seconds. Only the complete cold window is summarized:
+
+| Traced cold-window measure | Value |
+|---|---:|
+| Compute commands | 1,525 |
+| First-to-last command span | 40.97 s |
+| Union of command intervals | 3.54 s |
+| Unioned command busy fraction | 8.6% |
+| Command duration median / p95 / max | 1.25 / 7.71 / 15.57 ms |
+| CPU-to-GPU latency median / p95 / max | 191.08 ms / 3.92 s / 4.34 s |
+
+The warm fragment contains 576 commands and ends at the recording limit; it has no reported warm busy fraction. A separate 90-second attempt was killed before producing a result and is excluded. Its old load report used zero-valued first-sample process attribution and cannot establish external contention. The first valid capture's measured warm TTFT inflated to 9.10 s versus the normal 2.71 s row. Consequently, the 8.6% cold busy fraction is not production GPU utilization, and no whole-trace idle percentage is quoted. The trace can establish event ordering and diagnostic command durations, but cannot assign normal runtime host stalls or prove a physical ceiling.
+
+The counter-definition table contains only **RT Unit Active**, a ray-tracing percentage. Streaming all 15,347,497 values found every sample equal to zero. There are no GPU read/write-bandwidth, ALU-utilization, compute-occupancy, or register-residency samples. A local template configured for **Performance Limiters** was recognized by Instruments, but a short capture failed with `GPU Service reported error: Selected counter profile is not supported on target device` and exported no counter definitions. Direct inspection through `MTLCreateSystemDefaultDevice().counterSets` independently reports only `timestamp`, containing `GPUTimestamp`; programmatic sampling cannot supply the missing statistics on this host. This follows Apple's required [recording-options configuration](https://developer.apple.com/documentation/xcode/analyzing-the-performance-of-your-metal-app); the setting was enabled, but this device/toolchain rejected it. Apple's [bandwidth documentation](https://developer.apple.com/documentation/xcode/measuring-the-gpus-use-of-memory-bandwidth) therefore remains a procedure for a supported capture, not evidence that this trace contains bandwidth.
+
+The default trace records 212 compiled Giga shaders but no shader-timeline intervals, and encoder labels remain generic `Compute Command 0`. It cannot assign command time to a named kernel. It does contain 103 compiler spill events: 39 report 4,352 bytes and 64 report 16 bytes. These are static per-encoder compiler reports, not measured runtime spill traffic; without a named dispatch mapping they do not prove that a particular MoE kernel caused the staged regression.
+
+### Accepted Shader Timeline capture
+
+A local **Shader Timeline** template passes a short capture without the counter-profile error. The final full-model capture launched PID 77103, exited normally, preserved both output hashes, and ended recording at target exit rather than a time limit. The corrected two-sample monitor accepted it: mean/max external CPU was 22.4%/38.5%, below the 30%/40% thresholds, with no retry reasons. Neither cold nor warm window contains any non-target compute command. Traced warm TTFT is 9.88 s, still far above the normal 2.71 s row.
+
+The complete command windows are estimated at 14,947,540,875–23,136,115,291 ns for cold and 23,236,191,583–33,020,198,583 ns for warm. The warm span agrees with its traced TTFT within command-boundary precision. These remain diagnostic intervals:
+
+| Measure | Cold | Warm |
+|---|---:|---:|
+| Compute commands | 1,246 | 1,037 |
+| First-to-last command span | 8.19 s | 9.78 s |
+| Union of command intervals | 3.28 s | 2.72 s |
+| Unioned command busy fraction | 40.1% | 27.7% |
+| CPU-to-GPU latency median | 177.04 ms | 168.63 ms |
+| Sum of named shader durations | 1.78 s | 1.68 s |
+| Non-target compute commands | 0 | 0 |
+
+Named shader durations are not a complete wall-time budget: their sum is below unioned command time. After merging arbitrary pipeline-instance suffixes, the largest 2K families are:
+
+| Shader family | Cold named time / intervals | Warm named time / intervals |
+|---|---:|---:|
+| Stock affine Q8 `affine_qmm_t` | 580.84 ms / 290 | 609.17 ms / 272 |
+| Custom sorted BM64, 2560→768 | 501.42 ms / 207 | Not selected |
+| Custom sorted BM64, 768→2560 | 254.66 ms / 98 | Not selected |
+| Custom offset BM24, 2560→768 | Not selected | 517.36 ms / 182 |
+| Custom offset BM24, 768→2560 | Not selected | 252.92 ms / 93 |
+| Custom C=8 GDN recurrence | 86.00 ms / 31 | 37.19 ms / 17 |
+
+The two warm BM24 shapes total **770.28 ms**. Together with stock affine QMM, they are the measured named targets for a future replacement-layout probe; a GDN-only change cannot supply the 80% model-compute target. This supports the earlier feedforward attribution with named GPU evidence, but still does not measure DRAM bytes, compute occupancy, or achievable silicon limits.
+
+The complete shader trace has 134 compiler spill events: 48 report 4,352 bytes and 86 report 16 bytes. An encoder/timestamp join finds 15 4,352-byte events whose intervals contain only GDN output norm, but most intervals contain multiple shaders. These remain static compiler reports, not runtime spill traffic or proof that spilling causes a hot kernel's duration.
+
+Two earlier shader captures are not accepted evidence: one's monitor used invalid first-sample process attribution, and the corrected retry observed two external-CPU spikes. The accepted final capture supersedes their absolute timings. Future replacement-layout work should construct exact isolated probes for the named projection families, then requalify normal end-to-end performance through `quiet_run.py`. No inference behavior or benchmark target changed during this measurement campaign.

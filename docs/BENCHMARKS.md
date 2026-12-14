@@ -2244,7 +2244,7 @@ Every documented applerum performance comparison now leads under its explicitly 
 
 ## Utilization-campaign contention protocol
 
-All new performance runs use `python3 tools/quiet_run.py --report PATH --log-prefix PREFIX -- COMMAND`. The wrapper waits for three consecutive samples with external CPU at or below 10% and free memory at or above 30%, then records external/process CPU, free memory, and one-minute load per second. A completed run is retried when mean external CPU exceeds 10%, two consecutive samples exceed 20%, or free memory falls below the critical 5% threshold; two retries are allowed by default. Slow processes are not killed for being slow. One campaign runs at a time, and unrelated workloads are never stopped. The report identifies whether an attempt was accepted and retains every sample. `tools/quiet_run.py` smoke execution succeeds on this host. This contention policy supplements rather than replaces exact hashes, fresh-process ABBA, and outlier-inclusive means.
+All new performance runs use `python3 tools/quiet_run.py --report PATH --log-prefix PREFIX -- COMMAND`. The wrapper waits for three consecutive samples with external CPU at or below 10% and free memory at or above 30%, then records external/process CPU, free memory, and one-minute load each polling iteration using the second of two `top` samples. A completed run is retried when mean external CPU exceeds 10%, two consecutive samples exceed 20%, or free memory falls below the critical 5% threshold; two retries are allowed by default. Slow processes are not killed for being slow. One campaign runs at a time, and unrelated workloads are never stopped. The report identifies whether an attempt was accepted and retains every sample. `tools/quiet_run.py` smoke execution succeeds on this host. This contention policy supplements rather than replaces exact hashes, fresh-process ABBA, and outlier-inclusive means.
 
 ## 0.9.30 shared offsets, rejected Q8 pipeline, and Q6 RPS1
 
@@ -2254,7 +2254,7 @@ A proposed double-buffered/register-prefetch Q8 kernel initially appeared faster
 
 M=1 RPS=1/4 are bitwise-exact at real projection shapes. Q6 RPS=1 wins both fixed64 ABBA rounds, 56.3/56.2 versus 56.0/56.0 tok/s, with matching hashes and round-trip gains. RPS=4 is slower in screening. The final unforced Q6 default is **55.8 decode / 52.0 round-trip output tok/s**, replacing 55.1/51.3. Q6 Metal output norm is mixed and remains off. Q4/Q8 retain RPS=2. Raw reports are `target/util-q6-rps-screen/`, `target/util-q6-rps1-abba/`, and `target/util-q6-outnorm-abba/`.
 
-The quiet runner's process/external attribution now uses the same per-PID `top` sample. An earlier cumulative `proc_pidinfo` conversion was incorrect and was replaced before the larger campaigns. Reports retain every retry and contention sample.
+The quiet runner's process/external attribution uses the second of two `top` samples, normalizing per-process percentages by logical core count. `--track-tree` sums descendants for launched workloads. Earlier cumulative `proc_pidinfo` and first-sample `top` conversions were incorrect. Reports retain every retry and contention sample.
 
 ## Utilization-campaign audit and staged-MoE rejection
 
@@ -2263,6 +2263,20 @@ A current warm-2K synchronized profile records 4.47 s feedforward and 1.52 s att
 The isolated staged-Q8 BM64/BN128 prototype is bitwise-equal to stock at both projection shapes, including 16,384 sorted rows and partial/empty experts. Its accepted end-to-end candidate nevertheless regresses to **466.9 tok/s** versus **660.0 tok/s** for control. The other candidate showed the same direction before a contention retry; the remaining campaign was stopped and the implementation removed. No 80% claim is made. Raw reports are `target/util-q8-2k-staged/`.
 
 The unified latent/RoPE cache passed boundary/gather tests but showed no meaningful Q8 16K gain; the direct Q4 down kernel passed real-shape and fixed64 hashes but regressed both decode pairs; Q8 RPS=1 showed no meaningful gain and was repeatedly contention-rejected. All were removed. `docs/RESEARCH.md` sections 67–68 record the architectural interpretation without asserting an unproven hardware ceiling.
+
+## Metal 2K trace evidence
+
+These diagnostic captures at `adc14df` do not replace any performance row. The workload is Q8, prompt 2048, seed 0, one 2048-token chunk, one warmup, one output token, and speculation off. The expected warmup and measured SHA-256 are both `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`.
+
+- `target/metal-traces/current.trace`: valid default Metal System Trace, launched PID 47053, exit 0, 60-second limit. `current.json` and `current-target.log` retain the traced 9.10 s warm TTFT and matching hash. The complete cold window and incomplete warm fragment are analyzed in `current-report.json`; exact nanosecond bounds and measurements are in `docs/RESEARCH.md` section 69.
+- `target/metal-traces/current-gpu-counter-info.xml`: only RT Unit Active is defined. Streaming `current-gpu-counters.xml` found 15,347,497 zero samples and no nonzero values. No bandwidth or occupancy measurement is available.
+- `target/metal-traces/current-shader-intervals.xml` and `current-gpu-shader-profiler.xml`: schemas only, with no interval rows under the disabled Shader Timeline. `current-spills.xml` contains 103 compiler spill events, not runtime spill traffic.
+- `target/metal-traces/counter-smoke.trace` and `counter-smoke-toc.xml`: Performance Limiters was selected, but Instruments 27.2 on macOS 27.0 reported that the profile is unsupported on this target and exported no counter definitions. Direct Metal API inspection reports only the `timestamp` counter set and its `GPUTimestamp` counter.
+- The incomplete 90-second attempt launched PID 56202, was killed, and produced no JSON result. Its redundant trace bundle was removed; `full-toc.xml` and `full-load.json` retain the failure. The load report predates the two-sample CPU-attribution fix and cannot establish external contention. No timing from this attempt is used.
+- `target/metal-traces/shader-final.trace`: accepted complete Shader Timeline capture, launched PID 77103, exit 0, with `shader-final.json`, `shader-final-target.log`, and `shader-final-load.json`. The monitor uses two `top` samples, reports 22.4% mean/38.5% maximum external CPU, and has no retry reasons. `shader-final-report.json` contains complete cold/warm command windows, named shader durations, zero non-target compute commands, and compiler spill counts. Its traced 9.88 s warm TTFT is observer-inflated and is not a benchmark result.
+- Earlier `shader`/`shader-clean` exploratory captures are not accepted evidence. The first used invalid first-sample process attribution; the second's corrected monitor observed two external-CPU spikes. Their absolute timings are superseded by the final capture. Redundant bundles and large XML exports were removed; the small JSON, TOC, target, and load reports remain under `target/metal-traces/`.
+
+Use `tools/metal_trace_report.py` with explicit target PIDs and complete windows as described in `docs/USER_GUIDE.md`. The large XML exports are reproducible local artifacts under ignored `target/`; the `.trace` bundles, rather than a checked-in export, are the raw source. Do not infer production bandwidth, occupancy, TTFT, or throughput from traced values.
 
 ## Numerical and measurement limitations
 

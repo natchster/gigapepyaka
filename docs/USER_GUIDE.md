@@ -228,7 +228,41 @@ python3 tools/quiet_run.py \
   -- target/release/giga bench [arguments]
 ```
 
-It waits for three consecutive samples with external CPU usage at or below 10% of total CPU capacity and system-wide free memory at or above 30% before starting. During the run it records external CPU, process CPU, free memory, and one-minute load once per second. A completed run is retried when mean external CPU exceeds 10%, two consecutive samples exceed 20%, or free memory falls below the critical 5% threshold; the default is two retries, and the process is never killed merely because it is slow. Logs are retained per attempt, and the JSON report identifies the accepted attempt. Adjust thresholds explicitly for local conditions. Run only one performance campaign at a time; the wrapper measures contention but cannot reserve the GPU or memory system.
+It waits for three consecutive samples with external CPU usage at or below 10% of total CPU capacity and system-wide free memory at or above 30% before starting. During the run it records external CPU, process CPU, free memory, and one-minute load each polling iteration. CPU attribution parses the second of two `top` samples because the first reports zero per-process CPU on the reference macOS version; process percentages are divided by logical core count so process and external values share the same total-capacity unit. A completed run is retried when mean external CPU exceeds 10%, two consecutive samples exceed 20%, or free memory falls below the critical 5% threshold; the default is two retries, and the process is never killed merely because it is slow. Logs are retained per attempt, and the JSON report identifies the accepted attempt. Adjust thresholds explicitly for local conditions. Run only one performance campaign at a time; the wrapper measures contention but cannot reserve the GPU or memory system.
+
+Add `--track-tree` when the command launches child workloads, such as `xctrace ... --launch`. Each sample reconstructs the descendant tree and excludes those processes from external CPU. Processes outside that tree are not inferred to belong to the command. For tracing, use a unique `.trace` output path; `xctrace` refuses to overwrite an existing bundle, so an automatic retry with the same path cannot succeed.
+
+### Metal trace diagnostics
+
+In Instruments, save a local Metal System Trace template with **Shader Timeline** enabled when named shader intervals are needed. Select **Performance Limiters** in Recording Options for bandwidth/limiter counters, but verify that the resulting trace actually contains their definitions and samples; the current reference stack rejects that counter set. Do not commit the Xcode-owned template or trace bundles.
+
+Run the capture through `quiet_run.py --track-tree`, with no `--time-limit` when the target must finish. `xctrace` ends recording when the launched target exits. Export only the required tables, for example:
+
+```bash
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+xcrun xctrace export --input target/metal-traces/shader.trace --toc \
+  --output target/metal-traces/shader-toc.xml
+xcrun xctrace export --input target/metal-traces/shader.trace \
+  --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-gpu-intervals"]' \
+  --output target/metal-traces/shader-gpu-intervals.xml
+xcrun xctrace export --input target/metal-traces/shader.trace \
+  --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-shader-profiler-intervals"]' \
+  --output target/metal-traces/shader-kernel-intervals.xml
+```
+
+Use the launched PID and explicit nanosecond bounds from the trace; do not include model loading, post-exit time, or an incomplete pass:
+
+```bash
+python3 tools/metal_trace_report.py \
+  --pid PID \
+  --intervals target/metal-traces/shader-gpu-intervals.xml \
+  --shader-intervals target/metal-traces/shader-kernel-intervals.xml \
+  --window cold=START_NS:END_NS \
+  --window warm=START_NS:END_NS \
+  --output target/metal-traces/shader-report.json
+```
+
+`--counter-info INFO.xml --counter-values VALUES.xml` adds streaming counter aggregates, `--spills SPILLS.xml` adds compiler spill-event counts, and `--shader-limit N` bounds the named-shader output. Shader names are grouped across trailing pipeline-instance IDs, and each window also reports non-target compute commands. The parser resolves Xcode's XML references without loading the full counter export into memory. Traced TTFT, command busy fraction, and shader durations are diagnostic values, not production throughput, DRAM bandwidth, or resident occupancy. Shader Timeline can greatly increase capture size, postprocessing time, and tracer memory; leave additional RAM headroom and never overlap another campaign. Verify the output hash and inspect the quiet-run report before using a capture.
 
 For two or four independent local requests, add `--parallel 2` or `--parallel 4` with `--prompt-tokens N`:
 
