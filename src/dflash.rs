@@ -168,11 +168,18 @@ impl DFlashAdaptivePolicy {
 }
 
 #[derive(Debug, Default)]
+struct DFlashAttentionCache {
+    keys: Option<Array>,
+    values: Option<Array>,
+    len: usize,
+}
+
+#[derive(Debug, Default)]
 pub struct DFlashState {
     context_chunks: Vec<Array>,
     context_len: usize,
-    cached_context: Option<Array>,
     pending_features: Vec<Vec<Array>>,
+    attention_caches: Vec<DFlashAttentionCache>,
     adaptive: DFlashAdaptivePolicy,
 }
 
@@ -190,7 +197,6 @@ impl DFlashState {
 
     pub(crate) fn observe(&mut self, features: Vec<Array>) {
         self.pending_features.push(features);
-        self.cached_context = None;
     }
 
     pub(crate) fn observe_chunk(&mut self, draft: &DFlashDraft, features: &[Array]) -> Result<()> {
@@ -206,7 +212,6 @@ impl DFlashState {
             .checked_add(projected.shape()[0] as usize)
             .context("DFlash context length overflow")?;
         self.context_chunks.push(projected);
-        self.cached_context = None;
         Ok(())
     }
 
@@ -237,22 +242,16 @@ impl DFlashState {
             .checked_add(count as usize)
             .context("DFlash context length overflow")?;
         self.context_chunks.push(projected);
-        self.cached_context = None;
         Ok(())
     }
 
     fn context(&mut self, draft: &DFlashDraft) -> Result<Array> {
         self.flush_pending(draft)?;
-        if let Some(context) = &self.cached_context {
-            return Ok(context.clone());
-        }
         if self.context_chunks.is_empty() {
             bail!("DFlash requires at least one observed target position");
         }
         let refs = self.context_chunks.iter().collect::<Vec<_>>();
-        let context = ops::concatenate(&refs, 0)?;
-        self.cached_context = Some(context.clone());
-        Ok(context)
+        Ok(ops::concatenate(&refs, 0)?)
     }
 }
 
@@ -379,11 +378,26 @@ impl DFlashDraft {
         ];
         let index = Array::from_slice(&ids, &[DFLASH_BLOCK_SIZE as i32]);
         let mut x = embeddings.take_axis(&index, 0)?;
-        for layer in &self.layers {
+        let cache_attention = dflash_kv_cache_enabled();
+        if cache_attention {
+            state
+                .attention_caches
+                .resize_with(self.layers.len(), DFlashAttentionCache::default);
+        }
+        for (layer_index, layer) in self.layers.iter().enumerate() {
             let normalized = layer.input_layernorm.forward(&x)?;
             let (attention_input, coefficients) =
                 prepare_convolution(&normalized, &layer.attention_conv)?;
-            let attention = self.attention(&attention_input, &context, &layer.attention)?;
+            let attention = if cache_attention {
+                self.attention_cached(
+                    &attention_input,
+                    &context,
+                    &layer.attention,
+                    &mut state.attention_caches[layer_index],
+                )?
+            } else {
+                self.attention(&attention_input, &context, &layer.attention)?
+            };
             let attention = dynamic_convolution(
                 &attention,
                 &coefficients,
@@ -407,7 +421,49 @@ impl DFlashDraft {
     }
 
     fn attention(&self, x: &Array, context: &Array, weights: &DraftAttention) -> Result<Array> {
-        let context_len = context.shape()[0];
+        let query = self.attention_query(x, context.shape()[0], weights)?;
+        let combined = ops::concatenate(&[context, x], 0)?;
+        let (keys, values) = self.project_attention_history(&combined, 0, weights)?;
+        self.attention_output(x, &query, &keys, &values, weights)
+    }
+
+    fn attention_cached(
+        &self,
+        x: &Array,
+        context: &Array,
+        weights: &DraftAttention,
+        cache: &mut DFlashAttentionCache,
+    ) -> Result<Array> {
+        let context_len = context.shape()[0] as usize;
+        if cache.len > context_len {
+            bail!("DFlash attention cache is longer than the committed context");
+        }
+        let query = self.attention_query(x, context_len as i32, weights)?;
+        let new_context = context.try_index(cache.len as i32..)?;
+        let combined = ops::concatenate(&[&new_context, x], 0)?;
+        let (new_keys, new_values) =
+            self.project_attention_history(&combined, cache.len as i32, weights)?;
+        let (keys, values) = match (&cache.keys, &cache.values) {
+            (Some(keys), Some(values)) if cache.len > 0 => (
+                ops::concatenate(&[keys, &new_keys], 0)?,
+                ops::concatenate(&[values, &new_values], 0)?,
+            ),
+            (None, None) if cache.len == 0 => (new_keys, new_values),
+            _ => bail!("DFlash attention cache is inconsistent"),
+        };
+        let committed_end = keys.shape()[0] - DFLASH_BLOCK_SIZE as i32;
+        cache.keys = Some(keys.try_index(..committed_end)?);
+        cache.values = Some(values.try_index(..committed_end)?);
+        cache.len = context_len;
+        self.attention_output(x, &query, &keys, &values, weights)
+    }
+
+    fn attention_query(
+        &self,
+        x: &Array,
+        context_len: i32,
+        weights: &DraftAttention,
+    ) -> Result<Array> {
         let latent = weights
             .q_a_layernorm
             .forward(&weights.q_a_proj.forward(x)?)?
@@ -420,17 +476,23 @@ impl DFlashDraft {
         let query_nope = query.try_index((.., .., 0..NOPE))?;
         let query_rope = query.try_index((.., .., NOPE..))?;
         let query_rope = rotary_chunk(&query_rope, &self.frequencies, context_len)?;
-        let query = ops::concatenate(&[&query_nope, &query_rope], -1)?;
+        Ok(ops::concatenate(&[&query_nope, &query_rope], -1)?)
+    }
 
-        let combined = ops::concatenate(&[context, x], 0)?;
-        let latents = weights.kv_a_proj_with_mqa.forward(&combined)?;
+    fn project_attention_history(
+        &self,
+        x: &Array,
+        start: i32,
+        weights: &DraftAttention,
+    ) -> Result<(Array, Array)> {
+        let latents = weights.kv_a_proj_with_mqa.forward(x)?;
         let kv = latents.try_index((.., 0..KV_RANK))?;
         let key_rope = latents.try_index((.., KV_RANK..))?;
         let kv = weights
             .kv_a_layernorm
             .forward(&kv)?
             .multiply(array!(5.0_f32.sqrt()).as_dtype(Dtype::Bfloat16)?)?;
-        let length = context_len + DFLASH_BLOCK_SIZE as i32;
+        let length = x.shape()[0];
         let kv = weights
             .kv_b_proj
             .forward(&kv)?
@@ -438,13 +500,40 @@ impl DFlashDraft {
         let key_nope = kv.try_index((.., .., 0..NOPE))?;
         let values = kv.try_index((.., .., NOPE..))?;
         let key_rope =
-            rotary_chunk(&key_rope, &self.frequencies, 0)?.reshape(&[length, 1, ROPE])?;
+            rotary_chunk(&key_rope, &self.frequencies, start)?.reshape(&[length, 1, ROPE])?;
         let key_rope = ops::broadcast_to(&key_rope, &[length, HEADS, ROPE])?;
         let keys = ops::concatenate(&[&key_nope, &key_rope], -1)?;
-        let attended = attention_values(&query, &keys, &values)?;
+        Ok((keys, values))
+    }
+
+    fn attention_output(
+        &self,
+        x: &Array,
+        query: &Array,
+        keys: &Array,
+        values: &Array,
+        weights: &DraftAttention,
+    ) -> Result<Array> {
+        let attended = attention_values(query, keys, values)?;
         let gate = nn::sigmoid(weights.gate_proj.forward(x)?.as_dtype(Dtype::Float32)?)?;
         let gated = attended.multiply(gate)?.as_dtype(Dtype::Bfloat16)?;
         Ok(weights.o_proj.forward(&gated)?)
+    }
+}
+
+fn dflash_kv_cache_enabled() -> bool {
+    std::env::var("GIGA_DFLASH_KV_CACHE").as_deref() == Ok("on")
+}
+
+fn dflash_quantization_bits() -> Result<i32> {
+    match std::env::var("GIGA_DFLASH_QUANT").as_deref() {
+        Ok("4") => Ok(4),
+        Ok("8") => Ok(8),
+        Ok("bf16" | "16") | Err(std::env::VarError::NotPresent) => Ok(16),
+        Ok(value) => bail!("unsupported GIGA_DFLASH_QUANT={value}; use 4, 8, or bf16"),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("GIGA_DFLASH_QUANT must be valid Unicode")
+        }
     }
 }
 
@@ -616,7 +705,26 @@ impl DraftWeightMap {
         if weight.dtype() != Dtype::Bfloat16 {
             bail!("DFlash projection '{prefix}' must be BF16");
         }
-        Ok(Linear::Dense { weight })
+        let bits = dflash_quantization_bits()?;
+        if weight.shape()[1] % 64 != 0 || bits == 16 {
+            return Ok(Linear::Dense { weight });
+        }
+        let (weight, scales, biases) = ops::quantize(
+            &weight,
+            ops::QuantizeOptions {
+                mode: ops::QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(bits),
+            },
+        )?;
+        let biases = biases.context("affine DFlash quantization returned no biases")?;
+        transforms::eval([&weight, &scales, &biases])?;
+        Ok(Linear::Affine {
+            weight,
+            scales,
+            biases,
+            bits: bits as u8,
+        })
     }
 
     fn gated_norm(&mut self, prefix: &str) -> Result<GatedNorm> {

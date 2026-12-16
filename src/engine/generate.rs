@@ -88,6 +88,15 @@ impl GigaChat4 {
         speculation: SpeculationMode,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<GenerationResult> {
+        match speculation {
+            SpeculationMode::NextN if self.nextn.is_none() => {
+                bail!("NextN weights are not loaded; initialize with --speculation nextn")
+            }
+            SpeculationMode::DFlash if self.dflash.is_none() => {
+                bail!("DFlash weights are not loaded; initialize with --speculation dflash")
+            }
+            _ => {}
+        }
         let warm_prefill = self.prefill_warm.get();
         let mut state = self.initial_state()?;
         let mut draft_state = match speculation {
@@ -192,7 +201,11 @@ impl GigaChat4 {
                     max_tokens,
                     eos_token_id,
                     |token, hidden, draft_state| {
-                        let logits = self.nextn.forward(token, hidden, draft_state)?;
+                        let logits = self
+                            .nextn
+                            .as_ref()
+                            .expect("checked NextN weights")
+                            .forward(token, hidden, draft_state)?;
                         let proposal = greedy_candidate(&logits, true)?.read()?;
                         draft_state.evaluate()?;
                         Ok(vec![proposal])
@@ -205,7 +218,10 @@ impl GigaChat4 {
                     },
                     |_, _| Ok(()),
                     |token, previous_hidden, draft_state| {
-                        self.nextn.forward(token, previous_hidden, draft_state)?;
+                        self.nextn
+                            .as_ref()
+                            .expect("checked NextN weights")
+                            .forward(token, previous_hidden, draft_state)?;
                         draft_state.evaluate()
                     },
                     &mut on_token,

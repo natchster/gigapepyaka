@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use mlx_rs::{Array, ops, ops::indexing::TryIndexOp, transforms};
 use serde::Serialize;
-use weights::WeightMap;
+use weights::{WeightMap, is_aliased_nextn_tensor, nextn_shared_weights_match};
 
 use crate::{
     batch::{BatchRequest, BatchResult, BatchSession},
@@ -501,7 +501,7 @@ pub struct GigaChat4 {
     layers: Vec<DecoderLayer>,
     final_norm: GatedNorm,
     lm_head: Linear,
-    nextn: NextN,
+    nextn: Option<NextN>,
     dflash: Option<DFlashDraft>,
     prefill_warm: Cell<bool>,
     prefix_cache: RefCell<PrefixCache>,
@@ -555,12 +555,19 @@ impl GigaChat4 {
             );
         }
         let quantization_bits = package.summary().quantization.bits;
+        let load_nextn = speculation == SpeculationMode::NextN;
+        let alias_nextn = load_nextn && nextn_shared_weights_match(package.weights())?;
+        let required_non_moe = |name: &str| {
+            !name.contains(".mlp.experts.")
+                && (load_nextn || !name.starts_with("model.layers.32."))
+                && !(alias_nextn && is_aliased_nextn_tensor(name))
+        };
         let joint_weight_eval = joint_weight_eval_enabled();
         let mut eager = Vec::new();
         if joint_weight_eval {
             eager = arrays
                 .iter()
-                .filter(|(name, _)| !name.contains(".mlp.experts."))
+                .filter(|(name, _)| required_non_moe(name))
                 .map(|(_, array)| array.clone())
                 .collect();
         } else if eager_non_moe_weights_enabled() {
@@ -568,7 +575,7 @@ impl GigaChat4 {
             // while matching applerum's eager non-MoE parameter loading.
             let eager = arrays
                 .iter()
-                .filter(|(name, _)| !name.contains(".mlp.experts."))
+                .filter(|(name, _)| required_non_moe(name))
                 .map(|(_, array)| array)
                 .collect::<Vec<_>>();
             transforms::eval(eager)?;
@@ -580,7 +587,13 @@ impl GigaChat4 {
         let embeddings = weights.array("model.embed_tokens.weight")?;
         let final_norm = weights.gated_norm("model.norm")?;
         let lm_head = weights.linear("lm_head")?;
-        let nextn = weights.nextn().context("NextN layer 32")?;
+        let nextn = load_nextn
+            .then(|| {
+                weights
+                    .nextn(&embeddings, &lm_head, alias_nextn)
+                    .context("NextN layer 32")
+            })
+            .transpose()?;
         let mut layers = Vec::with_capacity(NUM_LAYERS);
         for index in 0..NUM_LAYERS {
             layers.push(
@@ -1047,7 +1060,10 @@ impl GigaChat4 {
                 Some(DraftState::NextN(draft_state)) => {
                     for (offset, &token) in prompt_ids[range.clone()].iter().enumerate() {
                         if let Some(previous_hidden) = &previous_hidden {
-                            self.nextn.forward(token, previous_hidden, draft_state)?;
+                            self.nextn
+                                .as_ref()
+                                .expect("checked NextN weights")
+                                .forward(token, previous_hidden, draft_state)?;
                             draft_state.evaluate()?;
                         }
                         previous_hidden = Some(hidden.try_index(offset as i32)?);

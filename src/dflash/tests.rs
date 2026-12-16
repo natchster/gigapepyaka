@@ -344,9 +344,15 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
     let dflash = model
         .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
+    // The real-model lock serializes this environment-controlled fixture.
+    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "on") };
+    let cached_dflash = model
+        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
+        .unwrap();
+    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
     let expected_prefix = [9375, 10383, 2356, 3712, 783, 21900, 16];
     let tokenizer = LocalTokenizer::load(model.package()).unwrap();
-    for result in [&ordinary, &dflash] {
+    for result in [&ordinary, &dflash, &cached_dflash] {
         assert_eq!(result.output_ids[..7], expected_prefix);
         assert_eq!(
             tokenizer.decode(&result.output_ids[..7]).unwrap(),
@@ -364,7 +370,24 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
         assert_eq!(result.output_ids.len(), 64);
     }
     assert!(ordinary.speculation.is_none());
-    assert!(dflash.speculation.is_some());
+    let dflash_telemetry = dflash.speculation.as_ref().unwrap();
+    let cached_telemetry = cached_dflash.speculation.as_ref().unwrap();
+    assert_eq!(cached_telemetry.blocks, dflash_telemetry.blocks);
+    assert_eq!(
+        cached_telemetry.proposed_tokens,
+        dflash_telemetry.proposed_tokens
+    );
+    assert_eq!(
+        cached_telemetry.accepted_tokens,
+        dflash_telemetry.accepted_tokens
+    );
+    assert!(
+        model
+            .generate_with_speculation(&prompt, 1, u32::MAX, 1024, SpeculationMode::NextN)
+            .unwrap_err()
+            .to_string()
+            .contains("NextN weights are not loaded")
+    );
 
     let prompt = deterministic_prompt(2048, 0);
     let mut reference_state = model.initial_state().unwrap();

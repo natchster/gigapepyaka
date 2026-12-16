@@ -12,7 +12,45 @@ use crate::{
     mla::{IndexerWeights, Mla, MlaConfig, MlaWeights},
     moe::{Moe, MoeBackend, Router},
     ops::{GatedNorm, Linear, Mlp},
+    weights::WeightRepository,
 };
+
+pub(super) fn nextn_shared_weights_match(repository: &WeightRepository) -> Result<bool> {
+    const PAIRS: [(&str, &str); 4] = [
+        (
+            "model.embed_tokens.weight",
+            "model.layers.32.embed_tokens.weight",
+        ),
+        ("lm_head.weight", "model.layers.32.shared_head.head.weight"),
+        ("lm_head.scales", "model.layers.32.shared_head.head.scales"),
+        ("lm_head.biases", "model.layers.32.shared_head.head.biases"),
+    ];
+    for (target, draft) in PAIRS {
+        let target = repository
+            .tensor(target)
+            .ok_or_else(|| anyhow!("missing target tensor '{target}'"))?;
+        let draft = repository
+            .tensor(draft)
+            .ok_or_else(|| anyhow!("missing NextN tensor '{draft}'"))?;
+        if target.metadata.dtype != draft.metadata.dtype
+            || target.metadata.shape != draft.metadata.shape
+            || target.data != draft.data
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn is_aliased_nextn_tensor(name: &str) -> bool {
+    matches!(
+        name,
+        "model.layers.32.embed_tokens.weight"
+            | "model.layers.32.shared_head.head.weight"
+            | "model.layers.32.shared_head.head.scales"
+            | "model.layers.32.shared_head.head.biases"
+    )
+}
 
 #[derive(Debug)]
 pub(super) struct WeightMap {
@@ -79,11 +117,26 @@ impl WeightMap {
         )?)
     }
 
-    pub(super) fn nextn(&mut self) -> Result<NextN> {
+    pub(super) fn nextn(
+        &mut self,
+        target_embeddings: &Array,
+        target_head: &Linear,
+        alias_shared_weights: bool,
+    ) -> Result<NextN> {
         let prefix = "model.layers.32";
         let attention = self.mla(&format!("{prefix}.self_attn"))?;
+        let embeddings = if alias_shared_weights {
+            target_embeddings.clone()
+        } else {
+            self.array(&format!("{prefix}.embed_tokens.weight"))?
+        };
+        let output_head = if alias_shared_weights {
+            target_head.clone()
+        } else {
+            self.linear(&format!("{prefix}.shared_head.head"))?
+        };
         Ok(NextN {
-            embeddings: self.array(&format!("{prefix}.embed_tokens.weight"))?,
+            embeddings,
             embedding_norm: self.gated_norm(&format!("{prefix}.enorm"))?,
             hidden_norm: self.gated_norm(&format!("{prefix}.hnorm"))?,
             projection: self.linear(&format!("{prefix}.eh_proj"))?,
@@ -99,7 +152,7 @@ impl WeightMap {
                     .gated_norm(&format!("{prefix}.post_feedforward_layernorm"))?,
             },
             output_norm: self.gated_norm(&format!("{prefix}.shared_head.norm"))?,
-            output_head: self.linear(&format!("{prefix}.shared_head.head"))?,
+            output_head,
         })
     }
 

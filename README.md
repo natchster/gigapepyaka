@@ -82,7 +82,7 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB with the local checkpoints identified in the tables. Reported rates and times are arithmetic means. Splash uses bounded expert streaming and streaming HTTP. MLX-VLM uses the previously recorded oQ4e results; its separate Q8 attempt exceeds usable memory and has no valid result. Full conditions, ranges, cold runs, output checks, and historical results are in [benchmark evidence](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB with the local checkpoints identified in the tables. Reported rates and times are arithmetic means. Splash uses bounded expert streaming and streaming HTTP. MLX-VLM uses the previously recorded oQ4e results; its separate Q8 attempt exceeds usable memory and has no valid result. Conditional and aliased draft weights reduce Q8 post-load active memory to **37.40 GiB** ordinarily and **37.52 GiB** with NextN. Full conditions, ranges, cold runs, output checks, memory measurements, and historical results are in [benchmark evidence](docs/BENCHMARKS.md).
 
 ### Warm prefill tok/s
 
