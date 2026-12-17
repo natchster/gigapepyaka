@@ -2404,3 +2404,24 @@ The accepted Q4-draft screen used `GIGA_DFLASH_ADAPTIVE=off`, one warmup and one
 An opt-in persistent expanded-KV DFlash cache (`GIGA_DFLASH_KV_CACHE=on`) was checked in four fixed64 ABBA attempts. Every one of the 16 processes retained the golden hash and exactly 32 blocks, 216 proposals, and 31 accepted tokens. All four campaigns were rejected for external CPU spikes or mean load, so none of their timings is used. Short-context draft time did not show a useful direction even in the rejected data. The cache adds 100 KiB per committed token and remains off pending long-context evidence and bounded storage. Raw reports are `target/dflash-kv-cache-*.json` and `target/dflash-kv-cache-abba-load.json`.
 
 The normal DFlash path no longer retains a separate concatenated projected-context array after proposal construction. This removes 5 KiB per context token of redundant active storage without changing operations. Q4 quantization (`GIGA_DFLASH_QUANT=4`) and the KV cache are independent opt-ins; default DFlash remains BF16 without expanded-KV retention. No core performance table changes in this milestone.
+
+
+## 0.9.32 exact two-row NextN verification
+
+`GIGA_NEXTN_VERIFY=pair` executes the anchor and proposal through independent state chains. Each proposal layer starts from the anchor's updated attention state. Rejection commits the anchor; acceptance commits the proposal without a target rebuild. The real fixture compares every hidden row and GDN/MLA state against sequential execution, preserves fixed64 SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d`, and retains 41 blocks and 23 accepted proposals. Generic rollback tests cover immediate rejection, full acceptance, and injected target failure.
+
+The accepted oracle ABBA campaign used two warmups and three samples per process. Its accepted third attempt has 28.4% mean external CPU and no retry reasons. All outputs and acceptance counts match.
+
+| Verification | Decode tok/s | Round-trip output tok/s | Verified target positions |
+|---|---:|---:|---:|
+| Sequential NextN | **30.4** | **29.1** | 64 |
+| Pair oracle | 28.7 | 27.6 | 82 |
+
+The pair oracle is 5.4% slower and remains opt-in. It computes both rows even when anchor rejection discards the proposal. Raw reports are `target/nextn-pair-oracle-*.json` and `target/nextn-pair-oracle-abba-load.json`.
+
+`GIGA_MOE_M2=on` enables Q8 common-expert weight sharing for gate/up/down. Anchor expert blocks compute matching proposal rows; proposal-only experts remain separate. Real-shape outputs match stock MLX bitwise, including duplicated and proposal-only experts, and the complete real NextN fixture passes with this option enabled. Ordinary decode and Q4/Q6 are unchanged. All four full-kernel ABBA attempts were contention-rejected, so their timings are not used. Raw reports are `target/nextn-m2-kernel-*.json` and `target/nextn-m2-kernel-abba-load.json`. Independent `GIGA_MOE_M2=gate-up` and `down` stages isolate the projection families in the follow-up campaign. All four split-stage attempts were also contention-rejected; their contradictory raw timing episodes are not used for a dispatch decision. Raw reports are `target/nextn-m2-stage-*.json` and `target/nextn-m2-stages-load.json`. Neither option is a default or a current speed claim.
+
+
+### Fused DFlash dynamic-convolution candidate
+
+`GIGA_DFLASH_CONV=metal` executes grouped two-tap dynamic convolution in one kernel with exact BF16 coefficient/product/accumulation order and zero history at position zero. Synthetic outputs match the composed MLX path bitwise for both tap sides. The real DFlash fixture also preserves fixed64 output and acceptance. It is independent of draft quantization and KV caching. Three completed ABBA attempts were contention-rejected; the fourth remained queued behind sustained external CPU saturation and only its monitor was stopped. No timing is used or promoted. Raw reports are `target/dflash-metal-conv-*.json` and `target/dflash-metal-conv-abba-load.json`. The original MLX path remains the default.

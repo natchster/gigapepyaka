@@ -993,6 +993,71 @@ fn m1_fused_gate_up_and_shared_slot_match_stock_at_gigachat_shape_bitwise() {
 }
 
 #[test]
+fn m2_fused_gate_up_and_down_match_separate_stock_rows_bitwise() {
+    let gate = grouped_q8_linear(192, 768, 2560);
+    let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
+    let down = grouped_q8_linear_with_seed(192, 2560, 768, 2);
+    let ids = Array::from_slice(
+        &[
+            0_u32, 1, 17, 63, 64, 127, 128, 191, 0, 2, 17, 63, 65, 127, 128, 190,
+        ],
+        &[2, 8],
+    );
+    let zero = Array::from_slice(&[0_u32], &[1]);
+    let values = (0..2 * 2560)
+        .map(|index| ((index * 11 + index / 2560 * 7) % 41) as f32 * 0.0625 - 1.25)
+        .collect::<Vec<_>>();
+    let inputs = bf16_array(&values, &[2, 2560]);
+    let mut expected_hidden = Vec::new();
+    for row in 0..2 {
+        let row_ids = ids.try_index(row).unwrap();
+        let input = inputs
+            .try_index(row)
+            .unwrap()
+            .reshape(&[1, 1, 2560])
+            .unwrap();
+        let expected_gate = gate
+            .gather_mlx(&input, &row_ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        let expected_up = up
+            .gather_mlx(&input, &row_ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        expected_hidden.push(clipped_swiglu(&expected_gate, &expected_up).unwrap());
+    }
+    let expected_hidden = ops::stack(&expected_hidden, 0).unwrap();
+    let hidden = GroupedLinear::m2_fused_gate_up_q8(&gate, &up, &inputs, &ids).unwrap();
+    assert_eq!(
+        hidden.to_vec_exact::<bf16>().unwrap(),
+        expected_hidden.to_vec_exact::<bf16>().unwrap()
+    );
+
+    let mut expected = Vec::new();
+    for row in 0..2 {
+        let input = expected_hidden
+            .try_index(row)
+            .unwrap()
+            .reshape(&[8, 1, 768])
+            .unwrap();
+        expected.push(
+            down.gather_mlx(&input, &ids.try_index(row).unwrap(), None, false)
+                .unwrap()
+                .reshape(&[8, 2560])
+                .unwrap(),
+        );
+    }
+    let expected = ops::stack(&expected, 0).unwrap();
+    let actual = down.m2_down_q8(&hidden, &ids).unwrap();
+    assert_eq!(
+        actual.to_vec_exact::<bf16>().unwrap(),
+        expected.to_vec_exact::<bf16>().unwrap()
+    );
+}
+
+#[test]
 fn inverse_permutation_scatter_preserves_route_order_and_expert_outputs() {
     let routes = [
         (

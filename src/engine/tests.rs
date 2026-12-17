@@ -398,3 +398,96 @@ fn state_layout_validation_rejects_missing_mismatched_and_misaligned_layers() {
         .to_string();
     assert!(error.contains("MLA history length"), "{error}");
 }
+
+#[test]
+fn real_nextn_pair_verification_matches_sequential_golden_output() {
+    let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::var_os("GIGACHAT_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
+        });
+    let model = GigaChat4::load_with_speculation(
+        &root,
+        crate::moe::MoeBackend::GatherQmm,
+        SpeculationMode::NextN,
+    )
+    .unwrap();
+    let prompt = [
+        1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
+        24039, 128000, 128014, 128015, 127825,
+    ];
+    // The real-model lock serializes this environment-controlled fixture.
+    unsafe { std::env::remove_var("GIGA_NEXTN_VERIFY") };
+    let sequential = model
+        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::NextN)
+        .unwrap();
+    unsafe {
+        std::env::set_var("GIGA_NEXTN_VERIFY", "pair");
+        std::env::set_var("GIGA_MOE_M2", "on");
+    }
+    let paired = model
+        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::NextN)
+        .unwrap();
+    unsafe { std::env::remove_var("GIGA_NEXTN_VERIFY") };
+    assert_eq!(paired.output_ids, sequential.output_ids);
+    let bytes = paired
+        .output_ids
+        .iter()
+        .flat_map(|token| token.to_le_bytes())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d"
+    );
+    let anchor = paired.output_ids[0];
+    let mut base_state = model.initial_state().unwrap();
+    let (_, initial_hidden) = model
+        .prefill_internal(&prompt, &mut base_state, 1024, None)
+        .unwrap();
+    let mut draft_state = NextNState::new().unwrap();
+    let draft_logits = model
+        .nextn
+        .as_ref()
+        .unwrap()
+        .forward(anchor, &initial_hidden, &mut draft_state)
+        .unwrap();
+    let proposal = greedy_candidate(&draft_logits, true)
+        .unwrap()
+        .read()
+        .unwrap();
+    let mut paired_state = base_state.clone();
+    let (anchor_hidden, proposal_hidden, anchor_state) = model
+        .forward_hidden_pair(anchor, proposal, &mut paired_state)
+        .unwrap();
+    let mut sequential_state = base_state;
+    let expected_anchor_hidden = model
+        .forward_hidden_token(anchor, &mut sequential_state)
+        .unwrap();
+    let expected_anchor_state = sequential_state.clone();
+    let expected_proposal_hidden = model
+        .forward_hidden_token(proposal, &mut sequential_state)
+        .unwrap();
+    compare_array_bits(
+        "paired anchor hidden",
+        &anchor_hidden,
+        &expected_anchor_hidden,
+    );
+    compare_array_bits(
+        "paired proposal hidden",
+        &proposal_hidden,
+        &expected_proposal_hidden,
+    );
+    compare_generation_states(&anchor_state, &expected_anchor_state);
+    compare_generation_states(&paired_state, &sequential_state);
+    unsafe { std::env::remove_var("GIGA_MOE_M2") };
+
+    let sequential = sequential.speculation.unwrap();
+    let paired = paired.speculation.unwrap();
+    assert_eq!(paired.blocks, sequential.blocks);
+    assert_eq!(paired.proposed_tokens, sequential.proposed_tokens);
+    assert_eq!(paired.accepted_tokens, sequential.accepted_tokens);
+    assert_eq!(paired.verified_positions, 82);
+}

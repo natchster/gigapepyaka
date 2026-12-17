@@ -1,4 +1,7 @@
+mod metal;
+
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{self, File},
     io::Read,
@@ -7,7 +10,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use mlx_rs::{
-    Array, Dtype, array, nn, ops,
+    Array, Dtype, array,
+    fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
+    nn, ops,
     ops::indexing::{IntoStrideBy, TryIndexOp},
     transforms,
 };
@@ -556,6 +561,23 @@ fn dynamic_convolution(
     base_kernel: &Array,
     side: usize,
 ) -> Result<Array> {
+    if dflash_metal_convolution_enabled() && x.dtype() == Dtype::Bfloat16 {
+        dynamic_convolution_metal(x, delta, base_kernel, side)
+    } else {
+        dynamic_convolution_mlx(x, delta, base_kernel, side)
+    }
+}
+
+fn dflash_metal_convolution_enabled() -> bool {
+    std::env::var("GIGA_DFLASH_CONV").as_deref() == Ok("metal")
+}
+
+fn dynamic_convolution_dimensions(
+    x: &Array,
+    delta: &Array,
+    base_kernel: &Array,
+    side: usize,
+) -> Result<(i32, i32, i32, i32)> {
     if x.ndim() != 2 || delta.ndim() != 3 || delta.shape()[1] != 2 {
         bail!("invalid DFlash dynamic-convolution input shapes");
     }
@@ -575,6 +597,70 @@ fn dynamic_convolution(
     if *sides != 2 || *taps != 2 || *base_width != width || side >= 2 {
         bail!("invalid DFlash base-kernel shape or side");
     }
+    Ok((length, width, groups, group_width))
+}
+
+fn dynamic_convolution_metal(
+    x: &Array,
+    delta: &Array,
+    base_kernel: &Array,
+    side: usize,
+) -> Result<Array> {
+    let (length, width, groups, group_width) =
+        dynamic_convolution_dimensions(x, delta, base_kernel, side)?;
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_dflash_dynamic_convolution",
+                &["x", "dyn", "base"],
+                &["out"],
+                metal::DYNAMIC_CONVOLUTION,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: the grid has one thread for every output element.
+            cached.as_ref().unwrap().apply(
+                &[x, delta, base_kernel],
+                &[MetalKernelOutput {
+                    shape: vec![length, width],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (length * width, 1, 1),
+                (256, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("T".into(), TemplateArg::Dtype(Dtype::Bfloat16)),
+                        ("H".into(), TemplateArg::Int(width)),
+                        ("L".into(), TemplateArg::Int(length)),
+                        ("GS".into(), TemplateArg::Int(group_width)),
+                        ("G".into(), TemplateArg::Int(groups)),
+                        ("KS".into(), TemplateArg::Int(2)),
+                        ("SIDE".into(), TemplateArg::Int(side as i32)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
+
+fn dynamic_convolution_mlx(
+    x: &Array,
+    delta: &Array,
+    base_kernel: &Array,
+    side: usize,
+) -> Result<Array> {
+    let (length, width, groups, group_width) =
+        dynamic_convolution_dimensions(x, delta, base_kernel, side)?;
     let blocks = x.reshape(&[length, groups, group_width])?;
     let zeros = ops::zeros_like(&blocks.try_index(0..1)?)?;
     let shifted = ops::concatenate(&[&zeros, &blocks.try_index(0..length - 1)?], 0)?;

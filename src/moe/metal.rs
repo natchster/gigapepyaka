@@ -465,6 +465,176 @@ if (lane == 0) {
 }
 "#;
 
+pub(super) const M2_GATE_UP_Q8: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 2560;
+constexpr int N = 768;
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int block = threadgroup_position_in_grid.y;
+const int slot = block / (N / (2 * RPS));
+const int token = slot / 8;
+const int source_slot = slot % 8;
+const int out_row = (block % (N / (2 * RPS))) * (2 * RPS) + simd * RPS;
+const size_t expert = ids[slot];
+int other_slot = -1;
+if (token == 0) {
+    for (int j = 0; j < 8; ++j) {
+        if (ids[8 + j] == expert) other_slot = j;
+    }
+} else {
+    for (int j = 0; j < 8; ++j) {
+        if (ids[j] == expert) return;
+    }
+    other_slot = source_slot;
+}
+const bool active0 = token == 0;
+const bool active1 = token == 1 || other_slot >= 0;
+const int out_slots[2] = {source_slot, other_slot};
+const device uint8_t* gate_w = (const device uint8_t*)w_gate +
+    (expert * N + out_row) * K + lane * 8;
+const device uint8_t* up_w = (const device uint8_t*)w_up +
+    (expert * N + out_row) * K + lane * 8;
+const device bfloat* gate_s = s_gate + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* gate_b = b_gate + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* up_s = s_up + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* up_b = b_up + (expert * N + out_row) * (K / GS) + lane / 8;
+float result[2][2 * RPS];
+for (int token = 0; token < 2; ++token)
+    for (int row = 0; row < 2 * RPS; ++row) result[token][row] = 0.0f;
+for (int k = 0; k < K; k += 256) {
+    float xv[2][8];
+    float sum[2] = {0.0f, 0.0f};
+    for (int token = 0; token < 2; ++token) {
+        if ((token == 0 ? active0 : active1)) {
+            const device bfloat* tx = x + token * K + k + lane * 8;
+            for (int i = 0; i < 8; ++i) {
+                sum[token] += tx[i];
+                xv[token][i] = tx[i];
+            }
+        }
+    }
+    for (int row = 0; row < 2 * RPS; ++row) {
+        const bool is_gate = row < RPS;
+        const int r = is_gate ? row : row - RPS;
+        const device uint8_t* weights = (is_gate ? gate_w : up_w) + r * K;
+        const float scale = float((is_gate ? gate_s : up_s)[r * (K / GS)]);
+        const float bias = float((is_gate ? gate_b : up_b)[r * (K / GS)]);
+        float accum[2] = {0.0f, 0.0f};
+        for (int i = 0; i < 8; ++i) {
+            if (active0) accum[0] += xv[0][i] * weights[i];
+            if (active1) accum[1] += xv[1][i] * weights[i];
+        }
+        if (active0) result[0][row] += scale * accum[0] + sum[0] * bias;
+        if (active1) result[1][row] += scale * accum[1] + sum[1] * bias;
+    }
+    gate_w += 256;
+    up_w += 256;
+    gate_s += 4;
+    gate_b += 4;
+    up_s += 4;
+    up_b += 4;
+}
+for (int token = 0; token < 2; ++token)
+    for (int row = 0; row < 2 * RPS; ++row)
+        result[token][row] = simd_sum(result[token][row]);
+if (lane == 0) {
+    for (int token = 0; token < 2; ++token) {
+        if (!(token == 0 ? active0 : active1)) continue;
+        for (int row = 0; row < RPS; ++row) {
+            bfloat gate = bfloat(result[token][row]);
+            bfloat up = bfloat(result[token][row + RPS]);
+            gate = metal::min(gate, bfloat(10.0f));
+            up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+            const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
+            const bfloat silu = gate * sigmoid;
+            hidden[(token * 8 + out_slots[token]) * N + out_row + row] = silu * up;
+        }
+    }
+}
+"#;
+
+pub(super) const M2_DOWN_Q8: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 768;
+constexpr int N = 2560;
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int block = threadgroup_position_in_grid.y;
+const int slot = block / (N / (2 * RPS));
+const int token = slot / 8;
+const int source_slot = slot % 8;
+const int out_row = (block % (N / (2 * RPS))) * (2 * RPS) + simd * RPS;
+const size_t expert = ids[slot];
+int other_slot = -1;
+if (token == 0) {
+    for (int j = 0; j < 8; ++j) {
+        if (ids[8 + j] == expert) other_slot = j;
+    }
+} else {
+    for (int j = 0; j < 8; ++j) {
+        if (ids[j] == expert) return;
+    }
+    other_slot = source_slot;
+}
+const bool active0 = token == 0;
+const bool active1 = token == 1 || other_slot >= 0;
+const int out_slots[2] = {source_slot, other_slot};
+const device uint8_t* weight = (const device uint8_t*)w +
+    (expert * N + out_row) * K + lane * 8;
+const device bfloat* scale_ptr = scales + (expert * N + out_row) * (K / GS) + lane / 8;
+const device bfloat* bias_ptr = biases + (expert * N + out_row) * (K / GS) + lane / 8;
+float result[2][RPS];
+for (int token = 0; token < 2; ++token)
+    for (int row = 0; row < RPS; ++row) result[token][row] = 0.0f;
+for (int k = 0; k < K; k += 256) {
+    float xv[2][8];
+    float sum[2] = {0.0f, 0.0f};
+    for (int token = 0; token < 2; ++token) {
+        if ((token == 0 ? active0 : active1)) {
+            const device bfloat* tx = x + (token * 8 + out_slots[token]) * K + k + lane * 8;
+            for (int i = 0; i < 8; ++i) {
+                sum[token] += tx[i];
+                xv[token][i] = tx[i];
+            }
+        }
+    }
+    for (int row = 0; row < RPS; ++row) {
+        const device uint8_t* weights = weight + row * K;
+        const float scale = float(scale_ptr[row * (K / GS)]);
+        const float bias = float(bias_ptr[row * (K / GS)]);
+        float accum[2] = {0.0f, 0.0f};
+        for (int i = 0; i < 8; ++i) {
+            if (active0) accum[0] += xv[0][i] * weights[i];
+            if (active1) accum[1] += xv[1][i] * weights[i];
+        }
+        if (active0) result[0][row] += scale * accum[0] + sum[0] * bias;
+        if (active1) result[1][row] += scale * accum[1] + sum[1] * bias;
+    }
+    weight += 256;
+    scale_ptr += 4;
+    bias_ptr += 4;
+}
+for (int token = 0; token < 2; ++token)
+    for (int row = 0; row < RPS; ++row)
+        result[token][row] = simd_sum(result[token][row]);
+if (lane == 0) {
+    for (int token = 0; token < 2; ++token) {
+        if (!(token == 0 ? active0 : active1)) continue;
+        for (int row = 0; row < RPS; ++row) {
+            out[(token * 8 + out_slots[token]) * N + out_row + row] = bfloat(result[token][row]);
+        }
+    }
+}
+"#;
+
 pub(super) const M1_GATE_UP_WITH_SHARED_AFFINE: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).

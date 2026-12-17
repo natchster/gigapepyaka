@@ -164,6 +164,15 @@ fn dynamic_convolution_uses_zero_prefix_and_both_taps_per_group() {
         other.to_vec_cast::<f32>().unwrap(),
         [-1.0, 2.0, 1.5, -2.0, -0.25, 11.5, -0.75, -13.0]
     );
+    for side in 0..2 {
+        let actual = dynamic_convolution_metal(&x, &delta, &base, side).unwrap();
+        let expected = dynamic_convolution_mlx(&x, &delta, &base, side).unwrap();
+        assert_eq!(
+            actual.to_vec_exact::<bf16>().unwrap(),
+            expected.to_vec_exact::<bf16>().unwrap(),
+            "Metal convolution differs for side {side}"
+        );
+    }
 }
 
 #[test]
@@ -349,10 +358,17 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
     let cached_dflash = model
         .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
-    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
+    unsafe {
+        std::env::remove_var("GIGA_DFLASH_KV_CACHE");
+        std::env::set_var("GIGA_DFLASH_CONV", "metal");
+    }
+    let metal_dflash = model
+        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
+        .unwrap();
+    unsafe { std::env::remove_var("GIGA_DFLASH_CONV") };
     let expected_prefix = [9375, 10383, 2356, 3712, 783, 21900, 16];
     let tokenizer = LocalTokenizer::load(model.package()).unwrap();
-    for result in [&ordinary, &dflash, &cached_dflash] {
+    for result in [&ordinary, &dflash, &cached_dflash, &metal_dflash] {
         assert_eq!(result.output_ids[..7], expected_prefix);
         assert_eq!(
             tokenizer.decode(&result.output_ids[..7]).unwrap(),
@@ -379,6 +395,16 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
     );
     assert_eq!(
         cached_telemetry.accepted_tokens,
+        dflash_telemetry.accepted_tokens
+    );
+    let metal_telemetry = metal_dflash.speculation.as_ref().unwrap();
+    assert_eq!(metal_telemetry.blocks, dflash_telemetry.blocks);
+    assert_eq!(
+        metal_telemetry.proposed_tokens,
+        dflash_telemetry.proposed_tokens
+    );
+    assert_eq!(
+        metal_telemetry.accepted_tokens,
         dflash_telemetry.accepted_tokens
     );
     assert!(

@@ -57,12 +57,23 @@ struct Verification<H> {
     verified_positions: usize,
 }
 
+#[derive(Debug)]
+pub struct PairedTarget<S, H> {
+    pub anchor_prediction: u32,
+    pub anchor_hidden: H,
+    pub proposal_prediction: u32,
+    pub proposal_hidden: H,
+    pub anchor_state: S,
+    pub proposal_state: S,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PendingToken {
     Correction,
     Bonus,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_speculative<S, D, H>(
     initial_token: u32,
     initial_hidden: H,
@@ -70,8 +81,10 @@ pub fn generate_speculative<S, D, H>(
     draft_state: &mut D,
     max_tokens: usize,
     eos_token_id: u32,
+    paired: bool,
     mut propose: impl FnMut(u32, &H, &mut D) -> Result<Vec<u32>>,
     mut target: impl FnMut(u32, &mut S) -> Result<(u32, H)>,
+    mut target_pair: impl FnMut(u32, u32, &mut S) -> Result<PairedTarget<S, H>>,
     mut commit_anchor: impl FnMut(&H, &mut D) -> Result<()>,
     mut replay: impl FnMut(u32, &H, &mut D) -> Result<()>,
     mut on_token: impl FnMut(u32) -> Result<()>,
@@ -112,8 +125,11 @@ where
         }
 
         let verification_start = Instant::now();
-        let verification =
-            verify_block(token, &proposals, eos_token_id, target_state, &mut target)?;
+        let verification = if paired && proposals.len() == 1 && proposals[0] != eos_token_id {
+            verify_block_pair(token, proposals[0], target_state, &mut target_pair)?
+        } else {
+            verify_block(token, &proposals, eos_token_id, target_state, &mut target)?
+        };
         telemetry.verification_seconds += verification_start.elapsed().as_secs_f64();
         telemetry.blocks += 1;
         telemetry.proposed_tokens += proposals.len();
@@ -341,6 +357,48 @@ where
     })
 }
 
+fn verify_block_pair<S, H>(
+    anchor: u32,
+    proposal: u32,
+    state: &mut S,
+    target_pair: &mut impl FnMut(u32, u32, &mut S) -> Result<PairedTarget<S, H>>,
+) -> Result<Verification<H>>
+where
+    S: Clone,
+    H: Clone,
+{
+    let mut branch = state.clone();
+    let paired = target_pair(anchor, proposal, &mut branch)?;
+    let accepted = usize::from(paired.anchor_prediction == proposal);
+    let (next_token, final_hidden, final_state) = if accepted == 1 {
+        (
+            paired.proposal_prediction,
+            paired.proposal_hidden,
+            paired.proposal_state,
+        )
+    } else {
+        (
+            paired.anchor_prediction,
+            paired.anchor_hidden.clone(),
+            paired.anchor_state,
+        )
+    };
+    *state = final_state;
+    let replay = if accepted == 1 {
+        vec![(proposal, paired.anchor_hidden.clone())]
+    } else {
+        Vec::new()
+    };
+    Ok(Verification {
+        accepted,
+        next_token,
+        anchor_hidden: paired.anchor_hidden,
+        final_hidden,
+        replay,
+        verified_positions: 2,
+    })
+}
+
 fn verify_block<S, H>(
     anchor: u32,
     proposals: &[u32],
@@ -419,6 +477,28 @@ mod tests {
         }
     }
 
+    fn scripted_target_pair(
+        predictions: BTreeMap<u32, u32>,
+    ) -> impl FnMut(u32, u32, &mut ToyState) -> Result<PairedTarget<ToyState, u32>> {
+        move |anchor, proposal, proposal_state| {
+            let mut anchor_state = proposal_state.clone();
+            anchor_state.tokens.push(anchor);
+            anchor_state.position += 1;
+            proposal_state.tokens.push(anchor);
+            proposal_state.position += 1;
+            proposal_state.tokens.push(proposal);
+            proposal_state.position += 1;
+            Ok(PairedTarget {
+                anchor_prediction: predictions[&anchor],
+                anchor_hidden: anchor + 100,
+                proposal_prediction: predictions[&proposal],
+                proposal_hidden: proposal + 100,
+                anchor_state,
+                proposal_state: proposal_state.clone(),
+            })
+        }
+    }
+
     fn run(
         initial: u32,
         proposals: Vec<Vec<u32>>,
@@ -437,6 +517,7 @@ mod tests {
             &mut draft_state,
             max_tokens,
             eos,
+            false,
             |token, _, state| {
                 state.tokens.push(token);
                 state.position += 1;
@@ -445,6 +526,7 @@ mod tests {
                 Ok(result)
             },
             scripted_target(predictions),
+            |_, _, _| unreachable!("paired verification is disabled"),
             |_, _| Ok(()),
             |token, previous_hidden, state| {
                 state.tokens.push(token);
@@ -512,6 +594,57 @@ mod tests {
         assert_eq!(result.replay, [(11, 110)]);
         assert_eq!(result.final_hidden, 111);
         assert_eq!(result.verified_positions, 3);
+    }
+
+    #[test]
+    fn paired_rejection_commits_only_anchor_state() {
+        let predictions = predictions(&[(10, 99), (11, 12)]);
+        let mut state = ToyState::default();
+        let result =
+            verify_block_pair(10, 11, &mut state, &mut scripted_target_pair(predictions)).unwrap();
+        assert_eq!(result.accepted, 0);
+        assert_eq!(result.next_token, 99);
+        assert_eq!(result.anchor_hidden, 110);
+        assert_eq!(result.final_hidden, 110);
+        assert!(result.replay.is_empty());
+        assert_eq!(result.verified_positions, 2);
+        assert_eq!(state.tokens, [10]);
+        assert_eq!(state.position, 1);
+    }
+
+    #[test]
+    fn paired_acceptance_commits_proposal_without_rebuild() {
+        let predictions = predictions(&[(10, 11), (11, 12)]);
+        let mut state = ToyState::default();
+        let result =
+            verify_block_pair(10, 11, &mut state, &mut scripted_target_pair(predictions)).unwrap();
+        assert_eq!(result.accepted, 1);
+        assert_eq!(result.next_token, 12);
+        assert_eq!(result.anchor_hidden, 110);
+        assert_eq!(result.final_hidden, 111);
+        assert_eq!(result.replay, [(11, 110)]);
+        assert_eq!(state.tokens, [10, 11]);
+        assert_eq!(state.position, 2);
+    }
+
+    #[test]
+    fn paired_failure_leaves_original_state_untouched() {
+        let mut state = ToyState {
+            position: 7,
+            tokens: vec![7],
+        };
+        let error = verify_block_pair(10, 11, &mut state, &mut |_,
+                                                                _,
+                                                                _|
+         -> Result<
+            PairedTarget<ToyState, u32>,
+        > {
+            Err(anyhow::anyhow!("injected paired failure"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected paired failure"));
+        assert_eq!(state.tokens, [7]);
+        assert_eq!(state.position, 7);
     }
 
     #[test]
@@ -621,11 +754,13 @@ mod tests {
             &mut draft_state,
             1,
             2,
+            false,
             |_, _, _| {
                 proposals += 1;
                 Ok(vec![11])
             },
             scripted_target(predictions(&[(10, 11)])),
+            |_, _, _| unreachable!("paired verification is disabled"),
             |_, _| Ok(()),
             |_, _, _| Ok(()),
             |_| Ok(()),
@@ -655,12 +790,14 @@ mod tests {
             &mut draft_state,
             3,
             2,
+            false,
             |_, _, _| Ok(vec![99]),
             |token, state| {
                 state.tokens.push(token);
                 state.position += 1;
                 Ok((token + 1, token + 100))
             },
+            |_, _, _| unreachable!("paired verification is disabled"),
             |hidden, _| {
                 anchors.push(*hidden);
                 Ok(())

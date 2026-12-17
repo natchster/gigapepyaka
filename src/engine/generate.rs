@@ -200,6 +200,7 @@ impl GigaChat4 {
                     draft_state,
                     max_tokens,
                     eos_token_id,
+                    nextn_pair_verify_enabled(),
                     |token, hidden, draft_state| {
                         let logits = self
                             .nextn
@@ -215,6 +216,9 @@ impl GigaChat4 {
                         let logits = self.uncapped_output_logits(&hidden)?;
                         let prediction = greedy_candidate(&logits, true)?.read()?;
                         Ok((prediction, hidden))
+                    },
+                    |anchor, proposal, state| {
+                        self.forward_nextn_pair_for_greedy(anchor, proposal, state)
                     },
                     |_, _| Ok(()),
                     |token, previous_hidden, draft_state| {

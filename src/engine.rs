@@ -23,7 +23,8 @@ use crate::{
     moe::{Moe, MoeBackend},
     ops::{GatedNorm, Linear, Mlp, soft_cap_logits},
     speculation::{
-        SpeculationMode, SpeculationTelemetry, generate_speculative, generate_speculative_dflash,
+        PairedTarget, SpeculationMode, SpeculationTelemetry, generate_speculative,
+        generate_speculative_dflash,
     },
 };
 
@@ -108,6 +109,58 @@ impl DecoderLayer {
         Ok(self
             .post_feedforward_layernorm
             .forward_residual(&feedforward, &x)?)
+    }
+
+    fn forward_pair(
+        &self,
+        anchor: &Array,
+        proposal: &Array,
+        anchor_state: &mut LayerState,
+        proposal_state: &mut LayerState,
+    ) -> Result<(Array, Array)> {
+        let anchor_normalized = self.input_layernorm.forward(anchor)?;
+        let proposal_normalized = self.input_layernorm.forward(proposal)?;
+        let anchor_attention = match (&self.attention, &mut *anchor_state) {
+            (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
+                attention.decode(&anchor_normalized, state)?
+            }
+            (Attention::Mla(attention), LayerState::Mla(state)) => {
+                attention.decode_token_with_rotary(&anchor_normalized, state, None)?
+            }
+            _ => bail!("layer attention and generation state types do not match"),
+        };
+        *proposal_state = anchor_state.clone();
+        let proposal_attention = match (&self.attention, proposal_state) {
+            (Attention::GatedDeltaNet(attention), LayerState::GatedDeltaNet(state)) => {
+                attention.decode(&proposal_normalized, state)?
+            }
+            (Attention::Mla(attention), LayerState::Mla(state)) => {
+                attention.decode_token_with_rotary(&proposal_normalized, state, None)?
+            }
+            _ => bail!("layer attention and generation state types do not match"),
+        };
+        let anchor = self
+            .post_self_attn_layernorm
+            .forward_residual(&anchor_attention, anchor)?;
+        let proposal = self
+            .post_self_attn_layernorm
+            .forward_residual(&proposal_attention, proposal)?;
+        let anchor_normalized = self.post_attention_layernorm.forward(&anchor)?;
+        let proposal_normalized = self.post_attention_layernorm.forward(&proposal)?;
+        let (anchor_feedforward, proposal_feedforward) = match &self.feedforward {
+            FeedForward::Dense(mlp) => (
+                mlp.forward(&anchor_normalized)?,
+                mlp.forward(&proposal_normalized)?,
+            ),
+            FeedForward::MoE(moe) => moe.forward_pair(&anchor_normalized, &proposal_normalized)?,
+        };
+        let anchor = self
+            .post_feedforward_layernorm
+            .forward_residual(&anchor_feedforward, &anchor)?;
+        let proposal = self
+            .post_feedforward_layernorm
+            .forward_residual(&proposal_feedforward, &proposal)?;
+        Ok((anchor, proposal))
     }
 
     fn forward_chunk(
@@ -777,6 +830,78 @@ impl GigaChat4 {
             following = candidate;
         }
         Ok(false)
+    }
+
+    fn forward_nextn_pair_for_greedy(
+        &self,
+        anchor: u32,
+        proposal: u32,
+        state: &mut GenerationState,
+    ) -> Result<PairedTarget<GenerationState, Array>> {
+        let (anchor_hidden, proposal_hidden, anchor_state) =
+            self.forward_hidden_pair(anchor, proposal, state)?;
+        let anchor_candidate =
+            greedy_candidate(&self.uncapped_output_logits(&anchor_hidden)?, true)?;
+        let proposal_candidate =
+            greedy_candidate(&self.uncapped_output_logits(&proposal_hidden)?, true)?;
+        transforms::async_eval([
+            &anchor_candidate.valid,
+            &anchor_candidate.token,
+            &proposal_candidate.valid,
+            &proposal_candidate.token,
+        ])?;
+        Ok(PairedTarget {
+            anchor_prediction: anchor_candidate.read()?,
+            anchor_hidden,
+            proposal_prediction: proposal_candidate.read()?,
+            proposal_hidden,
+            anchor_state,
+            proposal_state: state.clone(),
+        })
+    }
+
+    fn forward_hidden_pair(
+        &self,
+        anchor: u32,
+        proposal: u32,
+        state: &mut GenerationState,
+    ) -> Result<(Array, Array, GenerationState)> {
+        validate_token(anchor)?;
+        validate_token(proposal)?;
+        self.validate_state(state)?;
+        let position = state.position;
+        let anchor_index = Array::from_slice(&[anchor], &[1]);
+        let proposal_index = Array::from_slice(&[proposal], &[1]);
+        let mut anchor_hidden = self
+            .embeddings
+            .take_axis(&anchor_index, 0)?
+            .reshape(&[HIDDEN_SIZE])?;
+        let mut proposal_hidden = self
+            .embeddings
+            .take_axis(&proposal_index, 0)?
+            .reshape(&[HIDDEN_SIZE])?;
+        let mut anchor_state = state.clone();
+        for (layer, (anchor_layer_state, proposal_layer_state)) in self
+            .layers
+            .iter()
+            .zip(anchor_state.layers.iter_mut().zip(&mut state.layers))
+        {
+            let (next_anchor, next_proposal) = layer.forward_pair(
+                &anchor_hidden,
+                &proposal_hidden,
+                anchor_layer_state,
+                proposal_layer_state,
+            )?;
+            anchor_hidden = next_anchor;
+            proposal_hidden = next_proposal;
+        }
+        anchor_state.position = position
+            .checked_add(1)
+            .context("generation position overflow")?;
+        state.position = position
+            .checked_add(2)
+            .context("generation position overflow")?;
+        Ok((anchor_hidden, proposal_hidden, anchor_state))
     }
 
     fn forward_hidden_token(&self, token: u32, state: &mut GenerationState) -> Result<Array> {
@@ -1531,6 +1656,10 @@ fn pipelined_prefill_decode_enabled(warm_prefill: bool) -> bool {
 fn prefix_cache_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_PREFIX_CACHE").as_deref() == Ok("on"))
+}
+
+fn nextn_pair_verify_enabled() -> bool {
+    std::env::var("GIGA_NEXTN_VERIFY").as_deref() == Ok("pair")
 }
 
 fn dflash_hybrid_verify_enabled() -> bool {

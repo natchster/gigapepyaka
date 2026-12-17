@@ -480,6 +480,106 @@ impl GroupedLinear {
         })
     }
 
+    fn m2_fused_gate_up_q8(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
+        assert_eq!(gate.bits, 8);
+        assert_eq!(up.bits, 8);
+        assert_eq!(x.shape(), [2, 2560]);
+        assert_eq!(x.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [2, 8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        let rps = m1_gate_up_rps(8);
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_m2_gate_up_q8",
+                    &[
+                        "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
+                    ],
+                    &["hidden"],
+                    metal::M2_GATE_UP_Q8,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let mut outputs = unsafe {
+                // SAFETY: every active slot is written exactly once by its expert block.
+                cached.as_ref().unwrap().apply(
+                    &[
+                        x,
+                        &gate.weight,
+                        &gate.scales,
+                        &gate.biases,
+                        &up.weight,
+                        &up.scales,
+                        &up.biases,
+                        ids,
+                    ],
+                    &[MetalKernelOutput {
+                        shape: vec![2, 8, 768],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32, 16 * 768 / rps, 1),
+                    (32, 2, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        })
+    }
+
+    fn m2_down_q8(&self, x: &Array, ids: &Array) -> Result<Array> {
+        assert_eq!(self.bits, 8);
+        assert_eq!(x.shape(), [2, 8, 768]);
+        assert_eq!(x.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [2, 8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        let rps = m1_gate_up_rps(8);
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_m2_down_q8",
+                    &["x", "w", "scales", "biases", "ids"],
+                    &["out"],
+                    metal::M2_DOWN_Q8,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let mut outputs = unsafe {
+                // SAFETY: duplicate experts share one block and every active output row is written once.
+                cached.as_ref().unwrap().apply(
+                    &[x, &self.weight, &self.scales, &self.biases, ids],
+                    &[MetalKernelOutput {
+                        shape: vec![2, 8, 2560],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32, 16 * 2560 / rps, 1),
+                    (32, 2, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        })
+    }
+
     fn m1_fused_gate_up_with_shared(
         gate: &Self,
         up: &Self,
@@ -941,14 +1041,32 @@ impl GroupedExperts {
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
-    fn forward_gather_m1_fused_gate_up(&self, x: &Array, ids: &Array) -> Result<Array> {
+    fn gather_m1_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
         if !matches!(self.gate_proj.bits, 6 | 8) {
-            return self.forward_gather(x, ids);
+            return self.gather_hidden(x, ids);
         }
-        let hidden = GroupedLinear::m1_fused_gate_up(&self.gate_proj, &self.up_proj, x, ids)?
-            .reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1])?;
+        GroupedLinear::m1_fused_gate_up(&self.gate_proj, &self.up_proj, x, ids)?.reshape(&[
+            EXPERTS_PER_TOKEN as i32,
+            1,
+            -1,
+        ])
+    }
+
+    fn forward_gather_m1_fused_gate_up(&self, x: &Array, ids: &Array) -> Result<Array> {
+        let hidden = self.gather_m1_hidden(x, ids)?;
+        self.forward_down(&hidden, ids)
+    }
+
+    fn gather_m2_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
+        if self.gate_proj.bits != 8 {
+            return Err(Exception::custom("M=2 fused dispatch requires Q8 experts"));
+        }
+        GroupedLinear::m2_fused_gate_up_q8(&self.gate_proj, &self.up_proj, x, ids)
+    }
+
+    fn forward_down(&self, hidden: &Array, ids: &Array) -> Result<Array> {
         self.down_proj
-            .gather(&hidden, ids, None, false)?
+            .gather(hidden, ids, None, false)?
             .reshape(&[EXPERTS_PER_TOKEN as i32, -1])
     }
 
@@ -1317,6 +1435,42 @@ impl RoutedExperts {
         }
     }
 
+    fn gather_m1_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "M=1 fused dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.gather_m1_hidden(x, ids),
+        }
+    }
+
+    fn gather_m2_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "M=2 fused dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.gather_m2_hidden(x, ids),
+        }
+    }
+
+    fn forward_down(&self, hidden: &Array, ids: &Array) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "grouped down dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.forward_down(hidden, ids),
+        }
+    }
+
+    fn forward_gather_m2_down(&self, hidden: &Array, ids: &Array) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "M=2 down dispatch requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.down_proj.m2_down_q8(hidden, ids),
+        }
+    }
+
     fn forward_gather_m1_fused_gate_up_with_shared(
         &self,
         x: &Array,
@@ -1356,6 +1510,23 @@ impl RoutedExperts {
             )),
             ExpertStorage::Grouped(experts) => experts.forward_gather_chunk(x, ids, warm_prefill),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum M2Mode {
+    Off,
+    Full,
+    GateUp,
+    Down,
+}
+
+fn m2_mode() -> M2Mode {
+    match std::env::var("GIGA_MOE_M2").as_deref() {
+        Ok("on" | "full") => M2Mode::Full,
+        Ok("gate-up") => M2Mode::GateUp,
+        Ok("down") => M2Mode::Down,
+        _ => M2Mode::Off,
     }
 }
 
@@ -1494,6 +1665,71 @@ impl Moe {
         let output = routed.add(shared)?;
         profile_moe_phase(profile_call, "total", &[&output], total_start)?;
         Ok(output)
+    }
+
+    pub fn forward_pair(&self, anchor: &Array, proposal: &Array) -> Result<(Array, Array)> {
+        let mode = m2_mode();
+        if mode != M2Mode::Off
+            && self.backend == MoeBackend::GatherQmm
+            && self.decode_warm.get()
+            && self.shared_expert.gate_proj.bits() == 8
+        {
+            let route = |x: &Array| {
+                if router_moe_decode_enabled() {
+                    self.router.route_fused(x)
+                } else {
+                    self.router.route(x)
+                }
+            };
+            let anchor_routing = route(anchor)?;
+            let proposal_routing = route(proposal)?;
+            let ids = ops::stack(
+                &[anchor_routing.ids.clone(), proposal_routing.ids.clone()],
+                0,
+            )?;
+            let inputs = ops::stack(&[anchor.clone(), proposal.clone()], 0)?;
+            let hidden = if matches!(mode, M2Mode::Full | M2Mode::GateUp) {
+                self.experts.gather_m2_hidden(&inputs, &ids)?
+            } else {
+                let anchor_hidden = self
+                    .experts
+                    .gather_m1_hidden(anchor, &anchor_routing.ids)?
+                    .reshape(&[8, 768])?;
+                let proposal_hidden = self
+                    .experts
+                    .gather_m1_hidden(proposal, &proposal_routing.ids)?
+                    .reshape(&[8, 768])?;
+                ops::stack(&[anchor_hidden, proposal_hidden], 0)?
+            };
+            let experts = if matches!(mode, M2Mode::Full | M2Mode::Down) {
+                self.experts.forward_gather_m2_down(&hidden, &ids)?
+            } else {
+                let anchor_experts = self.experts.forward_down(
+                    &hidden.try_index(0)?.reshape(&[8, 1, 768])?,
+                    &anchor_routing.ids,
+                )?;
+                let proposal_experts = self.experts.forward_down(
+                    &hidden.try_index(1)?.reshape(&[8, 1, 768])?,
+                    &proposal_routing.ids,
+                )?;
+                ops::stack(&[anchor_experts, proposal_experts], 0)?
+            }
+            .as_dtype(Dtype::Float32)?;
+            let combine = |row: i32, x: &Array, routing: &Routing| {
+                let routed = experts
+                    .try_index(row)?
+                    .multiply(routing.weights.try_index((.., NewAxis))?)?
+                    .sum_axis(0, false)?
+                    .as_dtype(Dtype::Bfloat16)?;
+                let shared = self.shared_expert.forward(x)?;
+                routed.add(shared)
+            };
+            return Ok((
+                combine(0, anchor, &anchor_routing)?,
+                combine(1, proposal, &proposal_routing)?,
+            ));
+        }
+        Ok((self.forward(anchor)?, self.forward(proposal)?))
     }
 
     /// Executes a `[tokens, hidden]` chunk and returns `[tokens, hidden]` in input order.
