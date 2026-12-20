@@ -332,6 +332,8 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
         .unwrap_or_else(|| {
             PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
         });
+    // The real-model lock serializes this environment-controlled fixture.
+    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "absorbed") };
     let model = GigaChat4::load_with_speculation(
         &root,
         crate::moe::MoeBackend::GatherQmm,
@@ -343,6 +345,7 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
             root.display()
         )
     });
+    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
     let prompt = [
         1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
         24039, 128000, 128014, 128015, 127825,
@@ -477,6 +480,22 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
         .unwrap();
     unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
     assert_eq!(window_sparse.output_ids, ordinary_sparse.output_ids);
+    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "latent") };
+    let latent_sparse = model
+        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
+        .unwrap();
+    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "absorbed") };
+    let absorbed_sparse = model
+        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
+        .unwrap();
+    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
+    assert_eq!(latent_sparse.output_ids, ordinary_sparse.output_ids);
+    assert_eq!(absorbed_sparse.output_ids, ordinary_sparse.output_ids);
+    let actual = latent_sparse.speculation.as_ref().unwrap();
+    let expected = window_sparse.speculation.as_ref().unwrap();
+    assert_eq!(actual.blocks, expected.blocks);
+    assert_eq!(actual.proposed_tokens, expected.proposed_tokens);
+    assert_eq!(actual.accepted_tokens, expected.accepted_tokens);
 
     let mut invalid_prompt = prompt[..1025].to_vec();
     invalid_prompt[1024] = crate::engine::VOCAB_SIZE;

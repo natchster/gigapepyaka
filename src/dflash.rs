@@ -54,6 +54,61 @@ struct DynamicConv {
 }
 
 #[derive(Debug, Clone)]
+struct DraftSplitKv {
+    embed_q: Array,
+    unembed_out: Array,
+}
+
+impl DraftSplitKv {
+    fn new(linear: &Linear) -> Result<Self> {
+        let weight = match linear {
+            Linear::Dense { weight } => weight.clone(),
+            Linear::Affine {
+                weight,
+                scales,
+                biases,
+                bits,
+            } => ops::dequantize(
+                weight,
+                scales,
+                Some(biases),
+                ops::DequantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(i32::from(*bits)),
+                },
+            )?,
+        };
+        let weight = weight.reshape(&[HEADS, NOPE + VALUE, KV_RANK])?;
+        let embed_q = weight
+            .try_index((.., 0..NOPE, ..))?
+            .swap_axes(-1, -2)?
+            .contiguous()?;
+        let unembed_out = weight.try_index((.., NOPE.., ..))?.contiguous()?;
+        transforms::eval([&embed_q, &unembed_out])?;
+        Ok(Self {
+            embed_q,
+            unembed_out,
+        })
+    }
+
+    fn embed_query(&self, query: &Array) -> Result<Array> {
+        Ok(query
+            .transpose_axes(&[1, 0, 2])?
+            .matmul(self.embed_q.swap_axes(-1, -2)?)?
+            .transpose_axes(&[1, 0, 2])?)
+    }
+
+    fn unembed_output(&self, attended: &Array) -> Result<Array> {
+        Ok(attended
+            .transpose_axes(&[1, 0, 2])?
+            .matmul(self.unembed_out.swap_axes(-1, -2)?)?
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[DFLASH_BLOCK_SIZE as i32, HEADS * VALUE])?)
+    }
+}
+
+#[derive(Debug, Clone)]
 struct DraftAttention {
     q_a_proj: Linear,
     q_a_layernorm: GatedNorm,
@@ -61,6 +116,7 @@ struct DraftAttention {
     kv_a_proj_with_mqa: Linear,
     kv_a_layernorm: GatedNorm,
     kv_b_proj: Linear,
+    split_kv: Option<DraftSplitKv>,
     gate_proj: Linear,
     o_proj: Linear,
 }
@@ -178,12 +234,16 @@ enum DFlashKvCacheMode {
     Off,
     Full,
     Window,
+    Latent,
+    Absorbed,
 }
 
 #[derive(Debug, Default)]
 struct DFlashAttentionCache {
     keys: Option<Array>,
     values: Option<Array>,
+    latent: Option<Array>,
+    rope: Option<Array>,
     start: usize,
     len: usize,
 }
@@ -315,6 +375,12 @@ impl DFlashDraft {
         let mut layers = Vec::with_capacity(5);
         for index in 0..5 {
             let prefix = format!("layers.{index}");
+            let kv_b_proj = weights.linear(&format!("{prefix}.self_attn.kv_b_proj"))?;
+            let split_kv = if dflash_kv_cache_mode() == DFlashKvCacheMode::Absorbed {
+                Some(DraftSplitKv::new(&kv_b_proj)?)
+            } else {
+                None
+            };
             layers.push(DraftLayer {
                 input_layernorm: weights.gated_norm(&format!("{prefix}.input_layernorm"))?,
                 attention_conv: weights.dynamic_conv(&format!("{prefix}.attention_conv"))?,
@@ -327,7 +393,8 @@ impl DFlashDraft {
                         .linear(&format!("{prefix}.self_attn.kv_a_proj_with_mqa"))?,
                     kv_a_layernorm: weights
                         .gated_norm(&format!("{prefix}.self_attn.kv_a_layernorm"))?,
-                    kv_b_proj: weights.linear(&format!("{prefix}.self_attn.kv_b_proj"))?,
+                    kv_b_proj,
+                    split_kv,
                     gate_proj: weights.linear(&format!("{prefix}.self_attn.gate_proj"))?,
                     o_proj: weights.linear(&format!("{prefix}.self_attn.o_proj"))?,
                 },
@@ -454,12 +521,28 @@ impl DFlashDraft {
         let window_start = match mode {
             DFlashKvCacheMode::Off => unreachable!(),
             DFlashKvCacheMode::Full => 0,
-            DFlashKvCacheMode::Window => context_len.saturating_sub(DFLASH_KV_WINDOW),
+            DFlashKvCacheMode::Window | DFlashKvCacheMode::Latent | DFlashKvCacheMode::Absorbed => {
+                context_len.saturating_sub(DFLASH_KV_WINDOW)
+            }
         };
         if cache.len > context_len || cache.start > window_start {
             bail!("DFlash attention cache is inconsistent with the committed context");
         }
         let query = self.attention_query(x, context_len as i32, weights)?;
+        if matches!(
+            mode,
+            DFlashKvCacheMode::Latent | DFlashKvCacheMode::Absorbed
+        ) {
+            return self.attention_cached_latent(
+                x,
+                context,
+                &query,
+                weights,
+                cache,
+                window_start,
+                mode == DFlashKvCacheMode::Absorbed,
+            );
+        }
         let projection_start = if cache.len == 0 {
             window_start
         } else {
@@ -498,6 +581,118 @@ impl DFlashDraft {
         cache.start = window_start;
         cache.len = context_len;
         self.attention_output(x, &query, &keys, &values, weights)
+    }
+
+    fn attention_cached_latent(
+        &self,
+        x: &Array,
+        context: &Array,
+        query: &Array,
+        weights: &DraftAttention,
+        cache: &mut DFlashAttentionCache,
+        window_start: usize,
+        absorbed: bool,
+    ) -> Result<Array> {
+        let context_len = context.shape()[0] as usize;
+        let projection_start = if cache.len == 0 {
+            window_start
+        } else {
+            cache.len
+        };
+        let new_context = context.try_index(projection_start as i32..)?;
+        let combined = ops::concatenate(&[&new_context, x], 0)?;
+        let (new_latent, new_rope) =
+            self.project_latent_history(&combined, projection_start as i32, weights)?;
+        let (latent, rope) = match (&cache.latent, &cache.rope) {
+            (Some(latent), Some(rope)) if cache.len > 0 => (
+                ops::concatenate(&[latent, &new_latent], 0)?,
+                ops::concatenate(&[rope, &new_rope], 0)?,
+            ),
+            (None, None) if cache.len == 0 => (new_latent, new_rope),
+            _ => bail!("DFlash latent attention cache is inconsistent"),
+        };
+        let drop = if cache.len == 0 {
+            0
+        } else {
+            window_start - cache.start
+        };
+        let latent = if drop > 0 {
+            latent.try_index(drop as i32..)?
+        } else {
+            latent
+        };
+        let rope = if drop > 0 {
+            rope.try_index(drop as i32..)?
+        } else {
+            rope
+        };
+        let committed_end = latent.shape()[0] - DFLASH_BLOCK_SIZE as i32;
+        cache.latent = Some(latent.try_index(..committed_end)?);
+        cache.rope = Some(rope.try_index(..committed_end)?);
+        cache.start = window_start;
+        cache.len = context_len;
+        if absorbed {
+            self.attention_absorbed(x, query, &latent, &rope, weights)
+        } else {
+            let (keys, values) = self.expand_attention_history(&latent, &rope, weights)?;
+            self.attention_output(x, query, &keys, &values, weights)
+        }
+    }
+
+    fn project_latent_history(
+        &self,
+        x: &Array,
+        start: i32,
+        weights: &DraftAttention,
+    ) -> Result<(Array, Array)> {
+        let latents = weights.kv_a_proj_with_mqa.forward(x)?;
+        let kv = latents.try_index((.., 0..KV_RANK))?;
+        let key_rope = latents.try_index((.., KV_RANK..))?;
+        let latent = weights
+            .kv_a_layernorm
+            .forward(&kv)?
+            .multiply(array!(5.0_f32.sqrt()).as_dtype(Dtype::Bfloat16)?)?;
+        let rope = rotary_chunk(&key_rope, &self.frequencies, start)?;
+        Ok((latent, rope))
+    }
+
+    fn expand_attention_history(
+        &self,
+        latent: &Array,
+        rope: &Array,
+        weights: &DraftAttention,
+    ) -> Result<(Array, Array)> {
+        let length = latent.shape()[0];
+        let kv = weights
+            .kv_b_proj
+            .forward(latent)?
+            .reshape(&[length, HEADS, NOPE + VALUE])?;
+        let key_nope = kv.try_index((.., .., 0..NOPE))?;
+        let values = kv.try_index((.., .., NOPE..))?;
+        let key_rope = rope.reshape(&[length, 1, ROPE])?;
+        let key_rope = ops::broadcast_to(&key_rope, &[length, HEADS, ROPE])?;
+        let keys = ops::concatenate(&[&key_nope, &key_rope], -1)?;
+        Ok((keys, values))
+    }
+
+    fn attention_absorbed(
+        &self,
+        x: &Array,
+        query: &Array,
+        latent: &Array,
+        rope: &Array,
+        weights: &DraftAttention,
+    ) -> Result<Array> {
+        let split = weights
+            .split_kv
+            .as_ref()
+            .ok_or_else(|| anyhow!("absorbed DFlash attention requires split KV weights"))?;
+        let query_nope = query.try_index((.., .., 0..NOPE))?;
+        let query_rope = query.try_index((.., .., NOPE..))?;
+        let query_latent = split.embed_query(&query_nope)?;
+        let attended = absorbed_attention_values(&query_latent, &query_rope, latent, rope)?;
+        let attended = split.unembed_output(&attended)?;
+        self.attention_finish(x, &attended, weights)
     }
 
     fn attention_query(
@@ -557,6 +752,15 @@ impl DFlashDraft {
         weights: &DraftAttention,
     ) -> Result<Array> {
         let attended = attention_values(query, keys, values)?;
+        self.attention_finish(x, &attended, weights)
+    }
+
+    fn attention_finish(
+        &self,
+        x: &Array,
+        attended: &Array,
+        weights: &DraftAttention,
+    ) -> Result<Array> {
         let gate = nn::sigmoid(weights.gate_proj.forward(x)?.as_dtype(Dtype::Float32)?)?;
         let gated = attended.multiply(gate)?.as_dtype(Dtype::Bfloat16)?;
         Ok(weights.o_proj.forward(&gated)?)
@@ -567,6 +771,8 @@ fn dflash_kv_cache_mode() -> DFlashKvCacheMode {
     match std::env::var("GIGA_DFLASH_KV_CACHE").as_deref() {
         Ok("on" | "full") => DFlashKvCacheMode::Full,
         Ok("window") => DFlashKvCacheMode::Window,
+        Ok("latent") => DFlashKvCacheMode::Latent,
+        Ok("absorbed") => DFlashKvCacheMode::Absorbed,
         _ => DFlashKvCacheMode::Off,
     }
 }
@@ -758,6 +964,43 @@ fn attention_values(query: &Array, keys: &Array, values: &Array) -> Result<Array
         .matmul(values)?
         .transpose_axes(&[1, 0, 2])?
         .reshape(&[DFLASH_BLOCK_SIZE as i32, HEADS * VALUE])?)
+}
+
+fn absorbed_attention_values(
+    query: &Array,
+    query_rope: &Array,
+    latent: &Array,
+    rope: &Array,
+) -> Result<Array> {
+    let history = latent.shape()[0];
+    if query.shape() != [DFLASH_BLOCK_SIZE as i32, HEADS, KV_RANK]
+        || query_rope.shape() != [DFLASH_BLOCK_SIZE as i32, HEADS, ROPE]
+        || latent.shape() != [history, KV_RANK]
+        || rope.shape() != [history, ROPE]
+    {
+        bail!("invalid absorbed DFlash attention shapes");
+    }
+    let query = query.as_dtype(Dtype::Float32)?.transpose_axes(&[1, 0, 2])?;
+    let query_rope = query_rope
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0, 2])?;
+    let latent_keys = latent
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0])?
+        .expand_dims(0)?;
+    let rope_keys = rope
+        .as_dtype(Dtype::Float32)?
+        .transpose_axes(&[1, 0])?
+        .expand_dims(0)?;
+    let rope_keys = ops::broadcast_to(&rope_keys, &[HEADS, ROPE, history])?;
+    let scale = (1.0 + 0.1 * 32.0_f32.ln()).powi(2) / 192.0_f32.sqrt();
+    let scores = query
+        .matmul(latent_keys)?
+        .add(query_rope.matmul(rope_keys)?)?
+        .multiply(array!(scale))?;
+    let probabilities = ops::softmax_axis(&scores, -1, None)?;
+    let values = latent.as_dtype(Dtype::Float32)?.expand_dims(0)?;
+    Ok(probabilities.matmul(values)?.transpose_axes(&[1, 0, 2])?)
 }
 
 fn select_candidate_path(
