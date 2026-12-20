@@ -2422,6 +2422,38 @@ The pair oracle is 5.4% slower and remains opt-in. It computes both rows even wh
 `GIGA_MOE_M2=on` enables Q8 common-expert weight sharing for gate/up/down. Anchor expert blocks compute matching proposal rows; proposal-only experts remain separate. Real-shape outputs match stock MLX bitwise, including duplicated and proposal-only experts, and the complete real NextN fixture passes with this option enabled. Ordinary decode and Q4/Q6 are unchanged. All four full-kernel ABBA attempts were contention-rejected, so their timings are not used. Raw reports are `target/nextn-m2-kernel-*.json` and `target/nextn-m2-kernel-abba-load.json`. Independent `GIGA_MOE_M2=gate-up` and `down` stages isolate the projection families in the follow-up campaign. All four split-stage attempts were also contention-rejected; their contradictory raw timing episodes are not used for a dispatch decision. Raw reports are `target/nextn-m2-stage-*.json` and `target/nextn-m2-stages-load.json`. Neither option is a default or a current speed claim.
 
 
+### Accepted resumed M=2 stage result
+
+The resumed off/full/gate-up/down/down/full/gate-up/off campaign used two warmups and three samples per process. Its third attempt was accepted with 22.4% mean external CPU and no retry reasons. Every measured sample retained the golden hash and 23 accepted proposals.
+
+| Pair MoE mode | Decode mean, tok/s | Decode median, tok/s | Round-trip mean, tok/s |
+|---|---:|---:|---:|
+| Off | **27.4** | **28.3** | 26.4 |
+| Full | 26.6 | 26.6 | 25.6 |
+| Gate-up only | 26.6 | 26.5 | 25.6 |
+| Down only | 27.7 | 27.7 | **26.6** |
+
+Down-only is only 1.1% above the off mean but below its median, so it does not satisfy the no-mean/median-regression contract. Full and gate/up regress both statistics. All M=2 modes remain off. Raw accepted reports are the final eight `target/nextn-m2-resume-*.json` files and `target/nextn-m2-resume-load.json`.
+
 ### Fused DFlash dynamic-convolution candidate
 
-`GIGA_DFLASH_CONV=metal` executes grouped two-tap dynamic convolution in one kernel with exact BF16 coefficient/product/accumulation order and zero history at position zero. Synthetic outputs match the composed MLX path bitwise for both tap sides. The real DFlash fixture also preserves fixed64 output and acceptance. It is independent of draft quantization and KV caching. Three completed ABBA attempts were contention-rejected; the fourth remained queued behind sustained external CPU saturation and only its monitor was stopped. No timing is used or promoted. Raw reports are `target/dflash-metal-conv-*.json` and `target/dflash-metal-conv-abba-load.json`. The original MLX path remains the default.
+`GIGA_DFLASH_CONV=metal` executes grouped two-tap dynamic convolution in one kernel with exact BF16 coefficient/product/accumulation order and zero history at position zero. Synthetic outputs match the composed MLX path bitwise for both tap sides. The real DFlash fixture also preserves fixed64 output and acceptance. It is independent of draft quantization and KV caching. Three completed ABBA attempts were contention-rejected; the fourth remained queued behind sustained external CPU saturation and only its monitor was stopped. No timing is used or promoted. Raw reports are `target/dflash-metal-conv-*.json` and `target/dflash-metal-conv-abba-load.json`. The original MLX path remains the default. A resumed first-round attempt was accepted: Metal/composed decode means are **28.6/27.7 tok/s**, medians are **28.6/28.4 tok/s**, and draft time is **0.40/0.42 s**, with the golden hash and 31 accepted tokens preserved. All four reverse-order attempts were then contention-rejected, so the required independent confirmation is absent and there is no promotion. Raw files are `target/dflash-conv-resume-*.json` and `target/dflash-conv-resume-baab-*.json`.
+
+
+### Adaptive Q4 draft campaign
+
+The accepted adaptive BF16/Q4 ABBA/BAAB campaign used two warmups and three samples per process. Both arms preserved the golden hash and exactly ten blocks, 42 proposals, and six accepted tokens. Q4 active/peak memory is **37.82/38.24 GiB**, versus **38.57/39.00 GiB** for BF16.
+
+| Draft | Decode mean, tok/s | Decode median, tok/s | Round-trip mean, tok/s |
+|---|---:|---:|---:|
+| BF16 | **34.6** | 34.6 | **32.9** |
+| Q4 | 34.0 | **35.0** | 32.4 |
+
+Q4's mean is 1.9% lower despite the higher median because one process declined across its three samples. All four independent recurrence attempts were contention-rejected, so the outlier cannot be assigned to quantization and Q4 does not meet the no-mean-regression contract. It remains a memory-saving opt-in, not the default. Raw files are `target/dflash-q4-adaptive-*.json`, `target/dflash-q4-adaptive-load.json`, and `target/dflash-q4-adaptive-r2-*.json`.
+
+
+## 0.9.33 bounded DFlash KV window
+
+The unbounded `GIGA_DFLASH_KV_CACHE=on` 16K candidate was stopped after persistent K/V plus runtime allocations drove free memory nearly to zero and caused severe swapping. Its 1.56 GiB cache is not viable on this 64 GB host, and no timing is used. The completed off control retained hash `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1`, but its host-slow TTFT/decode is not a performance row.
+
+`GIGA_DFLASH_KV_CACHE=window` caps the same five-layer K/V at 2048 positions or 200 MiB. It projects only the initial window and subsequent committed rows, drops old rows with absolute RoPE positions preserved, and avoids the unbounded allocation. The real 2049 generation matches ordinary output exactly. The first 16K window run preserved hash `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1` and 49 accepted tokens. Off/window draft time is **2.99/0.36 s**, decode is **9.7/21.0 tok/s**, and peak is **47.25/46.69 GiB**. Window proposals are 74 versus 76, so acceptance must not be inferred from output alone. This attempt was contention-rejected for critical memory pressure and external CPU, and a paired accepted campaign is still required. Full-history caching and the bounded window both remain off by default.

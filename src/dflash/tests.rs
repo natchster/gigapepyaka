@@ -468,6 +468,16 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
         "asynchronous 2049-token sparse output/state differs from synchronous execution"
     );
 
+    let ordinary_sparse = model
+        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::Off)
+        .unwrap();
+    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "window") };
+    let window_sparse = model
+        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
+        .unwrap();
+    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
+    assert_eq!(window_sparse.output_ids, ordinary_sparse.output_ids);
+
     let mut invalid_prompt = prompt[..1025].to_vec();
     invalid_prompt[1024] = crate::engine::VOCAB_SIZE;
     let mut failed_state = model.initial_state().unwrap();

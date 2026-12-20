@@ -45,6 +45,7 @@ const SELECTOR_RANK: i32 = 256;
 const SELECTOR_TOP_K: i32 = 16;
 const MASK_TOKEN_ID: u32 = 128016;
 const DRAFT_TENSOR_COUNT: usize = 165;
+const DFLASH_KV_WINDOW: usize = 2048;
 
 #[derive(Debug, Clone)]
 struct DynamicConv {
@@ -172,10 +173,18 @@ impl DFlashAdaptivePolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DFlashKvCacheMode {
+    Off,
+    Full,
+    Window,
+}
+
 #[derive(Debug, Default)]
 struct DFlashAttentionCache {
     keys: Option<Array>,
     values: Option<Array>,
+    start: usize,
     len: usize,
 }
 
@@ -383,8 +392,8 @@ impl DFlashDraft {
         ];
         let index = Array::from_slice(&ids, &[DFLASH_BLOCK_SIZE as i32]);
         let mut x = embeddings.take_axis(&index, 0)?;
-        let cache_attention = dflash_kv_cache_enabled();
-        if cache_attention {
+        let cache_mode = dflash_kv_cache_mode();
+        if cache_mode != DFlashKvCacheMode::Off {
             state
                 .attention_caches
                 .resize_with(self.layers.len(), DFlashAttentionCache::default);
@@ -393,12 +402,13 @@ impl DFlashDraft {
             let normalized = layer.input_layernorm.forward(&x)?;
             let (attention_input, coefficients) =
                 prepare_convolution(&normalized, &layer.attention_conv)?;
-            let attention = if cache_attention {
+            let attention = if cache_mode != DFlashKvCacheMode::Off {
                 self.attention_cached(
                     &attention_input,
                     &context,
                     &layer.attention,
                     &mut state.attention_caches[layer_index],
+                    cache_mode,
                 )?
             } else {
                 self.attention(&attention_input, &context, &layer.attention)?
@@ -438,16 +448,27 @@ impl DFlashDraft {
         context: &Array,
         weights: &DraftAttention,
         cache: &mut DFlashAttentionCache,
+        mode: DFlashKvCacheMode,
     ) -> Result<Array> {
         let context_len = context.shape()[0] as usize;
-        if cache.len > context_len {
-            bail!("DFlash attention cache is longer than the committed context");
+        let window_start = match mode {
+            DFlashKvCacheMode::Off => unreachable!(),
+            DFlashKvCacheMode::Full => 0,
+            DFlashKvCacheMode::Window => context_len.saturating_sub(DFLASH_KV_WINDOW),
+        };
+        if cache.len > context_len || cache.start > window_start {
+            bail!("DFlash attention cache is inconsistent with the committed context");
         }
         let query = self.attention_query(x, context_len as i32, weights)?;
-        let new_context = context.try_index(cache.len as i32..)?;
+        let projection_start = if cache.len == 0 {
+            window_start
+        } else {
+            cache.len
+        };
+        let new_context = context.try_index(projection_start as i32..)?;
         let combined = ops::concatenate(&[&new_context, x], 0)?;
         let (new_keys, new_values) =
-            self.project_attention_history(&combined, cache.len as i32, weights)?;
+            self.project_attention_history(&combined, projection_start as i32, weights)?;
         let (keys, values) = match (&cache.keys, &cache.values) {
             (Some(keys), Some(values)) if cache.len > 0 => (
                 ops::concatenate(&[keys, &new_keys], 0)?,
@@ -456,9 +477,25 @@ impl DFlashDraft {
             (None, None) if cache.len == 0 => (new_keys, new_values),
             _ => bail!("DFlash attention cache is inconsistent"),
         };
+        let drop = if cache.len == 0 {
+            0
+        } else {
+            window_start - cache.start
+        };
+        let keys = if drop > 0 {
+            keys.try_index(drop as i32..)?
+        } else {
+            keys
+        };
+        let values = if drop > 0 {
+            values.try_index(drop as i32..)?
+        } else {
+            values
+        };
         let committed_end = keys.shape()[0] - DFLASH_BLOCK_SIZE as i32;
         cache.keys = Some(keys.try_index(..committed_end)?);
         cache.values = Some(values.try_index(..committed_end)?);
+        cache.start = window_start;
         cache.len = context_len;
         self.attention_output(x, &query, &keys, &values, weights)
     }
@@ -526,8 +563,12 @@ impl DFlashDraft {
     }
 }
 
-fn dflash_kv_cache_enabled() -> bool {
-    std::env::var("GIGA_DFLASH_KV_CACHE").as_deref() == Ok("on")
+fn dflash_kv_cache_mode() -> DFlashKvCacheMode {
+    match std::env::var("GIGA_DFLASH_KV_CACHE").as_deref() {
+        Ok("on" | "full") => DFlashKvCacheMode::Full,
+        Ok("window") => DFlashKvCacheMode::Window,
+        _ => DFlashKvCacheMode::Off,
+    }
 }
 
 fn dflash_quantization_bits() -> Result<i32> {
