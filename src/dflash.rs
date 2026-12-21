@@ -116,7 +116,7 @@ struct DraftAttention {
     kv_a_proj_with_mqa: Linear,
     kv_a_layernorm: GatedNorm,
     kv_b_proj: Linear,
-    split_kv: Option<DraftSplitKv>,
+    split_kv: RefCell<Option<DraftSplitKv>>,
     gate_proj: Linear,
     o_proj: Linear,
 }
@@ -376,11 +376,7 @@ impl DFlashDraft {
         for index in 0..5 {
             let prefix = format!("layers.{index}");
             let kv_b_proj = weights.linear(&format!("{prefix}.self_attn.kv_b_proj"))?;
-            let split_kv = if dflash_kv_cache_mode() == DFlashKvCacheMode::Absorbed {
-                Some(DraftSplitKv::new(&kv_b_proj)?)
-            } else {
-                None
-            };
+            let split_kv = RefCell::new(None);
             layers.push(DraftLayer {
                 input_layernorm: weights.gated_norm(&format!("{prefix}.input_layernorm"))?,
                 attention_conv: weights.dynamic_conv(&format!("{prefix}.attention_conv"))?,
@@ -459,7 +455,13 @@ impl DFlashDraft {
         ];
         let index = Array::from_slice(&ids, &[DFLASH_BLOCK_SIZE as i32]);
         let mut x = embeddings.take_axis(&index, 0)?;
-        let cache_mode = dflash_kv_cache_mode();
+        let mut cache_mode = dflash_kv_cache_mode();
+        if cache_mode == DFlashKvCacheMode::Off
+            && std::env::var("GIGA_DFLASH_KV_CACHE").as_deref() != Ok("off")
+            && state.context_len() > DFLASH_KV_WINDOW
+        {
+            cache_mode = DFlashKvCacheMode::Absorbed;
+        }
         if cache_mode != DFlashKvCacheMode::Off {
             state
                 .attention_caches
@@ -683,10 +685,13 @@ impl DFlashDraft {
         rope: &Array,
         weights: &DraftAttention,
     ) -> Result<Array> {
-        let split = weights
-            .split_kv
-            .as_ref()
-            .ok_or_else(|| anyhow!("absorbed DFlash attention requires split KV weights"))?;
+        let split = {
+            let mut cached = weights.split_kv.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(DraftSplitKv::new(&weights.kv_b_proj)?);
+            }
+            cached.clone().expect("split KV weights initialized")
+        };
         let query_nope = query.try_index((.., .., 0..NOPE))?;
         let query_rope = query.try_index((.., .., NOPE..))?;
         let query_latent = split.embed_query(&query_nope)?;

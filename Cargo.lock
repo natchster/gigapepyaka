@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "giga-engine"
-version = "0.9.34"
+version = "0.9.35"
 dependencies = [
  "anyhow",
  "axum",
