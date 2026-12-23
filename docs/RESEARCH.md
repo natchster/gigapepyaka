@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current Q8 core measurements are **799.1 warm prefill tok/s at 1K** and **47.1 decode tok/s** with the documented shared-slot row. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current Q8 core measurements are **799.1 warm prefill tok/s at 1K** and **47.5 decode tok/s** with the documented shared-slot row. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
 
 ## Current implementation facts
 
@@ -391,7 +391,7 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 
 The matched applerum campaigns use two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Current Gigapepyaka Q8 defaults use two fresh-process ABBA rounds per size (four fresh processes per round, 20 samples per arm, five warmups and five samples) after the 0.9.43 automatic 48 GiB wired-memory policy. Applerum warm TTFT means are 0.31/0.76/1.51/3.03 s. The current warm-128 path reaches 564.1 tok/s and 0.23 s mean TTFT (range 561.2–565.7 tok/s); warm-1024 reaches 799.1 tok/s and 1.28 s TTFT; warm-2048 reaches 754.9 tok/s and 2.71 s mean TTFT (range 735.5–775.3 tok/s, retaining a control 341.3 tok/s / 6.000 s outlier). Warm 128/512/1024 use the MPP Q8 offset path. Gigapepyaka leads every measured warm size.
 
-For raw Russian acceptance IDs with 64 greedy outputs, the matched applerum campaign measures **45.0 decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current shared-slot Gigapepyaka **47.1/1.44/44.5**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
+For raw Russian acceptance IDs with 64 greedy outputs, the matched applerum campaign measures **45.0 decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current shared-slot Gigapepyaka **47.5/1.43/44.9**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
 
 The current local comparison uses two explicitly labeled Qwen4 quantization classes. MLX-VLM 0.8.3 runs `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` at `1818a053e7a73515b84be7661dd628c4db7e375f` with MLX 0.32.5, ordinary greedy without MTP, two warmups, and five samples. Its warm prefill is **352.6/628.8/577.9/564.1 tok/s** at 128/512/1K/2K, with warm fixed64 **42.4 decode / 39.6 round-trip tok/s**. Cold prefill is **79.5/202.6/307.5/409.3 tok/s**, and cold fixed64 is **38.7/20.7 tok/s**.
 
@@ -599,7 +599,7 @@ This active-weight-only scenario corresponds to 29.45 ms TPOT. It excludes recur
 Active-weight equivalents are not measured DRAM counters:
 
 - MLX-VLM oQ4e: 42.4 × 2.914588 = 123.6 GB/s, 45.3% of theoretical bandwidth.
-- Current GigaChat Q8 with the qualified direct shared slot: 46.8 × 3.64 = 170.4 GB/s, 62.4%.
+- Current GigaChat Q8 with the qualified direct shared slot and 0.9.44 router cast cache: 47.5 × 3.64 = 172.9 GB/s, 63.3%.
 
 Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 10.4% and this weight-only scenario by 37.6%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
 
@@ -1174,11 +1174,11 @@ GigaChat Q8 uses the audited **3.64 GB** of active linear storage per token. The
 
 | Workload | Active GB/token | Gigapepyaka | Best same-model MLX reference | Interpretation |
 |---|---:|---:|---:|---|
-| Q8 fixed64 | 3.64 | **170.4 GB/s / 62.4%** | applerum: 163.8 / 60.0% | Parity plus a 2.4-point lead |
-| Q4 fixed64 | 1.93 | **122.6 GB/s / 44.9%** | applerum: 118.9 / 43.5% | Parity plus a 1.3-point lead |
+| Q8 fixed64 | 3.64 | **172.9 GB/s / 63.3%** | applerum: 163.8 / 60.0% | Parity plus a 3.3-point lead |
+| Q4 fixed64 | 1.93 | **123.1 GB/s / 45.1%** | applerum: 118.9 / 43.5% | Parity plus a 1.6-point lead |
 | Q6 fixed64 | 2.78 | **155.1 GB/s / 56.8%** | applerum: 146.8 / 53.8% | Parity plus a 3.0-point lead |
 | Q8 16K decode | 3.64, weights only | **155.1 GB/s / 56.8%** | applerum: 146.3 / 53.6% | Parity plus a 3.2-point lead; omits growing state traffic |
-| Qwen4 MLX-VLM oQ4e fixed64 | GigaChat Q8: 3.64; Qwen: 2.91 | GigaChat Q8: **170.4 / 62.4%** | Qwen: 123.6 / 45.3% | GigaChat has higher weight-equivalent utilization, but different work per token |
+| Qwen4 MLX-VLM oQ4e fixed64 | GigaChat Q8: 3.64; Qwen: 2.91 | GigaChat Q8: **172.9 / 63.3%** | Qwen: 123.6 / 45.3% | GigaChat has higher weight-equivalent utilization, but different work per token |
 
 There is no remaining same-model MLX bandwidth gap in the documented decode comparisons. Q4's lower percentage is not evidence that Q4 is less efficient per useful byte: dequantization, QMV geometry, and launch overhead consume time that the simple weight-byte proxy does not model. Conversely, long-context percentages would increase if recurrent and DSA/attention traffic were included, so they must not be compared directly with actual DRAM counters.
 
@@ -1484,3 +1484,11 @@ Two fresh-process ABBA rounds per Q8 row (four processes per round; 20 warm or f
 ## 87. MLA dense-prefill fast path rejected
 
 A temporary MLA branch (`else if dense_tokens == tokens { dense.expect(...) }`) confirmed that full 2048 dense prefill executes for seed-zero Q4 2048 (`index_topk = 2048`). It preserved the exact output hash `835fffb424ecd8ce58b25232dd5a9957ba754c6ed92ad0e48261ba95466cd059`, but a fresh-process warm-2048 ABBA screen with saved binaries did not improve speed. Four control samples at 802.5/797.0 and 777.6/777.3 mean/median (ranges 790.4–815.3 and 772.6–781.8 tok/s, TTFT 2.552 and 2.634 s) pooled to 790.1 tok/s, while candidate processes at 777.3/775.5 and 776.3/776.5 (ranges 768.8–790.0 and 770.5–780.5 tok/s, TTFT 2.635 and 2.638 s) pooled to 776.8 tok/s. Because the candidate regressed against both the pooled control mean and both control processes, the branch was reverted and not promoted. Raw reports remain under `target/mla-dense-fastpath/`.
+
+## 88. Scoped FP32 router cast cache for fused M=1 decode
+
+Synchronized MoE phase profiling of Q8 fixed64 showed routing accounted for a large share of the per-layer instrumented time even though the routed expert projections use direct Metal kernels. Source inspection found that Q8 and Q4 rebuilt the BF16→FP32 router weight and correction-bias casts on every MoE layer call; Q6 already cached the FP32 weight after its earlier prefill promotion. The first diagnostic cached both arrays for every call and produced exact-hash fixed64 gains of about 0.4–0.9 decode tok/s on Q8 and Q4, but prefill precasting had previously been rejected at warm 2048, so the default was scoped instead of global.
+
+The promoted policy caches the FP32 weight and correction bias lazily only in the fused M=1 decode router path (`route_fused`) for Q8/Q4. Q8/Q4 prefill (`route_chunk`), eager decode fallback, and Q6 behavior remain byte-for-byte on their prior routing paths; Q6 keeps its existing FP32 weight cache while its bias cast is still repeated. The cache adds about 60 MiB of router tensors across the 31 MoE layers. `GIGA_MOE_ROUTER_CAST=repeat` disables the cache for controls, and `cache`/`force`/`on` forces both cached conversions. The existing 192-expert exact/near-tie, saturated, diverse-score, and extreme-input test matches eager bits for IDs, scores, and weights under both epsilon policies; a policy unit test covers Q4/Q6/Q8 defaults and overrides.
+
+Two fresh-process ABBA rounds per model and regime used four processes per round, two warmups and five samples for warm (20 samples per arm) or no warmup and one sample for cold (four samples per arm). All 32 load reports passed on first attempt at up to 9.88% mean and 14.51% maximum external CPU, and every sample retained the golden Q8 `dd322fb8...` or Q4 `65373f7f...` hash. Q8 warm fixed64 with the documented `GIGA_MOE_SHARED_SLOT=on` improved from **47.05/47.06** control to **47.54/47.51 tok/s** mean/median decode (range 47.25–47.86; every candidate process 47.43–47.67), with round trip 44.48→**44.90** tok/s. Q8 cold fixed64 improved from **46.43/46.43** to **47.07/47.21 tok/s**, with round trip 42.77→**43.34** and TTFT 0.1375→0.1359 s. Q4 warm improved from **62.95/62.98** to **63.82/63.87 tok/s**, round trip 59.23→**59.98**. Q4 cold improved from **64.83/64.94** to **65.51/65.48 tok/s**, round trip 57.80→**59.72**; the control's spread explains its lower pooled round-trip mean while every candidate process beats every control process. The updated core rows are Q8 warm 47.5/44.9, Q8 cold 47.1/43.3, Q4 warm 63.8/60.0, and Q4 cold 65.5/59.7 decode/round-trip tok/s. Raw reports are under `target/router-cast-qual/`.

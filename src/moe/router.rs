@@ -31,7 +31,9 @@ pub struct Router {
     pub e_score_correction_bias: Array,
     pub epsilon: RouterEpsilon,
     fp32_weight: RefCell<Option<Array>>,
+    fp32_bias: RefCell<Option<Array>>,
     cache_fp32_weight: bool,
+    cache_decode_fp32: bool,
 }
 
 impl Router {
@@ -41,13 +43,22 @@ impl Router {
             e_score_correction_bias,
             epsilon: RouterEpsilon::Legacy,
             fp32_weight: RefCell::new(None),
+            fp32_bias: RefCell::new(None),
             cache_fp32_weight: true,
+            cache_decode_fp32: true,
         }
     }
 
     pub(super) fn set_fp32_cast_cache(&mut self, enabled: bool) {
         self.cache_fp32_weight = enabled;
         self.fp32_weight.replace(None);
+        self.fp32_bias.replace(None);
+    }
+
+    pub(super) fn set_decode_cast_cache(&mut self, enabled: bool) {
+        self.cache_decode_fp32 = enabled;
+        self.fp32_weight.replace(None);
+        self.fp32_bias.replace(None);
     }
 
     pub fn with_epsilon(mut self, epsilon: RouterEpsilon) -> Self {
@@ -55,13 +66,13 @@ impl Router {
         self
     }
 
-    fn fp32_weight(&self) -> Result<Array> {
-        if !self.cache_fp32_weight {
-            return self.weight.as_dtype(Dtype::Float32);
-        }
+    fn repeat_cast() -> bool {
         static REPEAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *REPEAT.get_or_init(|| std::env::var("GIGA_MOE_ROUTER_CAST").as_deref() == Ok("repeat"))
-        {
+        *REPEAT.get_or_init(|| std::env::var("GIGA_MOE_ROUTER_CAST").as_deref() == Ok("repeat"))
+    }
+
+    fn fp32_weight(&self, decode_cache: bool) -> Result<Array> {
+        if Self::repeat_cast() || !(self.cache_fp32_weight || decode_cache) {
             return self.weight.as_dtype(Dtype::Float32);
         }
         let mut cached = self.fp32_weight.borrow_mut();
@@ -71,6 +82,22 @@ impl Router {
         Ok(cached
             .as_ref()
             .expect("router weight cache initialized")
+            .clone())
+    }
+
+    fn fp32_bias(&self, decode_cache: bool) -> Result<Array> {
+        if Self::repeat_cast()
+            || !(decode_cache || (self.cache_fp32_weight && self.cache_decode_fp32))
+        {
+            return self.e_score_correction_bias.as_dtype(Dtype::Float32);
+        }
+        let mut cached = self.fp32_bias.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(self.e_score_correction_bias.as_dtype(Dtype::Float32)?);
+        }
+        Ok(cached
+            .as_ref()
+            .expect("router bias cache initialized")
             .clone())
     }
 
@@ -89,12 +116,12 @@ impl Router {
     }
 
     fn route_impl(&self, x: &Array, fused_normalization: bool) -> Result<Routing> {
+        let decode_cache = fused_normalization && self.cache_decode_fp32;
         let logits = x
             .as_dtype(Dtype::Float32)?
-            .matmul(self.fp32_weight()?.t())?;
+            .matmul(self.fp32_weight(decode_cache)?.t())?;
         let scores = nn::sigmoid(logits)?;
-        let scores_for_choice =
-            scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;
+        let scores_for_choice = scores.add(self.fp32_bias(decode_cache)?)?;
         let partitioned = ops::argpartition(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32)?;
         let ids = partitioned.try_index(..EXPERTS_PER_TOKEN as i32)?;
         let weights = if fused_normalization {
@@ -127,10 +154,9 @@ impl Router {
         }
         let logits = x
             .as_dtype(Dtype::Float32)?
-            .matmul(self.fp32_weight()?.t())?;
+            .matmul(self.fp32_weight(false)?.t())?;
         let scores = nn::sigmoid(logits)?;
-        let scores_for_choice =
-            scores.add(self.e_score_correction_bias.as_dtype(Dtype::Float32)?)?;
+        let scores_for_choice = scores.add(self.fp32_bias(false)?)?;
         let partitioned =
             ops::argpartition_axis(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32, -1)?;
         let ids = partitioned.try_index((.., ..EXPERTS_PER_TOKEN as i32))?;

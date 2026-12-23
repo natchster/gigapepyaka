@@ -1779,9 +1779,24 @@ pub struct Moe {
     decode_warm: Cell<bool>,
 }
 
+fn router_cast_cache_policy(bits: u8, forced: Option<&str>) -> (bool, bool) {
+    match forced {
+        Some("cache" | "force" | "on") => (true, true),
+        Some("repeat") => (false, false),
+        _ => (bits == 6, bits != 6),
+    }
+}
+
+fn configure_router_cast_cache(router: &mut Router, bits: u8) {
+    let forced = std::env::var("GIGA_MOE_ROUTER_CAST").ok();
+    let (weight_cache, decode_cache) = router_cast_cache_policy(bits, forced.as_deref());
+    router.set_fp32_cast_cache(weight_cache);
+    router.set_decode_cast_cache(decode_cache);
+}
+
 impl Moe {
     pub fn new(mut router: Router, experts: Vec<Mlp>, shared_expert: Mlp) -> Self {
-        router.set_fp32_cast_cache(shared_expert.gate_proj.bits() == 6);
+        configure_router_cast_cache(&mut router, shared_expert.gate_proj.bits());
         Self {
             router,
             experts: RoutedExperts::new(experts),
@@ -1793,7 +1808,7 @@ impl Moe {
     }
 
     pub fn new_grouped(mut router: Router, experts: Vec<Mlp>, shared_expert: Mlp) -> Result<Self> {
-        router.set_fp32_cast_cache(shared_expert.gate_proj.bits() == 6);
+        configure_router_cast_cache(&mut router, shared_expert.gate_proj.bits());
         Ok(Self {
             router,
             experts: RoutedExperts::new_grouped(experts)?,

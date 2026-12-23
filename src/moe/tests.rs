@@ -1043,6 +1043,16 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
 }
 
 #[test]
+fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
+    assert_eq!(router_cast_cache_policy(6, None), (true, false));
+    assert_eq!(router_cast_cache_policy(8, None), (false, true));
+    assert_eq!(router_cast_cache_policy(4, None), (false, true));
+    assert_eq!(router_cast_cache_policy(8, Some("repeat")), (false, false));
+    assert_eq!(router_cast_cache_policy(4, Some("cache")), (true, true));
+    assert_eq!(router_cast_cache_policy(6, Some("on")), (true, true));
+}
+
+#[test]
 fn m1_rps_defaults_to_one_only_for_q6() {
     assert_eq!(default_m1_gate_up_rps(4), 2);
     assert_eq!(default_m1_gate_up_rps(6), 1);
