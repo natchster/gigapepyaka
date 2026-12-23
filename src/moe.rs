@@ -974,7 +974,9 @@ fn gather_rhs_enabled(tokens: i32, warm_prefill: bool) -> bool {
 fn prefer_stock_rhs(tokens: i32, warm_prefill: bool) -> bool {
     matches!(tokens, 512 | 1024)
         || (warm_prefill && tokens == 2048)
-        || (warm_prefill && tokens == 128 && mpp_q8_enabled(tokens, warm_prefill))
+        || (warm_prefill
+            && tokens == 128
+            && (mpp_q8_enabled(tokens, warm_prefill) || mpp_q4_enabled(tokens, warm_prefill)))
 }
 
 fn large_tiled_eligible(rows: i32, experts: i32) -> bool {
@@ -1028,8 +1030,8 @@ fn mpp_q8_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool 
     forced.unwrap_or(warm_prefill && matches!(tokens, 128 | 512 | 1024))
 }
 
-fn mpp_q4_policy(forced: Option<bool>, tokens: i32, _warm_prefill: bool) -> bool {
-    forced.unwrap_or(matches!(tokens, 512 | 1024 | 2048))
+fn mpp_q4_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool {
+    forced.unwrap_or(matches!(tokens, 512 | 1024 | 2048) || (warm_prefill && tokens == 128))
 }
 
 fn mpp_q4_enabled(tokens: i32, warm_prefill: bool) -> bool {
