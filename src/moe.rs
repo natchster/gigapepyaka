@@ -1867,9 +1867,7 @@ impl Moe {
                     .map_err(|error| Exception::from(error.to_string().as_str()))?;
                 self.experts.forward_selected(x, &host_ids)?
             }
-            MoeBackend::GatherQmm
-                if fused_m1_gate_up_enabled() && self.decode_warm.get() && x.shape() == [2560] =>
-            {
+            MoeBackend::GatherQmm if fused_m1_gate_up_enabled() && x.shape() == [2560] => {
                 if shared_m1_slot_enabled() && self.shared_expert.gate_proj.bits() == 8 {
                     let (routed, shared) =
                         self.experts.forward_gather_m1_fused_gate_up_with_shared(
