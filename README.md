@@ -89,7 +89,7 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 419.1 | 671.0 | 678.0 | 675.4 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **458.9** | **780.6** | **750.4** | **765.3** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **532.3** | **780.6** | **750.4** | **765.3** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 474.8 | 715.3 | 750.9 | 748.3 |
 | GigaChat4-37B Q4 | **Gigapepyaka** | **569.4** | **741.3** | **759.2** | **762.5** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 447.1 | 681.5 | 678.5 | 661.2 |
@@ -102,7 +102,7 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.31 | 0.76 | 1.51 | 3.03 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.28** | **0.66** | **1.36** | **2.68** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.24** | **0.66** | **1.36** | **2.68** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.27 | 0.72 | 1.36 | 2.74 |
 | GigaChat4-37B Q4 | **Gigapepyaka** | **0.22** | **0.69** | **1.35** | **2.69** |
 | GigaChat4-37B Q6 | applerum MLX-LM | **0.29** | **0.75** | **1.51** | 3.10 |

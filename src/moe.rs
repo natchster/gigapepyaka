@@ -284,7 +284,8 @@ impl GroupedLinear {
         tile_rows: i32,
         shared_offsets: Option<&Array>,
     ) -> Result<Array> {
-        self.gather_mpp_offset(x, ids, tile_rows, mpp_q8_sgs(), shared_offsets)
+        let tokens = ids.shape()[0] / EXPERTS_PER_TOKEN as i32;
+        self.gather_mpp_offset(x, ids, tile_rows, mpp_q8_sgs(tokens), shared_offsets)
     }
 
     fn gather_mpp_offset(
@@ -955,7 +956,9 @@ fn gather_rhs_enabled(tokens: i32, warm_prefill: bool) -> bool {
 }
 
 fn prefer_stock_rhs(tokens: i32, warm_prefill: bool) -> bool {
-    matches!(tokens, 512 | 1024) || (warm_prefill && tokens == 2048)
+    matches!(tokens, 512 | 1024)
+        || (warm_prefill && tokens == 2048)
+        || (warm_prefill && tokens == 128 && mpp_q8_enabled(tokens, warm_prefill))
 }
 
 fn large_tiled_eligible(rows: i32, experts: i32) -> bool {
@@ -1006,7 +1009,7 @@ fn stock_offset_tile_rows(bits: u8, tokens: i32, warm_prefill: bool) -> i32 {
 }
 
 fn mpp_q8_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool {
-    forced.unwrap_or(warm_prefill && matches!(tokens, 512 | 1024))
+    forced.unwrap_or(warm_prefill && matches!(tokens, 128 | 512 | 1024))
 }
 
 fn mpp_q8_enabled(tokens: i32, warm_prefill: bool) -> bool {
@@ -1019,13 +1022,15 @@ fn mpp_q8_enabled(tokens: i32, warm_prefill: bool) -> bool {
     mpp_q8_policy(forced, tokens, warm_prefill)
 }
 
-fn mpp_q8_sgs() -> i32 {
-    static SGS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *SGS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP_SGS").as_deref() {
-        Ok("1") => 1,
-        Ok("2") => 2,
-        _ => 4,
-    })
+fn mpp_q8_sgs(tokens: i32) -> i32 {
+    static SGS: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    let forced = *SGS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP_SGS").as_deref() {
+        Ok("1") => Some(1),
+        Ok("2") => Some(2),
+        Ok("4") => Some(4),
+        _ => None,
+    });
+    forced.unwrap_or(if tokens == 128 { 2 } else { 4 })
 }
 
 fn mpp_q8_tile_rows() -> i32 {
@@ -1072,7 +1077,10 @@ fn offset_all_enabled() -> bool {
 }
 
 fn stock_offset_all_enabled(tokens: i32, warm_prefill: bool) -> bool {
-    offset_all_enabled() || matches!(tokens, 512 | 1024) || (warm_prefill && tokens == 2048)
+    offset_all_enabled()
+        || matches!(tokens, 512 | 1024)
+        || (warm_prefill && tokens == 2048)
+        || (warm_prefill && tokens == 128 && mpp_q8_enabled(tokens, warm_prefill))
 }
 
 fn expert_offsets(ids: &Array, experts: i32) -> Result<Array> {

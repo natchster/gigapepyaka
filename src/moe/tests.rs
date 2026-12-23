@@ -567,7 +567,7 @@ fn expert_mpp_offset_matches_stock_bitwise() {
     ids.sort_unstable();
     for (rows, inputs) in [(2560, 768), (768, 2560)] {
         let linear = grouped_affine_linear_with_seed(65, rows, inputs, 8, 0);
-        assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 4, true)]);
+        assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)]);
     }
 }
 
@@ -1275,6 +1275,15 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(gather_rhs_enabled(2048, true));
     assert!(!prefer_stock_rhs(2048, false));
     assert!(prefer_stock_rhs(2048, true));
+    assert!(!prefer_stock_rhs(128, false));
+    assert!(prefer_stock_rhs(128, true));
+    assert!(!stock_offset_all_enabled(128, false));
+    assert!(stock_offset_all_enabled(128, true));
+    assert_eq!(mpp_q8_sgs(128), 2);
+    assert_eq!(mpp_q8_sgs(512), 4);
+    assert_eq!(mpp_q8_sgs(1024), 4);
+    assert!(mpp_q8_policy(None, 128, true));
+    assert!(!mpp_q8_policy(None, 128, false));
     assert!(mpp_q8_policy(None, 512, true));
     assert!(mpp_q8_policy(None, 1024, true));
     assert!(!mpp_q8_policy(None, 2048, true));
