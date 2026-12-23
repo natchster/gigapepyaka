@@ -410,6 +410,20 @@ fn shifted_convolution_default_is_warm_or_qualified_cold_lower_bit() {
 }
 
 #[test]
+fn decode_prework_default_covers_q4_and_q8_with_explicit_override() {
+    for bits in [4, 8] {
+        assert!(decode_prework_enabled_for(bits, None));
+    }
+    for bits in [3, 5, 6, 16] {
+        assert!(!decode_prework_enabled_for(bits, None));
+    }
+    for bits in [4, 6, 8, 16] {
+        assert!(decode_prework_enabled_for(bits, Some(true)));
+        assert!(!decode_prework_enabled_for(bits, Some(false)));
+    }
+}
+
+#[test]
 fn recurrent_threadgroup_uses_two_rows_only_for_one_token_decode() {
     assert_eq!(recurrent_prefill_threadgroup_rows_for(1, true), 2);
     assert_eq!(recurrent_prefill_threadgroup_rows_for(1, false), 1);
@@ -979,18 +993,29 @@ fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
         &shape,
     )
     .unwrap();
-    let (actual_state, actual_out) = prefill_recurrent_step_prepared(
-        &recurrent, &actual.q, &actual.k, &actual.v, &b, &a, &a_log, &dt_bias, &shape,
-    )
-    .unwrap();
-    assert_eq!(
-        actual_state.to_vec_exact::<f32>().unwrap(),
-        expected_state.to_vec_exact::<f32>().unwrap()
-    );
-    assert_eq!(
-        actual_out.to_vec_exact::<f32>().unwrap(),
-        expected_out.to_vec_exact::<f32>().unwrap()
-    );
+    for two_row_decode in [false, true] {
+        let (actual_state, actual_out) = prefill_recurrent_step_prepared(
+            &recurrent,
+            &actual.q,
+            &actual.k,
+            &actual.v,
+            &b,
+            &a,
+            &a_log,
+            &dt_bias,
+            &shape,
+            two_row_decode,
+        )
+        .unwrap();
+        assert_eq!(
+            actual_state.to_vec_exact::<f32>().unwrap(),
+            expected_state.to_vec_exact::<f32>().unwrap()
+        );
+        assert_eq!(
+            actual_out.to_vec_exact::<f32>().unwrap(),
+            expected_out.to_vec_exact::<f32>().unwrap()
+        );
+    }
 }
 
 #[test]
@@ -1260,7 +1285,7 @@ fn fused_prefill_matches_legacy_outputs_and_nonzero_final_state() {
     let expected_out = ops::stack(&expected_outputs, 0).unwrap();
 
     let (actual_state, actual_out) =
-        fused_recurrent_prefill(&initial, &q, &k, &v, &b, &decay, &shape).unwrap();
+        fused_recurrent_prefill(&initial, &q, &k, &v, &b, &decay, &shape, false).unwrap();
 
     assert_eq!(actual_state.shape(), [32, 128, 128]);
     assert_eq!(actual_state.dtype(), Dtype::Float32);
@@ -1611,6 +1636,7 @@ fn assert_fused_prologue_prefill(input: &ProloguePrefill, context: &str) {
         &expected_prepared.b,
         &expected_prepared.decay,
         &GatedDeltaNetShape::GIGACHAT4,
+        false,
     )
     .unwrap();
     let actual_fused = fused_recurrent_prefill_with_beta(
@@ -1621,6 +1647,7 @@ fn assert_fused_prologue_prefill(input: &ProloguePrefill, context: &str) {
         &actual.beta,
         &actual_prepared.decay,
         &GatedDeltaNetShape::GIGACHAT4,
+        false,
     )
     .unwrap();
     assert_recurrent_exact(&actual_fused, &expected_fused, &format!("{context}: fused"));
@@ -1751,6 +1778,7 @@ fn fused_prefill_prologue_matches_existing_across_ragged_partitions() {
         &expected.b,
         &expected.decay,
         &GatedDeltaNetShape::GIGACHAT4,
+        false,
     )
     .unwrap();
     for partition in [
@@ -1782,6 +1810,7 @@ fn fused_prefill_prologue_matches_existing_across_ragged_partitions() {
                 &prepared.beta,
                 &chunk.decay,
                 &GatedDeltaNetShape::GIGACHAT4,
+                false,
             )
             .unwrap();
             state = next;

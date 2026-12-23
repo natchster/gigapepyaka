@@ -242,7 +242,9 @@ impl GatedDeltaNet {
 
         let (qkvz, ba) = self.project_input_parts(x)?;
         let (b, a) = split_decode_ba(&ba, &self.shape)?;
-        if decode_prework_enabled() && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+        if decode_prework_enabled(self.weights.in_proj_qkvz.bits())
+            && self.shape == GatedDeltaNetShape::GIGACHAT4
+        {
             let prework = fused_decode_prework(
                 &qkvz.reshape(&[-1])?,
                 &state.convolution_history,
@@ -258,6 +260,7 @@ impl GatedDeltaNet {
                 &self.weights.a_log,
                 &self.weights.dt_bias,
                 &self.shape,
+                true,
             )?;
             let output = self.decode_output(&out, &prework.z)?;
             state.convolution_history = prework.convolution_history;
@@ -543,6 +546,7 @@ impl GatedDeltaNet {
                 None => decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?,
             };
             if mode != PrefillMode::Legacy && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+                let two_row_decode = decode_prework_enabled(self.weights.in_proj_qkvz.bits());
                 match &prepared {
                     Some(prepared) => fused_recurrent_prefill_with_beta(
                         &state.recurrent_state,
@@ -552,6 +556,7 @@ impl GatedDeltaNet {
                         &prepared.beta,
                         &decay,
                         &self.shape,
+                        two_row_decode,
                     )?,
                     None => fused_recurrent_prefill(
                         &state.recurrent_state,
@@ -561,6 +566,7 @@ impl GatedDeltaNet {
                         &b,
                         &decay,
                         &self.shape,
+                        two_row_decode,
                     )?,
                 }
             } else {
@@ -1044,11 +1050,11 @@ fn fused_prefill_prologue_impl(
     Ok(FusedPrefillPrologue { q, k, decay, beta })
 }
 
-fn recurrent_prefill_threadgroup_rows(tokens: i32) -> i32 {
+fn recurrent_prefill_threadgroup_rows(tokens: i32, two_row_decode: bool) -> i32 {
     static TWO_ROW_DECODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     recurrent_prefill_threadgroup_rows_for(
         tokens,
-        decode_prework_enabled()
+        two_row_decode
             && *TWO_ROW_DECODE
                 .get_or_init(|| std::env::var("GIGA_GDN_RECURRENT_TG").as_deref() != Ok("1")),
     )
@@ -1058,9 +1064,20 @@ fn recurrent_prefill_threadgroup_rows_for(tokens: i32, two_row_decode: bool) -> 
     if tokens == 1 && two_row_decode { 2 } else { 1 }
 }
 
-fn decode_prework_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_GDN_PREWORK").as_deref() == Ok("on"))
+fn decode_prework_enabled(bits: u8) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    decode_prework_enabled_for(
+        bits,
+        *OVERRIDE.get_or_init(|| match std::env::var("GIGA_GDN_PREWORK").as_deref() {
+            Ok("on") => Some(true),
+            Ok("off") => Some(false),
+            _ => None,
+        }),
+    )
+}
+
+fn decode_prework_enabled_for(bits: u8, forced: Option<bool>) -> bool {
+    forced.unwrap_or(matches!(bits, 4 | 8))
 }
 
 struct FusedDecodePrework {
@@ -1184,7 +1201,8 @@ fn prefill_recurrent_step(
     let v = v.reshape(&[1, shape.num_value_heads * shape.head_dim])?;
     let beta = nn::sigmoid(b)?.reshape(&[1, shape.num_value_heads])?;
     let decay = decay_factor(a, a_log, dt_bias)?.reshape(&[1, shape.num_value_heads])?;
-    let (state, out) = fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape)?;
+    let (state, out) =
+        fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape, false)?;
     Ok((
         state,
         out.reshape(&[shape.num_value_heads, shape.head_dim])?,
@@ -1202,13 +1220,15 @@ fn prefill_recurrent_step_prepared(
     a_log: &Array,
     dt_bias: &Array,
     shape: &GatedDeltaNetShape,
+    two_row_decode: bool,
 ) -> Result<(Array, Array)> {
     let q = q.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
     let k = k.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
     let v = v.reshape(&[1, shape.num_value_heads * shape.head_dim])?;
     let beta = nn::sigmoid(b)?.reshape(&[1, shape.num_value_heads])?;
     let decay = decay_factor(a, a_log, dt_bias)?.reshape(&[1, shape.num_value_heads])?;
-    let (state, out) = fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape)?;
+    let (state, out) =
+        fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape, two_row_decode)?;
     Ok((
         state,
         out.reshape(&[shape.num_value_heads, shape.head_dim])?,
@@ -1306,9 +1326,10 @@ fn fused_recurrent_prefill(
     b: &Array,
     decay: &Array,
     shape: &GatedDeltaNetShape,
+    two_row_decode: bool,
 ) -> Result<(Array, Array)> {
     let beta = nn::sigmoid(b)?;
-    fused_recurrent_prefill_with_beta(state, q, k, v, &beta, decay, shape)
+    fused_recurrent_prefill_with_beta(state, q, k, v, &beta, decay, shape, two_row_decode)
 }
 
 fn fused_recurrent_prefill_with_beta(
@@ -1319,6 +1340,7 @@ fn fused_recurrent_prefill_with_beta(
     beta: &Array,
     decay: &Array,
     shape: &GatedDeltaNetShape,
+    two_row_decode: bool,
 ) -> Result<(Array, Array)> {
     assert_eq!(*shape, GatedDeltaNetShape::GIGACHAT4);
     let tokens = q.shape()[0];
@@ -1360,7 +1382,11 @@ fn fused_recurrent_prefill_with_beta(
                 },
             ],
             (32, 16, 32),
-            (32, recurrent_prefill_threadgroup_rows(tokens), 1),
+            (
+                32,
+                recurrent_prefill_threadgroup_rows(tokens, two_row_decode),
+                1,
+            ),
             Default::default(),
         )?
     };
