@@ -62,7 +62,7 @@ cargo test --release --all-targets
 
 Run these on the final deliverable, not only on an intermediate edit. **Run the full release test suite once before every commit; if the commit does not change the tested tree, do not rerun it before pushing.** Any later edit requires a fresh run. Also run `git diff --check` and inspect `git status` before committing. Do not commit `target/`, model artifacts, native captures, or generated benchmark output unless the user explicitly requests an artifact.
 
-Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when using a nondefault path. Missing required fixtures must fail clearly rather than silently passing. Tests that load the full model must hold `test_support::REAL_MODEL_TEST_LOCK`; parallel full-model fixtures can exceed a 64 GB machine.
+Tokenizer/integration fixtures require a local model. Set `GIGACHAT_MODEL_DIR` when using a nondefault path. Missing required fixtures must fail clearly rather than silently passing. Tests that load the full model must use `test_support::lock_real_model()` (backed by `REAL_MODEL_TEST_LOCK`); parallel full-model fixtures can exceed a 64 GB machine. Share one loaded model across compatible ordinary-target scenarios through `test_support::real_model_batch_and_engine_contract_fixtures` rather than adding repeated full-model loads.
 
 ## Numerical correctness
 

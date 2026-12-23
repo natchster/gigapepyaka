@@ -319,19 +319,14 @@ fn hash_prefill_state(logits: Option<&Array>, state: &crate::engine::GenerationS
 
 #[test]
 fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
-    let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
-    use std::path::PathBuf;
+    let _guard = crate::test_support::lock_real_model();
 
     use crate::{
         bench::deterministic_prompt, engine::GigaChat4, speculation::SpeculationMode,
         tokenizer::LocalTokenizer,
     };
 
-    let root = std::env::var_os("GIGACHAT_MODEL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
-        });
+    let root = crate::test_support::real_model_root();
     // The real-model lock serializes this environment-controlled fixture.
     unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "absorbed") };
     let model = GigaChat4::load_with_speculation(

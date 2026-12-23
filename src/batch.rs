@@ -734,7 +734,7 @@ fn seconds(duration: Duration) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use mlx_rs::ops::indexing::TryIndexOp;
 
     use super::*;
@@ -1203,17 +1203,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn real_batch_prefill_and_teacher_forced_decode_match_single_exactly() {
-        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
-        use std::path::PathBuf;
-
-        let root = std::env::var_os("GIGACHAT_MODEL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
-            });
-        let model = GigaChat4::load(&root).unwrap();
+    pub(crate) fn verify_batch_prefill_and_teacher_forced_decode(model: &GigaChat4) {
         let prompt = [
             1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
             24039, 128000, 128014, 128015, 127825,
@@ -1343,24 +1333,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn real_batch_greedy_matches_single_request_fixed64_ids_and_hash() {
-        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
-        use std::path::PathBuf;
-
+    pub(crate) fn verify_batch_greedy_fixed64(model: &GigaChat4) {
         use sha2::{Digest, Sha256};
 
-        let root = std::env::var_os("GIGACHAT_MODEL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
-            });
-        let model = GigaChat4::load(&root).unwrap_or_else(|error| {
-            panic!(
-                "local model fixture at {} is required: {error}",
-                root.display()
-            )
-        });
         let prompt = [
             1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
             24039, 128000, 128014, 128015, 127825,
@@ -1405,19 +1380,9 @@ mod tests {
         assert!(!results[1].stopped_on_eos);
     }
 
-    #[test]
-    fn real_batch_distinct_128_prompts_match_single_state_and_fixed64() {
-        let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
-        use std::path::PathBuf;
-
+    pub(crate) fn verify_batch_distinct_128(model: &GigaChat4) {
         use crate::bench::deterministic_prompt;
 
-        let root = std::env::var_os("GIGACHAT_MODEL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
-            });
-        let model = GigaChat4::load(&root).unwrap();
         let prompts = [deterministic_prompt(128, 0), deterministic_prompt(128, 1)];
         let ordinary_outputs = prompts
             .iter()

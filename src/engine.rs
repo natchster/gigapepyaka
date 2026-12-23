@@ -1771,4 +1771,4 @@ fn greedy_uncapped(logits: &Array) -> Result<u32> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

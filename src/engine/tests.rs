@@ -253,15 +253,7 @@ fn compare_bf16_within(label: &str, actual: &Array, expected: &Array, max_abs: f
     eprintln!("{label}: max {observed_abs} absolute, {observed_scaled} scaled");
 }
 
-#[test]
-fn real_final_moe_row_pruning_bounds_hidden_and_preserves_output_and_state() {
-    let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
-    let root = std::env::var_os("GIGACHAT_MODEL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
-        });
-    let model = GigaChat4::load(&root).unwrap();
+pub(crate) fn verify_final_moe_row_pruning(model: &GigaChat4) {
     let tokens = crate::bench::deterministic_prompt(128, 0);
     let mut expected_state = model.initial_state().unwrap();
     let mut actual_state = model.initial_state().unwrap();
@@ -401,14 +393,10 @@ fn state_layout_validation_rejects_missing_mismatched_and_misaligned_layers() {
 
 #[test]
 fn real_nextn_pair_verification_matches_sequential_golden_output() {
-    let _guard = crate::test_support::REAL_MODEL_TEST_LOCK.lock().unwrap();
+    let _guard = crate::test_support::lock_real_model();
     use sha2::{Digest, Sha256};
 
-    let root = std::env::var_os("GIGACHAT_MODEL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
-        });
+    let root = crate::test_support::real_model_root();
     let model = GigaChat4::load_with_speculation(
         &root,
         crate::moe::MoeBackend::GatherQmm,
