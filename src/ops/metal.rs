@@ -103,3 +103,112 @@ device bfloat* xp = const_cast<device bfloat*>(x);
 giga_qmm_mpp_run<RowTile, K, N>(
     xp, w, scales, biases, out, stage, int(column), int(col_tile), y_row, rows, lane);
 "#;
+
+pub(super) const GATED_NORM_UP_SILU: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Replicates MLX gemv_bfloat16_bm1_bn8_sm1_sn32_tm4_tn4 for [16, 2560] and
+// fused BF16 SiLU. Rows are split across 4 threadgroups of 256 threads.
+const uint block = threadgroup_position_in_grid.x;
+const uint local = thread_position_in_threadgroup.x;
+const uint lane = local & 31u;
+const uint sg = local >> 5;
+const int out_row = int(block) * 4;
+int bn = int(local) * 4;
+float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+for (int iter = 0; iter < 2; ++iter) {
+    float v_coeff[4];
+    for (int tn = 0; tn < 4; ++tn) {
+        v_coeff[tn] = float(normalized[bn + tn]);
+    }
+    for (int tm = 0; tm < 4; ++tm) {
+        const device bfloat* row = up_weight + (out_row + tm) * 2560 + bn;
+        for (int tn = 0; tn < 4; ++tn) {
+            result[tm] += float(row[tn]) * v_coeff[tn];
+        }
+    }
+    bn += 1024;
+}
+{
+    float v_coeff[4];
+    for (int tn = 0; tn < 4; ++tn) {
+        const int k = bn + tn;
+        v_coeff[tn] = k < 2560 ? float(normalized[k]) : 0.0f;
+    }
+    for (int tm = 0; tm < 4; ++tm) {
+        const int base = (out_row + tm) * 2560;
+        for (int tn = 0; tn < 4; ++tn) {
+            const int k = bn + tn;
+            const bfloat w = k < 2560 ? up_weight[base + k] : bfloat(0.0f);
+            result[tm] += float(w) * v_coeff[tn];
+        }
+    }
+}
+for (int tm = 0; tm < 4; ++tm) {
+    for (int s = 16; s >= 1; s >>= 1) {
+        result[tm] += simd_shuffle_down(result[tm], ushort(s));
+    }
+}
+threadgroup float partials[8 * 4];
+if (lane == 0u) {
+    for (int tm = 0; tm < 4; ++tm) {
+        partials[int(sg) * 4 + tm] = result[tm];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && lane == 0u) {
+    for (int sgn = 1; sgn < 8; ++sgn) {
+        for (int tm = 0; tm < 4; ++tm) {
+            result[tm] += partials[sgn * 4 + tm];
+        }
+    }
+    for (int tm = 0; tm < 4; ++tm) {
+        const bfloat h = bfloat(result[tm]);
+        auto sy = 1 / (1 + metal::exp(metal::abs(h)));
+        const bfloat sig = h < 0 ? sy : 1 - sy;
+        hidden[out_row + tm] = h * sig;
+    }
+}
+"#;
+
+pub(super) const GATED_NORM_DOWN_EPILOGUE: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Replicates MLX gemv_bfloat16_bm1_bn1_sm8_sn4_tm4_tn4 for [2560, 16] and
+// fuses the FP32 sigmoid gate, BF16 scaling and optional BF16 residual add.
+const uint block = threadgroup_position_in_grid.x;
+const uint lane = thread_position_in_threadgroup.x;
+const int thrM = int(lane / 4u);
+const int thrN = int(lane % 4u);
+const int out_row = int(block) * 32 + thrM * 4;
+const int bn = thrN * 4;
+float v_coeff[4];
+for (int tn = 0; tn < 4; ++tn) {
+    v_coeff[tn] = float(hidden[bn + tn]);
+}
+float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+for (int tm = 0; tm < 4; ++tm) {
+    const device bfloat* row = down_weight + (out_row + tm) * 16 + bn;
+    for (int tn = 0; tn < 4; ++tn) {
+        result[tm] += float(row[tn]) * v_coeff[tn];
+    }
+}
+for (int tm = 0; tm < 4; ++tm) {
+    result[tm] += simd_shuffle_down(result[tm], 2);
+    result[tm] += simd_shuffle_down(result[tm], 1);
+}
+if (thrN == 0) {
+    for (int tm = 0; tm < 4; ++tm) {
+        const int row = out_row + tm;
+        const bfloat gate = bfloat(result[tm]);
+        const float gf = float(gate);
+        const float y = 1.0f / (1.0f + metal::exp(metal::abs(gf)));
+        const float sf = (gf < 0.0f) ? y : 1.0f - y;
+        const bfloat gate_bf = bfloat(sf);
+        const bfloat scaled = normalized[row] * bfloat(2.0f);
+        bfloat gated = scaled * gate_bf;
+        if (ADD_RESIDUAL) {
+            gated = residual[row] + gated;
+        }
+        out[row] = gated;
+    }
+}
+"#;
