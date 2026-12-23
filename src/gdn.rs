@@ -120,6 +120,9 @@ pub struct GatedDeltaNet {
     pub weights: GatedDeltaNetWeights,
     pub shape: GatedDeltaNetShape,
     packed_in_proj: Option<Linear>,
+    decode_prework: bool,
+    decode_prework_params: bool,
+    decode_output_metal: bool,
     prefill_warm: Cell<bool>,
 }
 
@@ -151,11 +154,21 @@ impl GatedDeltaNet {
             shape.hidden_size,
             shape.value_size(),
         );
+        let in_proj_bits = weights.in_proj_qkvz.bits();
+        let decode_prework = decode_prework_enabled(in_proj_bits);
+        let decode_prework_params = decode_prework_params_enabled(in_proj_bits);
+        let decode_output_metal = decode_output_metal_enabled(weights.out_proj.bits());
+        if decode_prework && decode_prework_params && shape == GatedDeltaNetShape::GIGACHAT4 {
+            let _ = decode_prework_params_source();
+        }
         let packed_in_proj = packed_input_projection(&weights);
         Self {
             weights,
             shape,
             packed_in_proj,
+            decode_prework,
+            decode_prework_params,
+            decode_output_metal,
             prefill_warm: Cell::new(false),
         }
     }
@@ -185,17 +198,7 @@ impl GatedDeltaNet {
     }
 
     fn decode_output(&self, out: &Array, z: &Array) -> Result<Array> {
-        static METAL_DECODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        let metal_decode = METAL_DECODE
-            .get_or_init(
-                || match std::env::var("GIGA_GDN_OUTNORM_DECODE").as_deref() {
-                    Ok("on") => Some(true),
-                    Ok("off") => Some(false),
-                    _ => None,
-                },
-            )
-            .unwrap_or(self.weights.out_proj.bits() == 8);
-        if metal_decode {
+        if self.decode_output_metal {
             let out = out
                 .as_dtype(Dtype::Bfloat16)?
                 .as_dtype(Dtype::Float32)?
@@ -241,32 +244,54 @@ impl GatedDeltaNet {
         assert_eq!(state.recurrent_state.dtype(), Dtype::Float32);
 
         let (qkvz, ba) = self.project_input_parts(x)?;
-        let (b, a) = split_decode_ba(&ba, &self.shape)?;
-        if decode_prework_enabled(self.weights.in_proj_qkvz.bits())
-            && self.shape == GatedDeltaNetShape::GIGACHAT4
-        {
-            let prework = fused_decode_prework(
-                &qkvz.reshape(&[-1])?,
-                &state.convolution_history,
-                &self.weights.conv1d_weight,
-            )?;
-            let (recurrent_state, out) = prefill_recurrent_step_prepared(
-                &state.recurrent_state,
-                &prework.q,
-                &prework.k,
-                &prework.v,
-                &b,
-                &a,
-                &self.weights.a_log,
-                &self.weights.dt_bias,
-                &self.shape,
-                true,
-            )?;
-            let output = self.decode_output(&out, &prework.z)?;
-            state.convolution_history = prework.convolution_history;
+        if self.decode_prework && self.shape == GatedDeltaNetShape::GIGACHAT4 {
+            let (recurrent_state, out, z, convolution_history) = if self.decode_prework_params {
+                let prework = fused_decode_prework_params(
+                    &qkvz.reshape(&[-1])?,
+                    &state.convolution_history,
+                    &self.weights.conv1d_weight,
+                    &ba.reshape(&[64])?,
+                    &self.weights.a_log,
+                    &self.weights.dt_bias,
+                )?;
+                let (recurrent_state, out) = prefill_recurrent_step_with_beta(
+                    &state.recurrent_state,
+                    &prework.q,
+                    &prework.k,
+                    &prework.v,
+                    &prework.beta,
+                    &prework.decay,
+                    &self.shape,
+                    true,
+                )?;
+                (recurrent_state, out, prework.z, prework.convolution_history)
+            } else {
+                let (b, a) = split_decode_ba(&ba, &self.shape)?;
+                let prework = fused_decode_prework(
+                    &qkvz.reshape(&[-1])?,
+                    &state.convolution_history,
+                    &self.weights.conv1d_weight,
+                )?;
+                let (recurrent_state, out) = prefill_recurrent_step_prepared(
+                    &state.recurrent_state,
+                    &prework.q,
+                    &prework.k,
+                    &prework.v,
+                    &b,
+                    &a,
+                    &self.weights.a_log,
+                    &self.weights.dt_bias,
+                    &self.shape,
+                    true,
+                )?;
+                (recurrent_state, out, prework.z, prework.convolution_history)
+            };
+            let output = self.decode_output(&out, &z)?;
+            state.convolution_history = convolution_history;
             state.recurrent_state = recurrent_state;
             return Ok(output);
         }
+        let (b, a) = split_decode_ba(&ba, &self.shape)?;
         let qkvz = qkvz.reshape(&[
             self.shape.num_key_heads,
             2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
@@ -546,7 +571,7 @@ impl GatedDeltaNet {
                 None => decay_factor(&a, &self.weights.a_log, &self.weights.dt_bias)?,
             };
             if mode != PrefillMode::Legacy && self.shape == GatedDeltaNetShape::GIGACHAT4 {
-                let two_row_decode = decode_prework_enabled(self.weights.in_proj_qkvz.bits());
+                let two_row_decode = self.decode_prework;
                 match &prepared {
                     Some(prepared) => fused_recurrent_prefill_with_beta(
                         &state.recurrent_state,
@@ -1080,6 +1105,42 @@ fn decode_prework_enabled_for(bits: u8, forced: Option<bool>) -> bool {
     forced.unwrap_or(matches!(bits, 4 | 8))
 }
 
+fn decode_output_metal_enabled(bits: u8) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    decode_output_metal_enabled_for(
+        bits,
+        *OVERRIDE.get_or_init(
+            || match std::env::var("GIGA_GDN_OUTNORM_DECODE").as_deref() {
+                Ok("on") => Some(true),
+                Ok("off") => Some(false),
+                _ => None,
+            },
+        ),
+    )
+}
+
+fn decode_output_metal_enabled_for(bits: u8, forced: Option<bool>) -> bool {
+    forced.unwrap_or(bits == 8)
+}
+
+fn decode_prework_params_enabled(bits: u8) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    decode_prework_params_enabled_for(
+        bits,
+        *OVERRIDE.get_or_init(
+            || match std::env::var("GIGA_GDN_DECODE_PARAMS").as_deref() {
+                Ok("on") => Some(true),
+                Ok("off") => Some(false),
+                _ => None,
+            },
+        ),
+    )
+}
+
+fn decode_prework_params_enabled_for(bits: u8, forced: Option<bool>) -> bool {
+    forced.unwrap_or(bits == 8)
+}
+
 struct FusedDecodePrework {
     q: Array,
     k: Array,
@@ -1150,6 +1211,124 @@ fn fused_decode_prework(
         k,
         v,
         z,
+        convolution_history,
+    })
+}
+
+struct FusedDecodePreworkParams {
+    q: Array,
+    k: Array,
+    v: Array,
+    z: Array,
+    beta: Array,
+    decay: Array,
+    convolution_history: Array,
+}
+
+fn decode_prework_params_source() -> &'static str {
+    static SOURCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| {
+        format!(
+            "{}\n{}",
+            metal::DECODE_PREWORK,
+            metal::DECODE_PREWORK_PARAMS_TAIL
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fused_decode_prework_params(
+    qkvz: &Array,
+    history: &Array,
+    conv1d_weight: &Array,
+    ba: &Array,
+    a_log: &Array,
+    dt_bias: &Array,
+) -> Result<FusedDecodePreworkParams> {
+    assert_eq!(qkvz.shape(), [12288]);
+    assert_eq!(qkvz.dtype(), Dtype::Bfloat16);
+    assert_eq!(history.shape(), [3, 8192]);
+    assert_eq!(history.dtype(), Dtype::Bfloat16);
+    assert_eq!(conv1d_weight.shape(), [8192, 1, 4]);
+    assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
+    assert_eq!(ba.shape(), [64]);
+    assert_eq!(ba.dtype(), Dtype::Bfloat16);
+    assert_eq!(a_log.shape(), [32]);
+    assert_eq!(a_log.dtype(), Dtype::Bfloat16);
+    assert_eq!(dt_bias.shape(), [32]);
+    assert_eq!(dt_bias.dtype(), Dtype::Bfloat16);
+    let kernel = MetalKernel::new(
+        "giga_gdn_decode_prework_params",
+        &["qkvz", "history_in", "weight", "ba", "a_log", "dt_bias"],
+        &[
+            "q_out",
+            "k_out",
+            "v_out",
+            "z_out",
+            "history_out",
+            "beta_out",
+            "decay_out",
+        ],
+        decode_prework_params_source(),
+        MetalKernelOptions {
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )?;
+    let mut outputs = unsafe {
+        // SAFETY: each logical head writes disjoint mixed channels and Q/K/V/Z rows; the
+        // first value-head threadgroup writes all 32 beta and decay elements.
+        kernel.apply(
+            &[qkvz, history, conv1d_weight, ba, a_log, dt_bias],
+            &[
+                MetalKernelOutput {
+                    shape: vec![32, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![32, 128],
+                    dtype: Dtype::Float32,
+                },
+                MetalKernelOutput {
+                    shape: vec![4096],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![4096],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![3, 8192],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![32],
+                    dtype: Dtype::Bfloat16,
+                },
+                MetalKernelOutput {
+                    shape: vec![32],
+                    dtype: Dtype::Float32,
+                },
+            ],
+            (32, 64, 1),
+            (32, 1, 1),
+            Default::default(),
+        )?
+    };
+    let decay = outputs.remove(6);
+    let beta = outputs.remove(5);
+    let convolution_history = outputs.remove(4);
+    let z = outputs.remove(3);
+    let v = outputs.remove(2);
+    let k = outputs.remove(1);
+    let q = outputs.remove(0);
+    Ok(FusedDecodePreworkParams {
+        q,
+        k,
+        v,
+        z,
+        beta,
+        decay,
         convolution_history,
     })
 }
@@ -1227,6 +1406,30 @@ fn prefill_recurrent_step_prepared(
     let v = v.reshape(&[1, shape.num_value_heads * shape.head_dim])?;
     let beta = nn::sigmoid(b)?.reshape(&[1, shape.num_value_heads])?;
     let decay = decay_factor(a, a_log, dt_bias)?.reshape(&[1, shape.num_value_heads])?;
+    let (state, out) =
+        fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape, two_row_decode)?;
+    Ok((
+        state,
+        out.reshape(&[shape.num_value_heads, shape.head_dim])?,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_recurrent_step_with_beta(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    beta: &Array,
+    decay: &Array,
+    shape: &GatedDeltaNetShape,
+    two_row_decode: bool,
+) -> Result<(Array, Array)> {
+    let q = q.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
+    let k = k.reshape(&[1, shape.num_value_heads, shape.head_dim])?;
+    let v = v.reshape(&[1, shape.num_value_heads * shape.head_dim])?;
+    let beta = beta.reshape(&[1, shape.num_value_heads])?;
+    let decay = decay.reshape(&[1, shape.num_value_heads])?;
     let (state, out) =
         fused_recurrent_prefill_with_beta(state, &q, &k, &v, &beta, &decay, shape, two_row_decode)?;
     Ok((

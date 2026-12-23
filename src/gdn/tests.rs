@@ -424,6 +424,30 @@ fn decode_prework_default_covers_q4_and_q8_with_explicit_override() {
 }
 
 #[test]
+fn decode_output_metal_default_covers_q8_with_explicit_override() {
+    assert!(decode_output_metal_enabled_for(8, None));
+    for bits in [3, 4, 5, 6, 16] {
+        assert!(!decode_output_metal_enabled_for(bits, None));
+    }
+    for bits in [4, 6, 8, 16] {
+        assert!(decode_output_metal_enabled_for(bits, Some(true)));
+        assert!(!decode_output_metal_enabled_for(bits, Some(false)));
+    }
+}
+
+#[test]
+fn decode_prework_params_default_covers_q8_with_explicit_override() {
+    assert!(decode_prework_params_enabled_for(8, None));
+    for bits in [3, 4, 5, 6, 16] {
+        assert!(!decode_prework_params_enabled_for(bits, None));
+    }
+    for bits in [4, 6, 8, 16] {
+        assert!(decode_prework_params_enabled_for(bits, Some(true)));
+        assert!(!decode_prework_params_enabled_for(bits, Some(false)));
+    }
+}
+
+#[test]
 fn recurrent_threadgroup_uses_two_rows_only_for_one_token_decode() {
     assert_eq!(recurrent_prefill_threadgroup_rows_for(1, true), 2);
     assert_eq!(recurrent_prefill_threadgroup_rows_for(1, false), 1);
@@ -929,12 +953,40 @@ fn qk_normalization_repeats_each_head_and_handles_zero_norm() {
     assert_eq!(actual[6..], [0.0; 6]);
 }
 
+fn packed_ba(b_source: &[f32], a_source: &[f32], shape: &GatedDeltaNetShape) -> Array {
+    let repeat = shape.head_repeat() as usize;
+    let mut ba_values = vec![0.0; shape.ba_size() as usize];
+    for value_head in 0..shape.num_value_heads as usize {
+        let key_head = value_head / repeat;
+        let base = key_head * 2 * repeat + value_head % repeat;
+        ba_values[base] = b_source[value_head];
+        ba_values[base + repeat] = a_source[value_head];
+    }
+    bf16_array(&ba_values, &[shape.ba_size()])
+}
+
 #[test]
 fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
     let shape = GatedDeltaNetShape::GIGACHAT4;
     let qkvz = bf16_array(&values(12288, 17, 3, 0.25), &[12288]);
     let history = bf16_array(&values(3 * 8192, 23, 5, 0.5), &[3, 8192]);
     let weights = bf16_array(&values(8192 * 4, 29, 7, 0.125), &[8192, 1, 4]);
+    let b_source = values(32, 37, 11, 0.25);
+    let a_source = values(32, 41, 13, 0.25);
+    let b = bf16_array(&b_source, &[32]);
+    let a = bf16_array(&a_source, &[32]);
+    let a_log = bf16_array(&values(32, 43, 17, 0.125), &[32]);
+    let dt_bias = bf16_array(&values(32, 47, 19, 0.125), &[32]);
+    let ba = packed_ba(&b_source, &a_source, &shape);
+    let (split_b, split_a) = split_decode_ba(&ba, &shape).unwrap();
+    assert_eq!(
+        split_b.to_vec_exact::<bf16>().unwrap(),
+        b.to_vec_exact::<bf16>().unwrap()
+    );
+    assert_eq!(
+        split_a.to_vec_exact::<bf16>().unwrap(),
+        a.to_vec_exact::<bf16>().unwrap()
+    );
 
     let mut raw = qkvz
         .reshape(&[16, 768])
@@ -953,34 +1005,59 @@ fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
     let expected_v = expected_conv.remove(0);
     let expected_q = normalize_and_repeat(&conv_q, &shape).unwrap();
     let expected_k = normalize_and_repeat(&conv_k, &shape).unwrap();
+    let expected_beta = nn::sigmoid(&b).unwrap();
+    let expected_decay = decay_factor(&a, &a_log, &dt_bias).unwrap();
 
-    let actual = fused_decode_prework(&qkvz, &history, &weights).unwrap();
+    let legacy = fused_decode_prework(&qkvz, &history, &weights).unwrap();
+    let params =
+        fused_decode_prework_params(&qkvz, &history, &weights, &ba, &a_log, &dt_bias).unwrap();
+    for (q, k, v, z, history) in [
+        (
+            &legacy.q,
+            &legacy.k,
+            &legacy.v,
+            &legacy.z,
+            &legacy.convolution_history,
+        ),
+        (
+            &params.q,
+            &params.k,
+            &params.v,
+            &params.z,
+            &params.convolution_history,
+        ),
+    ] {
+        assert_eq!(
+            q.to_vec_exact::<f32>().unwrap(),
+            expected_q.to_vec_exact::<f32>().unwrap()
+        );
+        assert_eq!(
+            k.to_vec_exact::<f32>().unwrap(),
+            expected_k.to_vec_exact::<f32>().unwrap()
+        );
+        assert_eq!(
+            v.to_vec_exact::<bf16>().unwrap(),
+            expected_v.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            z.to_vec_exact::<bf16>().unwrap(),
+            expected_z.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            history.to_vec_exact::<bf16>().unwrap(),
+            expected_history.to_vec_exact::<bf16>().unwrap()
+        );
+    }
     assert_eq!(
-        actual.q.to_vec_exact::<f32>().unwrap(),
-        expected_q.to_vec_exact::<f32>().unwrap()
+        params.beta.to_vec_exact::<bf16>().unwrap(),
+        expected_beta.to_vec_exact::<bf16>().unwrap()
     );
     assert_eq!(
-        actual.k.to_vec_exact::<f32>().unwrap(),
-        expected_k.to_vec_exact::<f32>().unwrap()
-    );
-    assert_eq!(
-        actual.v.to_vec_exact::<bf16>().unwrap(),
-        expected_v.to_vec_exact::<bf16>().unwrap()
-    );
-    assert_eq!(
-        actual.z.to_vec_exact::<bf16>().unwrap(),
-        expected_z.to_vec_exact::<bf16>().unwrap()
-    );
-    assert_eq!(
-        actual.convolution_history.to_vec_exact::<bf16>().unwrap(),
-        expected_history.to_vec_exact::<bf16>().unwrap()
+        params.decay.to_vec_exact::<f32>().unwrap(),
+        expected_decay.to_vec_exact::<f32>().unwrap()
     );
 
     let recurrent = Array::from_slice(&values(32 * 128 * 128, 31, 9, 0.125), &[32, 128, 128]);
-    let b = bf16_array(&values(32, 37, 11, 0.25), &[32]);
-    let a = bf16_array(&values(32, 41, 13, 0.25), &[32]);
-    let a_log = bf16_array(&values(32, 43, 17, 0.125), &[32]);
-    let dt_bias = bf16_array(&values(32, 47, 19, 0.125), &[32]);
     let (expected_state, expected_out) = prefill_recurrent_step(
         &recurrent,
         &conv_q,
@@ -994,11 +1071,11 @@ fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
     )
     .unwrap();
     for two_row_decode in [false, true] {
-        let (actual_state, actual_out) = prefill_recurrent_step_prepared(
+        let prepared = prefill_recurrent_step_prepared(
             &recurrent,
-            &actual.q,
-            &actual.k,
-            &actual.v,
+            &legacy.q,
+            &legacy.k,
+            &legacy.v,
             &b,
             &a,
             &a_log,
@@ -1007,15 +1084,56 @@ fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
             two_row_decode,
         )
         .unwrap();
-        assert_eq!(
-            actual_state.to_vec_exact::<f32>().unwrap(),
-            expected_state.to_vec_exact::<f32>().unwrap()
-        );
-        assert_eq!(
-            actual_out.to_vec_exact::<f32>().unwrap(),
-            expected_out.to_vec_exact::<f32>().unwrap()
-        );
+        let fused = prefill_recurrent_step_with_beta(
+            &recurrent,
+            &params.q,
+            &params.k,
+            &params.v,
+            &params.beta,
+            &params.decay,
+            &shape,
+            two_row_decode,
+        )
+        .unwrap();
+        for (actual_state, actual_out) in [prepared, fused] {
+            assert_eq!(
+                actual_state.to_vec_exact::<f32>().unwrap(),
+                expected_state.to_vec_exact::<f32>().unwrap()
+            );
+            assert_eq!(
+                actual_out.to_vec_exact::<f32>().unwrap(),
+                expected_out.to_vec_exact::<f32>().unwrap()
+            );
+        }
     }
+}
+
+#[test]
+fn fused_decode_prework_params_match_wide_bf16_parameters() {
+    let shape = GatedDeltaNetShape::GIGACHAT4;
+    let qkvz = bf16_array(&values(12288, 17, 3, 0.25), &[12288]);
+    let history = bf16_array(&values(3 * 8192, 23, 5, 0.5), &[3, 8192]);
+    let weights = bf16_array(&values(8192 * 4, 29, 7, 0.125), &[8192, 1, 4]);
+    let b_source = diverse_values(32, 137);
+    let a_source = diverse_values(32, 139);
+    let b = bf16_array(&b_source, &[32]);
+    let a = bf16_array(&a_source, &[32]);
+    let a_log = bf16_array(&diverse_values(32, 141), &[32]);
+    let dt_bias = bf16_array(&diverse_values(32, 143), &[32]);
+    let ba = packed_ba(&b_source, &a_source, &shape);
+
+    let actual =
+        fused_decode_prework_params(&qkvz, &history, &weights, &ba, &a_log, &dt_bias).unwrap();
+    let expected_beta = nn::sigmoid(&b).unwrap();
+    let expected_decay = decay_factor(&a, &a_log, &dt_bias).unwrap();
+    assert_eq!(
+        actual.beta.to_vec_exact::<bf16>().unwrap(),
+        expected_beta.to_vec_exact::<bf16>().unwrap()
+    );
+    assert_eq!(
+        actual.decay.to_vec_exact::<f32>().unwrap(),
+        expected_decay.to_vec_exact::<f32>().unwrap()
+    );
 }
 
 #[test]

@@ -98,6 +98,28 @@ if (is_q || is_k) {
 }
 "#;
 
+pub(super) const DECODE_PREWORK_PARAMS_TAIL: &str = r#"
+if (logical_head == 2 * Hk) {
+    const int param_head = lane;
+    const int ba_base = (param_head / R) * (2 * R) + param_head % R;
+    float rate = metal::precise::exp(float(a_log[param_head]));
+    float a_value = float(ba[ba_base + R]) + float(dt_bias[param_head]);
+    float max_value = metal::max(a_value, 0.0f);
+    float min_value = metal::min(a_value, 0.0f);
+    float exp_value = metal::precise::exp(min_value - max_value);
+    float exp_plus_one = 1.0f + exp_value;
+    float log1p_value = exp_plus_one == 1.0f
+        ? exp_value
+        : exp_value * (metal::precise::log(exp_plus_one) / (exp_plus_one - 1.0f));
+    float softplus = max_value + log1p_value;
+    float log_decay = -(rate * softplus);
+    decay_out[param_head] = metal::precise::exp(log_decay);
+    bfloat x = ba[ba_base];
+    bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+    beta_out[param_head] = x < 0 ? y : bfloat(1.0f) - y;
+}
+"#;
+
 pub(super) const DIRECT_CONVOLUTION_STEP: &str = r#"
 #pragma METAL fp math_mode(safe)
 const uint channel = thread_position_in_grid.x;
