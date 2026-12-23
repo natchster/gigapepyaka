@@ -3,15 +3,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::*;
-
-fn bf16_array(values: &[f32], shape: &[i32]) -> Array {
-    let values = values
-        .iter()
-        .copied()
-        .map(bf16::from_f32)
-        .collect::<Vec<_>>();
-    Array::from_slice(&values, shape)
-}
+use crate::test_support::bf16_array;
 
 fn valid_config() -> Value {
     json!({

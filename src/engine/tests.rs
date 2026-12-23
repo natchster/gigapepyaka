@@ -2,16 +2,8 @@ use half::bf16;
 use mlx_rs::Dtype;
 
 use super::*;
+use crate::test_support::bf16_array;
 use crate::{gdn::GatedDeltaNetShape, mla::MlaConfig};
-
-fn bf16_array(values: &[f32], shape: &[i32]) -> Array {
-    let values = values
-        .iter()
-        .copied()
-        .map(bf16::from_f32)
-        .collect::<Vec<_>>();
-    Array::from_slice(&values, shape)
-}
 
 #[test]
 fn speculation_validation_reports_missing_draft_weights() {

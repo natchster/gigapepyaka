@@ -20,6 +20,9 @@ pub mod weights;
 pub(crate) mod test_support {
     use std::path::PathBuf;
 
+    use half::bf16;
+    use mlx_rs::Array;
+
     use crate::engine::GigaChat4;
 
     pub static REAL_MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -37,6 +40,19 @@ pub(crate) mod test_support {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("HOME")).join(".lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q8")
             })
+    }
+
+    pub(crate) fn round_bf16(value: f32) -> f32 {
+        bf16::from_f32(value).to_f32()
+    }
+
+    pub(crate) fn bf16_array(values: &[f32], shape: &[i32]) -> Array {
+        let values = values
+            .iter()
+            .copied()
+            .map(bf16::from_f32)
+            .collect::<Vec<_>>();
+        Array::from_slice(&values, shape)
     }
 
     pub(crate) const REAL_PROMPT: [u32; 19] = [
