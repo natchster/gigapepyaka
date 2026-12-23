@@ -2529,3 +2529,13 @@ The ignored isolated microbenchmark (`dense_mpp_q8_microbench`, M=512/1024/2048,
 | shared_gate N=768 K=2560 | 0.460 / 0.754 / 1.346 | 0.481 / 0.776 / 1.375 | regresses; excluded by gating |
 
 These are isolated kernel diagnostics, not end-to-end throughput. Raw attempts, contention samples, and compile logs are `target/mpp-dense-research/microbench.attempt{1,2}.log` and `target/mpp-dense-research/microbench.load.json`.
+
+An ABBA end-to-end screen (one round, two fresh processes per arm, seven warmups and five samples, all load reports accepted at 5.0–11.6% mean external CPU) does not qualify dense MPP for promotion at any size:
+
+| Tokens | Default process means, tok/s | Dense MPP process means, tok/s | Pooled default / MPP, tok/s | Outcome |
+|---:|---|---|---:|---|
+| 512 | 778.4 / 779.9 | 780.8 / 784.1 | 779.2 / 782.5 | +0.4%, both candidates lead; unchanged `b3e0...` hash |
+| 1024 | 753.6 / 744.8 | 750.8 / 754.2 | 749.2 / 752.5 | +0.4% pooled but mixed pairs; unchanged `cec7...` hash |
+| 2048 | 763.1 / 739.6 | 746.4 / 744.7 | 751.3 / 745.6 | −0.8% regression; unchanged `3b545...` hash |
+
+Dense MPP remains opt-in with stock default. Raw reports and load files are `target/mpp-dense-research/e2e-{512,1024,2048}/r1-{default-a,default-a2,mpp-b,mpp-b2}.{json,load.json}`.
