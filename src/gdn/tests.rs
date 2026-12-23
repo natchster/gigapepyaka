@@ -763,7 +763,7 @@ fn direct_qkvz_convolution_matches_mixed_layout_bitwise() {
                 qkvz_values.extend_from_slice(&z_values[z_start..z_start + z_head]);
             }
         }
-        for channel in 0..channels as usize {
+        for (channel, &mixed_value) in mixed_values[..channels as usize].iter().enumerate() {
             let (section, section_channel) = if channel < key_width {
                 (0, channel)
             } else if channel < 2 * key_width {
@@ -776,10 +776,7 @@ fn direct_qkvz_convolution_matches_mixed_layout_bitwise() {
                 * (shape.qkvz_size() as usize / shape.num_key_heads as usize)
                 + section * dim
                 + section_channel % width;
-            assert_eq!(
-                qkvz_values[column], mixed_values[channel],
-                "channel {channel}"
-            );
+            assert_eq!(qkvz_values[column], mixed_value, "channel {channel}");
         }
         let qkvz = bf16_array(&qkvz_values, &[tokens, shape.qkvz_size()]);
         let (expected_conv, expected_history) =

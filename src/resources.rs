@@ -68,12 +68,12 @@ pub(crate) fn snapshot() -> Option<ResourceSnapshot> {
         if size != std::mem::size_of::<ProcTaskInfo>() as std::os::raw::c_int {
             return None;
         }
-        return Some(ResourceSnapshot {
+        Some(ResourceSnapshot {
             page_faults: info.faults.into(),
             page_ins: info.page_ins.into(),
             context_switches: info.context_switches.into(),
             threads: info.thread_count.into(),
-        });
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {

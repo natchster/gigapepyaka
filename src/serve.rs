@@ -514,7 +514,7 @@ enum WorkerMessage {
 }
 
 fn worker_main(
-    model_dir: &PathBuf,
+    model_dir: &std::path::Path,
     jobs: std_mpsc::Receiver<GenerationJob>,
     ready: std_mpsc::SyncSender<std::result::Result<(), String>>,
     max_batch_size: usize,

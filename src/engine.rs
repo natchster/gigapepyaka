@@ -61,6 +61,9 @@ enum FeedForward {
     MoE(Moe),
 }
 
+// Constructed once per decoder layer; keep both variants inline to avoid per-layer
+// pointer indirection in the token loop.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 enum Attention {
     GatedDeltaNet(GatedDeltaNet),
@@ -333,7 +336,7 @@ impl DecoderLayer {
             .iter_mut()
             .enumerate()
             .map(|(row, state)| {
-                Ok(self.forward(&x.try_index(row as i32)?, &mut state.layers[layer_index])?)
+                self.forward(&x.try_index(row as i32)?, &mut state.layers[layer_index])
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(ops::stack(&outputs, 0)?)
@@ -353,11 +356,11 @@ impl DecoderLayer {
             .iter_mut()
             .enumerate()
             .map(|(row, state)| {
-                Ok(self.forward_chunk(
+                self.forward_chunk(
                     &x.try_index(row as i32)?,
                     &mut state.layers[layer_index],
                     prompt_tokens,
-                )?)
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(ops::stack(&outputs, 0)?)
@@ -1047,12 +1050,12 @@ impl GigaChat4 {
             x = match next {
                 Ok(next) => next,
                 Err(error) => {
-                    if let Some(pending) = pending.take() {
-                        if let Err(cleanup) = pending.evaluate() {
-                            return Err(cleanup.context(format!(
+                    if let Some(pending) = pending.take()
+                        && let Err(cleanup) = pending.evaluate()
+                    {
+                        return Err(cleanup.context(format!(
                                 "layer pipeline cleanup failed after layer construction failed: {error:#}"
                             )));
-                        }
                     }
                     return Err(error);
                 }
@@ -1293,12 +1296,12 @@ impl GigaChat4 {
             ) {
                 Ok((hidden, _)) => hidden,
                 Err(error) => {
-                    if let Some(pending) = pending.take() {
-                        if let Err(cleanup) = pending.evaluate() {
-                            return Err(cleanup.context(format!(
+                    if let Some(pending) = pending.take()
+                        && let Err(cleanup) = pending.evaluate()
+                    {
+                        return Err(cleanup.context(format!(
                                 "asynchronous prefill cleanup failed after chunk construction failed: {error:#}"
                             )));
-                        }
                     }
                     return Err(error);
                 }
@@ -1494,10 +1497,10 @@ fn validate_state_layout(
         if kind != layer_state.kind() {
             bail!("layer attention and generation state types do not match");
         }
-        if let LayerState::Mla(state) = layer_state {
-            if state.len() as usize != position {
-                bail!("MLA history length does not match generation position");
-            }
+        if let LayerState::Mla(state) = layer_state
+            && state.len() as usize != position
+        {
+            bail!("MLA history length does not match generation position");
         }
     }
     Ok(())

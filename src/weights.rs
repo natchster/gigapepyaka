@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(repository.shards().len(), 1);
         assert_eq!(repository.shards().next().unwrap().tensor_count, 4);
         assert_eq!(repository.q8_triplets().len(), 1);
-        assert_eq!(repository.q8_weight("plain.weight").is_none(), true);
+        assert!(repository.q8_weight("plain.weight").is_none());
 
         let q8 = repository.q8_weight("layer.proj.weight").unwrap();
         assert_eq!(q8.metadata.output_features, 2);

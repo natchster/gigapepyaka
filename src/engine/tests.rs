@@ -111,7 +111,7 @@ fn layer_schedule_has_three_gdn_layers_per_mla_layer() {
             .collect::<Vec<_>>(),
         [3, 7, 11, 15, 19, 23, 27, 31]
     );
-    assert!((0..NUM_LAYERS).any(|layer| has_dense_feedforward(layer)));
+    assert!((0..NUM_LAYERS).any(has_dense_feedforward));
     assert_eq!(
         (0..NUM_LAYERS)
             .filter(|&layer| has_dense_feedforward(layer))
@@ -368,11 +368,12 @@ fn layer_pipeline_is_limited_to_unprofiled_cold_single_chunk_19() {
 
 #[test]
 fn prefill_chunk_ranges_cover_partitions_without_gaps_or_overlap() {
+    let single_range = |range: std::ops::Range<usize>| vec![range];
     for (tokens, size, expected) in [
-        (1, 1, vec![0..1]),
+        (1, 1, single_range(0..1)),
         (7, 3, vec![0..3, 3..6, 6..7]),
         (8, 4, vec![0..4, 4..8]),
-        (8, 256, vec![0..8]),
+        (8, 256, single_range(0..8)),
         (0, 32, vec![]),
     ] {
         let ranges = chunk_ranges(tokens, size).unwrap().collect::<Vec<_>>();

@@ -238,6 +238,16 @@ enum DFlashKvCacheMode {
     Absorbed,
 }
 
+fn dflash_window_start(mode: DFlashKvCacheMode, context_len: usize) -> usize {
+    match mode {
+        DFlashKvCacheMode::Off => unreachable!(),
+        DFlashKvCacheMode::Full => 0,
+        DFlashKvCacheMode::Window | DFlashKvCacheMode::Latent | DFlashKvCacheMode::Absorbed => {
+            context_len.saturating_sub(DFLASH_KV_WINDOW)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct DFlashAttentionCache {
     keys: Option<Array>,
@@ -520,13 +530,7 @@ impl DFlashDraft {
         mode: DFlashKvCacheMode,
     ) -> Result<Array> {
         let context_len = context.shape()[0] as usize;
-        let window_start = match mode {
-            DFlashKvCacheMode::Off => unreachable!(),
-            DFlashKvCacheMode::Full => 0,
-            DFlashKvCacheMode::Window | DFlashKvCacheMode::Latent | DFlashKvCacheMode::Absorbed => {
-                context_len.saturating_sub(DFLASH_KV_WINDOW)
-            }
-        };
+        let window_start = dflash_window_start(mode, context_len);
         if cache.len > context_len || cache.start > window_start {
             bail!("DFlash attention cache is inconsistent with the committed context");
         }
@@ -535,15 +539,7 @@ impl DFlashDraft {
             mode,
             DFlashKvCacheMode::Latent | DFlashKvCacheMode::Absorbed
         ) {
-            return self.attention_cached_latent(
-                x,
-                context,
-                &query,
-                weights,
-                cache,
-                window_start,
-                mode == DFlashKvCacheMode::Absorbed,
-            );
+            return self.attention_cached_latent(x, context, &query, weights, cache, mode);
         }
         let projection_start = if cache.len == 0 {
             window_start
@@ -592,10 +588,11 @@ impl DFlashDraft {
         query: &Array,
         weights: &DraftAttention,
         cache: &mut DFlashAttentionCache,
-        window_start: usize,
-        absorbed: bool,
+        mode: DFlashKvCacheMode,
     ) -> Result<Array> {
         let context_len = context.shape()[0] as usize;
+        let window_start = dflash_window_start(mode, context_len);
+        let absorbed = mode == DFlashKvCacheMode::Absorbed;
         let projection_start = if cache.len == 0 {
             window_start
         } else {

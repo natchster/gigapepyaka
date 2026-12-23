@@ -17,7 +17,7 @@ use mlx_rs::{
     transforms,
 };
 
-use crate::ops::{Linear, RMS_EPSILON, silu};
+use crate::ops::{CompiledArrayGraph, Linear, RMS_EPSILON, silu};
 
 pub const GDN_CONV_KERNEL_SIZE: i32 = 4;
 const DIRECT_CONVOLUTION_MAX_TOKENS: usize = 1024;
@@ -687,10 +687,9 @@ fn metal_output_norm_enabled(
     let forced =
         *FORCED.get_or_init(|| std::env::var("GIGA_GDN_OUTNORM").as_deref() == Ok("metal"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_OUTNORM").is_none());
-    let enabled = forced
+    forced
         || (automatic
-            && metal_output_norm_default(tokens, prompt_tokens, warm_prefill, quantization_bits));
-    enabled
+            && metal_output_norm_default(tokens, prompt_tokens, warm_prefill, quantization_bits))
 }
 
 fn metal_output_norm_default(
@@ -721,13 +720,12 @@ fn shifted_convolution_enabled(tokens: usize, warm_prefill: bool, quantization_b
     static AUTOMATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("shifted"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_CONV").is_none());
-    let enabled = forced
+    forced
         || (automatic
             && ((warm_prefill && tokens == 2048)
                 || (!warm_prefill
                     && ((quantization_bits == 4 && matches!(tokens, 1024 | 2048))
-                        || (quantization_bits == 6 && tokens == 2048)))));
-    enabled
+                        || (quantization_bits == 6 && tokens == 2048)))))
 }
 
 fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
@@ -838,9 +836,8 @@ fn shifted_convolution_chunk(
 
 fn compiled_shifted_sum(windows: &[Array], taps: &Array) -> Result<Array> {
     thread_local! {
-        static COMPILED: std::cell::RefCell<
-            Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>,
-        > = const { std::cell::RefCell::new(None) };
+        static COMPILED: std::cell::RefCell<Option<CompiledArrayGraph>> =
+            const { std::cell::RefCell::new(None) };
     }
     let tap_values = (0..GDN_CONV_KERNEL_SIZE)
         .map(|tap| taps.try_index(tap))
@@ -1528,6 +1525,7 @@ fn fused_recurrent_step_prepared(
     Ok((state, out))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fused_recurrent_prefill(
     state: &Array,
     q: &Array,
@@ -1542,6 +1540,7 @@ fn fused_recurrent_prefill(
     fused_recurrent_prefill_with_beta(state, q, k, v, &beta, decay, shape, two_row_decode)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fused_recurrent_prefill_with_beta(
     state: &Array,
     q: &Array,
@@ -1655,7 +1654,7 @@ fn chunked_recurrent_prefill_with_beta(
     assert_eq!(log_decay.dtype(), Dtype::Float32);
     let profile = std::env::var_os("GIGA_PROFILE_GDN").is_some();
     if profile {
-        transforms::eval([state, q, k, v, &beta, log_decay])?;
+        transforms::eval([state, q, k, v, beta, log_decay])?;
     }
     let kernel = MetalKernel::new(
         "giga_gdn_chunked_recurrent_prefill_c8",
@@ -1670,7 +1669,7 @@ fn chunked_recurrent_prefill_with_beta(
     let mut outputs = unsafe {
         // SAFETY: each simdgroup owns disjoint value rows; lanes write disjoint output columns.
         kernel.apply(
-            &[state, q, k, v, &beta, log_decay],
+            &[state, q, k, v, beta, log_decay],
             &[
                 MetalKernelOutput {
                     shape: vec![32, 128, 128],

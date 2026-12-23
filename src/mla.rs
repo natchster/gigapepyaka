@@ -12,7 +12,7 @@ use mlx_rs::{
     transforms,
 };
 
-use crate::ops::{GatedNorm, Linear, RMS_EPSILON, yarn_frequencies};
+use crate::ops::{CompiledArrayGraph, GatedNorm, Linear, RMS_EPSILON, yarn_frequencies};
 
 pub const GIGACHAT4_INDEX_TOPK: i32 = 2048;
 const HISTORY_CAPACITY_STEP: i32 = 256;
@@ -383,7 +383,7 @@ impl MlaState {
             &self.index_keys,
             &[capacity, config.index_head_dim],
         )?;
-        if applerum_prefill_enabled() && self.len() > 0 {
+        if applerum_prefill_enabled() && !self.is_empty() {
             let (latent, rope) = self.latent_history()?;
             validate_array("state.latent", &latent, &[self.len(), config.kv_lora_rank])?;
             validate_array("state.rope", &rope, &[self.len(), config.qk_rope_head_dim])?;
@@ -1167,6 +1167,7 @@ fn sparse_indices_from_index_scaled(
     select_dsa_indices(&relevance, top_k)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn batched_sparse_mask(
     index_keys: &Array,
     index_query: &Array,
@@ -1412,8 +1413,7 @@ fn compiled_attention_enabled(history_len: i32) -> bool {
 
 fn compiled_attention(keys: &Array, values: &Array, query: &Array, scale: f32) -> Result<Array> {
     thread_local! {
-        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
-            const { RefCell::new(None) };
+        static COMPILED: RefCell<Option<CompiledArrayGraph>> = const { RefCell::new(None) };
     }
     COMPILED.with(|compiled| {
         let mut compiled = compiled.borrow_mut();

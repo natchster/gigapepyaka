@@ -186,7 +186,7 @@ fn rotary_matches_cpu_reference_at_zero_and_nonzero_positions() {
         for interleaved in [false, true] {
             let actual = rotary(&input, &frequencies, position, interleaved).unwrap();
             let mut expected = Vec::new();
-            for row in input_values.chunks_exact(4) {
+            for row in input_values.as_chunks::<4>().0 {
                 let (first, second) = if interleaved {
                     (vec![row[0], row[2]], vec![row[1], row[3]])
                 } else {
@@ -332,7 +332,7 @@ fn absorbed_attention_matches_expanded_fast_attention() {
     )
     .unwrap();
     let keys = ops::broadcast_to(&keys, &[3, 2, 6]).unwrap();
-    let expanded_values = ops::broadcast_to(&latent.expand_dims(1).unwrap(), &[3, 2, 4]).unwrap();
+    let expanded_values = ops::broadcast_to(latent.expand_dims(1).unwrap(), &[3, 2, 4]).unwrap();
     let query = bf16_array(&pattern(2 * 6, 7, 3), &[2, 6]);
     let query_latent = query.try_index((.., 0..4)).unwrap();
     let query_rope = query.try_index((.., 4..)).unwrap();
@@ -1073,9 +1073,9 @@ fn latent_history_uses_logical_length_across_padding() {
         let base = (position % 16) as f32;
         state
             .append_history(
-                bf16_array(&vec![base; 12], &[1, 2, 6]),
-                bf16_array(&vec![base; 4], &[1, 2, 2]),
-                bf16_array(&vec![base; 6], &[1, 6]),
+                bf16_array(&[base; 12], &[1, 2, 6]),
+                bf16_array(&[base; 4], &[1, 2, 2]),
+                bf16_array(&[base; 6], &[1, 6]),
             )
             .unwrap();
         let latent = bf16_array(&[base, base + 0.25], &[1, 2]);

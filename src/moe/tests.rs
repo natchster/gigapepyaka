@@ -1215,13 +1215,13 @@ fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
 
 #[test]
 fn router_fused_select_policy_defaults_to_q8_q4_and_honors_override() {
-    assert_eq!(router_fused_select_policy(8, None), true);
-    assert_eq!(router_fused_select_policy(4, None), true);
-    assert_eq!(router_fused_select_policy(6, None), false);
-    assert_eq!(router_fused_select_policy(6, Some("on")), true);
-    assert_eq!(router_fused_select_policy(8, Some("off")), false);
-    assert_eq!(router_fused_select_policy(4, Some("repeat")), false);
-    assert_eq!(router_fused_select_policy(4, Some("unknown")), true);
+    assert!(router_fused_select_policy(8, None));
+    assert!(router_fused_select_policy(4, None));
+    assert!(!router_fused_select_policy(6, None));
+    assert!(router_fused_select_policy(6, Some("on")));
+    assert!(!router_fused_select_policy(8, Some("off")));
+    assert!(!router_fused_select_policy(4, Some("repeat")));
+    assert!(router_fused_select_policy(4, Some("unknown")));
 }
 
 #[test]
@@ -1402,7 +1402,7 @@ fn inverse_permutation_scatter_preserves_route_order_and_expert_outputs() {
     };
     for (name, ids) in routes {
         let ids = Array::from_slice(&ids, &[4, EXPERTS_PER_TOKEN as i32]);
-        let order = ops::argsort_axis(&ids.reshape(&[32]).unwrap(), 0).unwrap();
+        let order = ops::argsort_axis(ids.reshape(&[32]).unwrap(), 0).unwrap();
         let expected = ops::argsort_axis(&order, 0).unwrap();
         let actual = inverse_permutation_scatter(&order).unwrap();
         assert_eq!(actual.dtype(), Dtype::Uint32, "{name}");
@@ -1666,7 +1666,7 @@ fn chunk_forward_matches_single_token_rows_for_both_backends() {
         .forward_gather_chunk_ordered(&chunk, &ids, true, true, false)
         .unwrap();
     let rhs = rhs
-        .take_axis(&restore.unwrap(), 0)
+        .take_axis(restore.unwrap(), 0)
         .unwrap()
         .reshape(&[4, EXPERTS_PER_TOKEN as i32, -1])
         .unwrap();
@@ -1691,7 +1691,7 @@ fn chunk_forward_preserves_extreme_policies_for_both_backends() {
 
         let output = grouped.forward_chunk(&chunk).unwrap();
         let output = output.to_vec_cast::<f32>().unwrap();
-        for (row, values) in output.chunks_exact(64).enumerate() {
+        for (row, values) in output.as_chunks::<64>().0.iter().enumerate() {
             if epsilon == RouterEpsilon::Legacy && row != 1 {
                 assert!(values.iter().all(|value| value.is_nan()));
             } else {
@@ -1786,10 +1786,11 @@ fn expert_mpp_kernel_microbench() {
         let mut rows = Vec::new();
         for line in text.lines() {
             let line = line.trim();
-            if line.starts_with('{') && line.contains("route_stats") {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-                    rows.push(value);
-                }
+            if line.starts_with('{')
+                && line.contains("route_stats")
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+            {
+                rows.push(value);
             }
         }
         for row in rows.iter().rev().take(32).rev() {
@@ -1825,7 +1826,8 @@ fn expert_mpp_kernel_microbench() {
                 (ids_array, offsets)
             })
             .collect();
-        let variants: Vec<(&str, Box<dyn Fn(&Array, &Array) -> Array>)> = vec![
+        type KernelVariant<'a> = (&'a str, Box<dyn Fn(&Array, &Array) -> Array + 'a>);
+        let variants: Vec<KernelVariant> = vec![
             (
                 "offset bm24",
                 Box::new(|ids, offsets| {

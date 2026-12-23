@@ -15,9 +15,12 @@ pub const LOGIT_SOFT_CAP: f32 = 30.0;
 pub const MLP_CLIP: f32 = 10.0;
 pub const YARN_FREQUENCY_COUNT: i32 = 32;
 
+pub(crate) type CompiledArrayGraph = Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>;
+type CompiledArrayUnary = Box<dyn FnMut(&Array) -> Result<Array>>;
+
 pub fn clipped_swiglu(gate: &Array, up: &Array) -> Result<Array> {
     thread_local! {
-        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+        static COMPILED: RefCell<Option<CompiledArrayGraph>> =
             const { RefCell::new(None) };
     }
     COMPILED.with(|compiled| {
@@ -47,7 +50,7 @@ pub(crate) fn clipped_swiglu_graph(gate: &Array, up: &Array) -> Result<Array> {
 
 pub fn silu(x: &Array) -> Result<Array> {
     thread_local! {
-        static COMPILED: RefCell<Option<Box<dyn FnMut(&Array) -> Result<Array>>>> =
+        static COMPILED: RefCell<Option<CompiledArrayUnary>> =
             const { RefCell::new(None) };
     }
     COMPILED.with(|compiled| {
@@ -95,16 +98,15 @@ impl Linear {
             biases,
             bits: 8,
         } = self
+            && mpp_q8_dense_enabled()
         {
-            if mpp_q8_dense_enabled() {
-                let tile_rows = mpp_q8_dense_tile_rows();
-                let sgs = mpp_q8_dense_sgs();
-                let inputs = x.shape().last().copied().unwrap_or(0);
-                let rows = (x.size() / inputs.max(1) as usize) as i32;
-                let outputs = weight.shape()[0];
-                if dense_mpp_q8_eligible(rows, inputs, outputs, tile_rows) {
-                    return mpp_q8_dense_matmul(x, weight, scales, biases, tile_rows, sgs);
-                }
+            let tile_rows = mpp_q8_dense_tile_rows();
+            let sgs = mpp_q8_dense_sgs();
+            let inputs = x.shape().last().copied().unwrap_or(0);
+            let rows = (x.size() / inputs.max(1) as usize) as i32;
+            let outputs = weight.shape()[0];
+            if dense_mpp_q8_eligible(rows, inputs, outputs, tile_rows) {
+                return mpp_q8_dense_matmul(x, weight, scales, biases, tile_rows, sgs);
             }
         }
         self.forward_stock(x)
@@ -296,30 +298,22 @@ impl GatedNorm {
                 weight: down_weight,
             },
         ) = (&self.gate_up_projection, &self.gate_down_projection)
+            && gated_norm_metal_enabled()
+            && gated_norm_metal_eligible(x, &self.weight, up_weight, down_weight)
         {
-            if gated_norm_metal_enabled()
-                && gated_norm_metal_eligible(x, &self.weight, up_weight, down_weight)
+            if forced != Some(false)
+                && residual.dtype() == Dtype::Bfloat16
+                && residual.shape() == x.shape()
             {
-                if forced != Some(false)
-                    && residual.dtype() == Dtype::Bfloat16
-                    && residual.shape() == x.shape()
-                {
-                    return gated_norm_metal(
-                        x,
-                        &self.weight,
-                        up_weight,
-                        down_weight,
-                        Some(residual),
-                    );
-                }
-                return residual.add(gated_norm_metal(
-                    x,
-                    &self.weight,
-                    up_weight,
-                    down_weight,
-                    None,
-                )?);
+                return gated_norm_metal(x, &self.weight, up_weight, down_weight, Some(residual));
             }
+            return residual.add(gated_norm_metal(
+                x,
+                &self.weight,
+                up_weight,
+                down_weight,
+                None,
+            )?);
         }
         if !forced.unwrap_or_else(|| residual_norm_default(x.ndim(), x.shape()[0])) {
             return residual.add(self.forward(x)?);
@@ -474,7 +468,7 @@ fn compiled_gated_norm(
     down_weight: &Array,
 ) -> Result<Array> {
     thread_local! {
-        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+        static COMPILED: RefCell<Option<CompiledArrayGraph>> =
             const { RefCell::new(None) };
     }
     COMPILED.with(|compiled| {
@@ -503,7 +497,7 @@ fn compiled_gated_norm_residual(
     residual: &Array,
 ) -> Result<Array> {
     thread_local! {
-        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+        static COMPILED: RefCell<Option<CompiledArrayGraph>> =
             const { RefCell::new(None) };
     }
     COMPILED.with(|compiled| {
@@ -568,18 +562,12 @@ impl Mlp {
 
     #[inline(never)]
     fn forward_non_q8_affine(&self, x: &Array) -> Result<Array> {
-        if mlp_compile_affine_enabled() && compiled_affine_eligible_shape(x) {
-            if let Some(bits) = self.uniform_affine_bits() {
-                if matches!(bits, 4 | 6) {
-                    return compiled_mlp_affine(
-                        x,
-                        &self.gate_proj,
-                        &self.up_proj,
-                        &self.down_proj,
-                        bits,
-                    );
-                }
-            }
+        if mlp_compile_affine_enabled()
+            && compiled_affine_eligible_shape(x)
+            && let Some(bits) = self.uniform_affine_bits()
+            && matches!(bits, 4 | 6)
+        {
+            return compiled_mlp_affine(x, &self.gate_proj, &self.up_proj, &self.down_proj, bits);
         }
         self.forward_uncompiled(x)
     }
@@ -643,11 +631,9 @@ fn mlp_compile_affine_enabled() -> bool {
     })
 }
 
-type CompiledMlpFn = Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>;
-
 thread_local! {
-    static COMPILED_MLP_Q4: RefCell<Option<CompiledMlpFn>> = const { RefCell::new(None) };
-    static COMPILED_MLP_Q6: RefCell<Option<CompiledMlpFn>> = const { RefCell::new(None) };
+    static COMPILED_MLP_Q4: RefCell<Option<CompiledArrayGraph>> = const { RefCell::new(None) };
+    static COMPILED_MLP_Q6: RefCell<Option<CompiledArrayGraph>> = const { RefCell::new(None) };
 }
 
 fn compiled_mlp_affine(
@@ -665,7 +651,7 @@ fn compiled_mlp_affine(
 }
 
 fn compiled_mlp_affine_cached(
-    slot: &RefCell<Option<CompiledMlpFn>>,
+    slot: &RefCell<Option<CompiledArrayGraph>>,
     x: &Array,
     gate: &Linear,
     up: &Linear,
@@ -711,7 +697,7 @@ fn compiled_mlp_affine_cached(
 
 fn compiled_mlp_q8(x: &Array, gate: &Linear, up: &Linear, down: &Linear) -> Result<Array> {
     thread_local! {
-        static COMPILED: RefCell<Option<Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>>> =
+        static COMPILED: RefCell<Option<CompiledArrayGraph>> =
             const { RefCell::new(None) };
     }
     COMPILED.with(|compiled| {
@@ -873,7 +859,9 @@ mod tests {
         let output = dense(&weights, &[4, 3]).forward(&x).unwrap();
 
         let expected = x_values
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|row| reference_linear(row, &weights, 4, 3))
             .collect::<Vec<_>>();
         assert_eq!(output.shape(), [2, 2, 4]);
@@ -882,7 +870,9 @@ mod tests {
 
     fn pack_q8(values: &[u8]) -> Vec<u32> {
         values
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|bytes| {
                 u32::from(bytes[0])
                     | (u32::from(bytes[1]) << 8)
@@ -1019,7 +1009,9 @@ mod tests {
             let output = linear.forward(&x).unwrap();
 
             let expected = x_values
-                .chunks_exact(INPUTS)
+                .as_chunks::<INPUTS>()
+                .0
+                .iter()
                 .flat_map(|row| reference_q8(row, &quantized, &scales, &biases, ROWS, INPUTS))
                 .collect::<Vec<_>>();
             assert_eq!(output.shape(), [batch as i32, ROWS as i32]);
@@ -1226,7 +1218,7 @@ mod tests {
         );
 
         let mut expected = Vec::new();
-        for x in x_values.chunks_exact(HIDDEN) {
+        for x in x_values.as_chunks::<HIDDEN>().0 {
             let mean_square = x.iter().map(|value| value * value).sum::<f32>() / HIDDEN as f32;
             let normalized = x
                 .iter()
@@ -1252,8 +1244,8 @@ mod tests {
     fn gated_norm_zero_input_uses_epsilon_and_stays_zero() {
         let norm = GatedNorm {
             weight: bf16_array(&[2.0, -3.0], &[2]),
-            gate_up_projection: dense(&vec![0.5; 32], &[16, 2]),
-            gate_down_projection: dense(&vec![-0.25; 32], &[2, 16]),
+            gate_up_projection: dense(&[0.5; 32], &[16, 2]),
+            gate_down_projection: dense(&[-0.25; 32], &[2, 16]),
         };
 
         let output = norm.forward(&bf16_array(&[0.0, 0.0], &[2])).unwrap();
@@ -1347,8 +1339,8 @@ mod tests {
     fn compiled_residual_gated_norm_matches_separate_operations_exactly() {
         let norm = GatedNorm {
             weight: bf16_array(&[2.0, -3.0], &[2]),
-            gate_up_projection: dense(&vec![0.5; 32], &[16, 2]),
-            gate_down_projection: dense(&vec![-0.25; 32], &[2, 16]),
+            gate_up_projection: dense(&[0.5; 32], &[16, 2]),
+            gate_down_projection: dense(&[-0.25; 32], &[2, 16]),
         };
         let input = bf16_array(&[0.5, -1.0, 2.0, 0.25], &[2, 2]);
         let residual = bf16_array(&[1.0, -0.5, -2.0, 0.75], &[2, 2]);
@@ -1390,7 +1382,7 @@ mod tests {
         let output = mlp.forward(&bf16_array(&x_values, &[2, 2])).unwrap();
 
         let mut expected = Vec::new();
-        for x in x_values.chunks_exact(2) {
+        for x in x_values.as_chunks::<2>().0 {
             let gate = reference_linear(x, &gate_weights, 4, 2)
                 .into_iter()
                 .map(|value| value.min(10.0));

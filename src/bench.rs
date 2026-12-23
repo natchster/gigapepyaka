@@ -321,28 +321,41 @@ fn local_sample(
     let round_trip_seconds = round_trip_start.elapsed().as_secs_f64();
     Ok(local_sample_from_generation(
         sample,
-        prompt_ids.len(),
-        template_seconds,
-        tokenization_seconds,
+        LocalSampleTimings {
+            prompt_tokens: prompt_ids.len(),
+            template_seconds,
+            tokenization_seconds,
+            detokenization_seconds,
+            round_trip_seconds,
+        },
         generated,
-        detokenization_seconds,
-        round_trip_seconds,
         generation_memory,
         output_text,
     ))
 }
 
-fn local_sample_from_generation(
-    sample: usize,
+struct LocalSampleTimings {
     prompt_tokens: usize,
     template_seconds: f64,
     tokenization_seconds: f64,
-    generated: GenerationResult,
     detokenization_seconds: f64,
     round_trip_seconds: f64,
+}
+
+fn local_sample_from_generation(
+    sample: usize,
+    timings: LocalSampleTimings,
+    generated: GenerationResult,
     memory: MemorySnapshot,
     output_text: String,
 ) -> LocalBenchmarkSample {
+    let LocalSampleTimings {
+        prompt_tokens,
+        template_seconds,
+        tokenization_seconds,
+        detokenization_seconds,
+        round_trip_seconds,
+    } = timings;
     let output_tokens = generated.output_ids.len();
     let decode_steps = output_tokens.saturating_sub(1);
     LocalBenchmarkSample {

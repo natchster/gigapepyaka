@@ -403,7 +403,7 @@ mod tests {
         .unwrap();
         let mut shard = (header.len() as u64).to_le_bytes().to_vec();
         shard.extend_from_slice(&header);
-        shard.extend_from_slice(&vec![0; 68]);
+        shard.extend_from_slice(&[0; 68]);
         fs::write(path, shard).unwrap();
     }
 

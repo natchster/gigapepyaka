@@ -386,9 +386,11 @@ fn run_http_parallel(config: HttpBenchmarkConfig) -> Result<()> {
     save_report(&report, config.output.as_deref())
 }
 
+pub(super) type ParallelRequestBodies = (Vec<String>, Vec<String>, Vec<Vec<u8>>);
+
 pub(super) fn parallel_request_bodies(
     config: &HttpBenchmarkConfig,
-) -> Result<(Vec<String>, Vec<String>, Vec<Vec<u8>>)> {
+) -> Result<ParallelRequestBodies> {
     let mut prefixes = Vec::with_capacity(config.parallel);
     let mut prompts = Vec::with_capacity(config.parallel);
     let mut bodies = Vec::with_capacity(config.parallel);

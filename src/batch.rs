@@ -1252,7 +1252,7 @@ pub(crate) mod tests {
         let ordinary_logits = model
             .prefill_with_chunk_size(&prompt, &mut ordinary_prefill_state, 5)
             .unwrap();
-        let mut packed_states = vec![
+        let mut packed_states = [
             model.initial_state().unwrap(),
             model.initial_state().unwrap(),
         ];
@@ -1293,7 +1293,7 @@ pub(crate) mod tests {
             .forward_token_for_greedy(&token, &mut ordinary_decode_state)
             .unwrap();
 
-        let mut isolated_states = vec![
+        let mut isolated_states = [
             ordinary_prefill_state.clone(),
             ordinary_prefill_state.clone(),
         ];
@@ -1427,7 +1427,7 @@ pub(crate) mod tests {
                 (state, logits)
             })
             .collect::<Vec<_>>();
-        let mut packed_states = vec![
+        let mut packed_states = [
             model.initial_state().unwrap(),
             model.initial_state().unwrap(),
         ];

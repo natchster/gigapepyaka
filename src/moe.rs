@@ -855,6 +855,7 @@ impl GroupedLinear {
         Ok((first, second))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gather_tiled_impl(
         &self,
         x: &Array,
@@ -994,7 +995,7 @@ fn offset_down_enabled(rows: i32) -> bool {
         Ok("stock") => Some(false),
         _ => None,
     });
-    forced.unwrap_or(rows >= 768 && rows <= 1408)
+    forced.unwrap_or((768..=1408).contains(&rows))
 }
 
 fn offset_down_tile_rows() -> i32 {
