@@ -1174,13 +1174,15 @@ mod tests {
     #[test]
     fn dense_mpp_q8_matches_stock_quantized_matmul_bitwise() {
         // Keep grid tiles >= 512 so stock selects affine_qmm_t rather than split-K.
-        assert_bitwise_q8_dense(65, 128, 5472, &[8, 16, 24, 32, 48], &[1, 2, 4]);
-        assert_bitwise_q8_dense(33, 64, 8192, &[8, 16, 32], &[1, 2, 4]);
-        assert_bitwise_q8_dense(512, 128, 1024, &[8, 16, 24, 32], &[4]);
+        // Cover every tile size once and every SGS on a compact shape, then use a
+        // representative full-shape combination to avoid redundant Metal JITs.
+        assert_bitwise_q8_dense(65, 128, 5472, &[8, 16, 24, 32, 48], &[4]);
+        assert_bitwise_q8_dense(33, 64, 8192, &[32], &[1, 2]);
+        assert_bitwise_q8_dense(512, 128, 1024, &[8], &[4]);
         assert_bitwise_q8_dense(1024, 640, 768, &[32], &[4]);
-        assert_bitwise_q8_dense(512, 2560, 768, &[32], &[2, 4]);
+        assert_bitwise_q8_dense(512, 2560, 768, &[32], &[4]);
         assert_bitwise_q8_dense(512, 768, 2560, &[32], &[4]);
-        assert_bitwise_q8_dense(1024, 1024, 2560, &[16, 32, 48], &[1, 2, 4]);
+        assert_bitwise_q8_dense(1024, 1024, 2560, &[16, 24, 48], &[4]);
         let shaped = bf16_array(&synthetic_bf16(77, 65 * 8 * 128, 1.0), &[65, 8, 128]);
         let weights = bf16_array(&synthetic_bf16(88, 1024 * 128, 0.25), &[1024, 128]);
         let (weight, scales, biases) = ops::quantize(
