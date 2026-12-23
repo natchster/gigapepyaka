@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current Q8 core measurements are **799.1 warm prefill tok/s at 1K** and **48.5 decode tok/s** with the documented shared-slot row. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current Q8 core measurements are **799.1 warm prefill tok/s at 1K** and **51.2 decode tok/s** with the documented shared-slot row. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
 
 ## Current implementation facts
 
@@ -391,7 +391,7 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 
 The matched applerum campaigns use two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Current Gigapepyaka Q8 defaults use two fresh-process ABBA rounds per size (four fresh processes per round, 20 samples per arm, five warmups and five samples) after the 0.9.43 automatic 48 GiB wired-memory policy. Applerum warm TTFT means are 0.31/0.76/1.51/3.03 s. The current warm-128 path reaches 564.1 tok/s and 0.23 s mean TTFT (range 561.2–565.7 tok/s); warm-1024 reaches 799.1 tok/s and 1.28 s TTFT; warm-2048 reaches 754.9 tok/s and 2.71 s mean TTFT (range 735.5–775.3 tok/s, retaining a control 341.3 tok/s / 6.000 s outlier). Warm 128/512/1024 use the MPP Q8 offset path. Gigapepyaka leads every measured warm size.
 
-For raw Russian acceptance IDs with 64 greedy outputs, the matched applerum campaign measures **45.0 decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current shared-slot Gigapepyaka **48.5/1.40/45.7**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
+For raw Russian acceptance IDs with 64 greedy outputs, the matched applerum campaign measures **45.0 decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current shared-slot Gigapepyaka **51.2/1.33/48.1**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
 
 The current local comparison uses two explicitly labeled Qwen4 quantization classes. MLX-VLM 0.8.3 runs `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` at `1818a053e7a73515b84be7661dd628c4db7e375f` with MLX 0.32.5, ordinary greedy without MTP, two warmups, and five samples. Its warm prefill is **352.6/628.8/577.9/564.1 tok/s** at 128/512/1K/2K, with warm fixed64 **42.4 decode / 39.6 round-trip tok/s**. Cold prefill is **79.5/202.6/307.5/409.3 tok/s**, and cold fixed64 is **38.7/20.7 tok/s**.
 
@@ -599,9 +599,9 @@ This active-weight-only scenario corresponds to 29.45 ms TPOT. It excludes recur
 Active-weight equivalents are not measured DRAM counters:
 
 - MLX-VLM oQ4e: 42.4 × 2.914588 = 123.6 GB/s, 45.3% of theoretical bandwidth.
-- Current GigaChat Q8 with the qualified direct shared slot and 0.9.45 fused router default: 47.96 × 3.64 = 174.6 GB/s, 63.9%.
+- Current GigaChat Q8 with the qualified direct shared slot and 0.9.50 defaults: 51.19 × 3.64 = 186.3 GB/s, 68.2%.
 
-Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 13.2% and this weight-only scenario by 41.1%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
+Current GigaChat therefore exceeds raw ordinary MLX-VLM decode by 20.8% and this weight-only scenario by 50.6%. Both use the documented local fixed64 workload; no unmeasured 4K/8K Qwen target is inferred.
 
 Splash's 133.8 tok/s uses DFlash2 and streaming HTTP. Multiplying it by Q8 active bytes would imply 472.2 GB/s, above M4 Pro's theoretical bandwidth, because multiple accepted outputs can share target work. It is not an ordinary-decode bandwidth baseline and is excluded from this normalization.
 
@@ -1174,11 +1174,11 @@ GigaChat Q8 uses the audited **3.64 GB** of active linear storage per token. The
 
 | Workload | Active GB/token | Gigapepyaka | Best same-model MLX reference | Interpretation |
 |---|---:|---:|---:|---|
-| Q8 fixed64 | 3.64 | **176.4 GB/s / 64.6%** | applerum: 163.8 / 60.0% | Parity plus a 4.6-point lead |
-| Q4 fixed64 | 1.93 | **129.0 GB/s / 47.3%** | applerum: 118.9 / 43.5% | Parity plus a 3.8-point lead |
+| Q8 fixed64 | 3.64 | **186.3 GB/s / 68.2%** | applerum: 163.8 / 60.0% | Parity plus an 8.2-point lead |
+| Q4 fixed64 | 1.93 | **141.8 GB/s / 51.9%** | applerum: 118.9 / 43.5% | Parity plus an 8.4-point lead |
 | Q6 fixed64 | 2.78 | **155.1 GB/s / 56.8%** | applerum: 146.8 / 53.8% | Parity plus a 3.0-point lead |
 | Q8 16K decode | 3.64, weights only | **155.1 GB/s / 56.8%** | applerum: 146.3 / 53.6% | Parity plus a 3.2-point lead; omits growing state traffic |
-| Qwen4 MLX-VLM oQ4e fixed64 | GigaChat Q8: 3.64; Qwen: 2.91 | GigaChat Q8: **176.4 / 64.6%** | Qwen: 123.6 / 45.3% | GigaChat has higher weight-equivalent utilization, but different work per token |
+| Qwen4 MLX-VLM oQ4e fixed64 | GigaChat Q8: 3.64; Qwen: 2.91 | GigaChat Q8: **186.3 / 68.2%** | Qwen: 123.6 / 45.3% | GigaChat has higher weight-equivalent utilization, but different work per token |
 
 There is no remaining same-model MLX bandwidth gap in the documented decode comparisons. Q4's lower percentage is not evidence that Q4 is less efficient per useful byte: dequantization, QMV geometry, and launch overhead consume time that the simple weight-byte proxy does not model. Conversely, long-context percentages would increase if recurrent and DSA/attention traffic were included, so they must not be compared directly with actual DRAM counters.
 
@@ -1568,3 +1568,20 @@ Qualification used two fresh-process ABBA rounds per cell against the pre-flip 0
 Every candidate process led every control process on decode in all four cells (process means 49.76–49.86 versus 51.14–51.25 Q8 warm, 49.17–49.46 versus 50.51–50.96 Q8 cold, 70.38–70.63 versus 73.36–73.69 Q4 warm, and 71.92–72.44 versus 74.71–75.12 Q4 cold), and both paired rounds were positive in every cell (decode deltas +1.416/+1.335, +1.496/+1.211, +2.918/+2.969, and +2.592/+2.961 tok/s). Pooled mean decode gains are +2.76%, +2.74%, +4.17%, and +3.85%, with candidate TPOT 19.54, 19.72, 13.61, and 13.36 ms (control 20.08, 20.26, 14.18, and 13.87 ms). Round-trip output gains are 46.9→48.1, 45.3→46.3, 65.8→68.3, and 65.2→67.4 tok/s. TTFT is unchanged within noise because multi-token prefill stays on the compiled graph; the Q8 cold +0.004 s mean difference is retained as measured noise. Q4 gains proportionally more than Q8 in both regimes, consistent with its shorter decode step giving fixed per-call tiny-kernel overhead a larger share of per-token time. No host-side per-op timer was collected; the attribution is source- and timing-based. Cold decode pays lazy kernel construction on its first eligible token and still improves in both cold cells, leaving prewarm-before-generation as a possible later micro-experiment. Fusing RMSNorm into the up kernel to reduce each call from three launches to two is also left for a separate experiment requiring bitwise parity and fresh ABBA qualification.
 
 Final-tree acceptance retains the seven-token IDs `[9375,10383,2356,3712,783,21900,16]` and text `Столица России — Москва.`, Q8 fixed64 SHA-256 `dd322fb8...`, and Q4 fixed64 SHA-256 `65373f7f...`, including `GIGA_GATED_NORM=compiled` controls for both models. Updated core rows are Q8 warm **51.2 decode / 48.1 round-trip**, Q8 cold **50.7/46.3**, Q4 warm **73.5/68.3**, and Q4 cold **74.9/67.4 tok/s**. Raw reports and load reports are under `target/pre0950-full-qual/`; final-tree acceptance outputs are under `target/pre0950-final-accept/`.
+
+A separate fresh-process `GIGA_PROFILE_GENERATION=1` check on 0.9.50 measured token 1 forward at 19.57 ms versus 19.56–19.68 ms for tokens 2–7, so lazy first-use construction of the two GatedNorm kernels adds no measurable cold first-token penalty and prewarming them before generation was not pursued. Raw output is in `target/screen-0951/profile-gen.err`.
+
+## 95. Rejected: fused RMSNorm and up projection in GatedNorm
+
+After 0.9.50, the next GatedNorm launch-count experiment fused the stock RMSNorm into the custom up/SiLU kernel, reducing each eligible single-token call from three launches to two. The candidate shader `GATED_NORM_NORM_UP_SILU` kept the 4×256-thread up layout, emulated MLX's `rms_single_row` 20-simdgroup reduction in three passes of eight physical simdgroups, and had block 0 write the normalized `[2560]` row for the separate down epilogue. The full-shape deterministic parity check passed bitwise for no-residual and fused-residual outputs across both `[2560]` and `[1, 2560]` shapes.
+
+A direct screening run of the 0.9.50 control versus the candidate (`target/screen-0951/`, all hashes exact) suggested Q8 +0.70% and Q4 +0.34%, so a full qualification was run with two fresh-process ABBA rounds per cell (`target/run_cell_qual_0951.sh`, `target/analyze_qual_0951.py`, raw reports under `target/pre0951-full-qual/`). All 32 load reports were accepted on first attempt with at most 11.37% mean and 14.80% maximum external CPU, and every warmup and sample retained its golden hash. Pooled fixed64 results:
+
+| Cell | Control mean / median | Candidate mean / median | Pooled decode gain | Round deltas (decode) | Round-trip control → candidate | TTFT control → candidate |
+|---|---:|---:|---:|---:|---:|---:|
+| Q8 warm, shared slot on | 51.1 / 51.1 | 51.2 / 51.3 | +0.28% | +0.1 / +0.2 | 48.0 → 48.1 | 114 → 114 ms |
+| Q8 cold | 51.0 / 50.9 | 51.0 / 51.2 | +0.14% | **-0.1** / +0.2 | 46.7 → 46.7 (-0.10%) | 131 → 134 ms |
+| Q4 warm | 73.5 / 73.6 | 73.8 / 73.8 | +0.30% | +0.2 / +0.2 | 68.4 → 68.6 | 90 → 90 ms |
+| Q4 cold | 74.8 / 74.8 | 75.2 / 75.3 | +0.58% | +0.4 / +0.5 | 67.3 → 67.8 | 106 → 104 ms |
+
+Not promoted. Although Q4 cold separated cleanly (candidate process means 75.1–75.3 versus control 74.7–74.9) and every Q4 pair improved, Q8 warm gain was tiny and overlapped process means (control 50.8–51.2, candidate 51.1–51.4), and Q8 cold failed paired recurrence: round 1 decode delta was negative, round-trip mean was lower in both rounds, TTFT increased from 131 to 134 ms, and one candidate process outlier measured 50.5 tok/s against 51.2 for the other three. The larger norm+up kernel trades the saved launch for a serialized three-pass 20-simdgroup RMSNorm reduction and extra per-workgroup work; after 0.9.50, GatedNorm's remaining cost is no longer dominated by dispatch count. The candidate was reverted completely and 0.9.50 remains the default; the bitwise parity test was removed with it.

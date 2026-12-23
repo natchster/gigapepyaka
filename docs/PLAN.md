@@ -33,7 +33,7 @@ Sources: <https://huggingface.co/ai-sage/GigaChat4-37B-A4B>, <https://giga.chat/
 
 The historical stable real-chat ordinary decode measurement is 27.2 tok/s and 36.72 ms/token. Local Qwen4-35B-A3B references on the same M4 Pro/64 GB are 42.4 ordinary fixed64 decode tok/s with MLX-VLM oQ4e, 769.6 warm 1K prefill tok/s with Splash Q8, and 133.8 fixed64 decode tok/s with Splash's DFlash2 mode. Exact revisions and conditions are in `docs/RESEARCH.md`; the speculative result is not an ordinary-decode baseline.
 
-Approximately 3.64 GB of active linear weights per GigaChat token implies 186.4 GB/s at the current 51.2 tok/s before state/cache traffic, around 68.3% of the M4 Pro's theoretical 273 GB/s bandwidth. The active-byte ordinary-decode scenario is 34.0 tok/s; the active-compute 1K prefill scenario is 759.7 tok/s and 1.35 s TTFT. These normalization scenarios require measurement at every step and do not replace raw comparisons.
+Approximately 3.64 GB of active linear weights per GigaChat token implies 186.3 GB/s at the pooled 51.19 tok/s before state/cache traffic, around 68.2% of the M4 Pro's theoretical 273 GB/s bandwidth. The active-byte ordinary-decode scenario is 34.0 tok/s; the active-compute 1K prefill scenario is 759.7 tok/s and 1.35 s TTFT. These normalization scenarios require measurement at every step and do not replace raw comparisons.
 
 The repeated 64-token instant-prompt round-trip harness (one warmup, three samples) at `f7b2a41` measured 43.50 decode tok/s mean, 22.99 ms TPOT, 0.18 s TTFT, and 39.32 round-trip output tok/s on the M4 Pro/64 GB, with one unique golden output hash. Clean `6ca3b41` measured 35.5 tok/s and 1.96 s round trip under the same settings, so that series improved decode by 22.70%. This exact-prompt result supplements rather than replaces the stable real-chat baseline or controlled cross-implementation comparisons.
 
@@ -140,7 +140,7 @@ The target proxies and their limitations are defined in `docs/RESEARCH.md` secti
 | Q8 warm 512 | 64.9% | 720.3 tok/s for 60% (met; +8.1% above) |
 | Q8 warm 1K | 66.6% | 720.3 tok/s for 60% (met; +10.9% above) |
 | Q8 warm 2K | 62.9% | 960.4 tok/s for 80% (+27.2%) |
-| Q8 fixed64 | 68.3% | 45.0 tok/s for 60% (met; +13.8% above) |
+| Q8 fixed64 | 68.2% | 45.0 tok/s for 60% (met; +13.7% above) |
 | Q4 fixed64 / 16K | 51.9% / 38.5% | 84.9 tok/s for 60% (+15.5% / +55.7%) |
 | Q6 fixed64 / 16K | 56.8% / 49.9% | 58.9 tok/s for 60% (+5.5% / +20.2%) |
 | Q8 4K / 8K / 16K decode | 58.3% / 57.7% / 56.8% | 45.0 tok/s for 60% |

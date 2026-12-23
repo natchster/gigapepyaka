@@ -449,12 +449,7 @@ fn state_layout_validation_rejects_missing_mismatched_and_misaligned_layers() {
 }
 
 pub(crate) fn verify_nextn_pair_verification(model: &GigaChat4) {
-    use sha2::{Digest, Sha256};
-
-    let prompt = [
-        1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
-        24039, 128000, 128014, 128015, 127825,
-    ];
+    let prompt = crate::test_support::REAL_PROMPT;
     // The real-model lock serializes this environment-controlled fixture.
     unsafe { std::env::remove_var("GIGA_NEXTN_VERIFY") };
     let sequential = model
@@ -469,14 +464,9 @@ pub(crate) fn verify_nextn_pair_verification(model: &GigaChat4) {
         .unwrap();
     unsafe { std::env::remove_var("GIGA_NEXTN_VERIFY") };
     assert_eq!(paired.output_ids, sequential.output_ids);
-    let bytes = paired
-        .output_ids
-        .iter()
-        .flat_map(|token| token.to_le_bytes())
-        .collect::<Vec<_>>();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
-        "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d"
+        crate::test_support::token_ids_sha256(&paired.output_ids),
+        crate::test_support::REAL_FIXED64_SHA256
     );
     let anchor = paired.output_ids[0];
     let mut base_state = model.initial_state().unwrap();

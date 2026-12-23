@@ -39,6 +39,24 @@ pub(crate) mod test_support {
             })
     }
 
+    pub(crate) const REAL_PROMPT: [u32; 19] = [
+        1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
+        24039, 128000, 128014, 128015, 127825,
+    ];
+    pub(crate) const REAL_OUTPUT_PREFIX: [u32; 7] = [9375, 10383, 2356, 3712, 783, 21900, 16];
+    pub(crate) const REAL_FIXED64_SHA256: &str =
+        "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d";
+
+    pub(crate) fn token_ids_sha256(ids: &[u32]) -> String {
+        use sha2::{Digest, Sha256};
+
+        let bytes = ids
+            .iter()
+            .flat_map(|token| token.to_le_bytes())
+            .collect::<Vec<_>>();
+        format!("{:x}", Sha256::digest(&bytes))
+    }
+
     // Share one ~37 GiB model load across compatible ordinary, NextN, and DFlash scenarios.
     #[test]
     fn real_model_contract_fixtures() {
@@ -56,7 +74,7 @@ pub(crate) mod test_support {
             )
         });
         crate::batch::tests::verify_batch_prefill_and_teacher_forced_decode(&model);
-        crate::batch::tests::verify_batch_greedy_fixed64(&model);
+        let ordinary = crate::batch::tests::verify_batch_greedy_fixed64(&model);
         crate::batch::tests::verify_batch_distinct_128(&model);
         crate::engine::tests::verify_final_moe_row_pruning(&model);
         crate::engine::tests::verify_nextn_pair_verification(&model);
@@ -66,6 +84,6 @@ pub(crate) mod test_support {
                 root.display()
             )
         });
-        crate::dflash::tests::verify_real_greedy_dflash_and_async_prefill(&model);
+        crate::dflash::tests::verify_real_greedy_dflash_and_async_prefill(&model, &ordinary);
     }
 }

@@ -387,18 +387,39 @@ fn assert_prefill_state_matches(
     }
 }
 
-pub(crate) fn verify_real_greedy_dflash_and_async_prefill(model: &crate::engine::GigaChat4) {
+fn greedy_decode_existing_state(
+    model: &crate::engine::GigaChat4,
+    first_logits: &Array,
+    state: &mut crate::engine::GenerationState,
+    max_tokens: usize,
+) -> Vec<u32> {
+    let mut output_ids = Vec::with_capacity(max_tokens);
+    let mut token = ops::indexing::argmax(first_logits, None)
+        .unwrap()
+        .item_exact::<u32>();
+    for step in 0..max_tokens {
+        output_ids.push(token);
+        if step + 1 < max_tokens {
+            let logits = model
+                .forward_token_for_greedy(&Array::from_slice(&[token], &[1]), state)
+                .unwrap();
+            token = ops::indexing::argmax(&logits, None)
+                .unwrap()
+                .item_exact::<u32>();
+        }
+    }
+    output_ids
+}
+
+pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
+    model: &crate::engine::GigaChat4,
+    ordinary: &crate::engine::GenerationResult,
+) {
     use crate::{
         bench::deterministic_prompt, speculation::SpeculationMode, tokenizer::LocalTokenizer,
     };
 
-    let prompt = [
-        1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
-        24039, 128000, 128014, 128015, 127825,
-    ];
-    let ordinary = model
-        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::Off)
-        .unwrap();
+    let prompt = crate::test_support::REAL_PROMPT;
     let dflash = model
         .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
@@ -415,22 +436,17 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(model: &crate::engine:
         .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
     unsafe { std::env::remove_var("GIGA_DFLASH_CONV") };
-    let expected_prefix = [9375, 10383, 2356, 3712, 783, 21900, 16];
+    let expected_prefix = crate::test_support::REAL_OUTPUT_PREFIX;
     let tokenizer = LocalTokenizer::load(model.package()).unwrap();
-    for result in [&ordinary, &dflash, &cached_dflash, &metal_dflash] {
+    for result in [ordinary, &dflash, &cached_dflash, &metal_dflash] {
         assert_eq!(result.output_ids[..7], expected_prefix);
         assert_eq!(
             tokenizer.decode(&result.output_ids[..7]).unwrap(),
             "Столица России — Москва."
         );
-        let bytes = result
-            .output_ids
-            .iter()
-            .flat_map(|token| token.to_le_bytes())
-            .collect::<Vec<_>>();
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
-            "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d"
+            crate::test_support::token_ids_sha256(&result.output_ids),
+            crate::test_support::REAL_FIXED64_SHA256
         );
         assert_eq!(result.output_ids.len(), 64);
     }
@@ -512,15 +528,18 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(model: &crate::engine:
         &sparse_synchronous_state,
     );
 
-    let ordinary_sparse = model
-        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::Off)
-        .unwrap();
+    let ordinary_sparse = greedy_decode_existing_state(
+        model,
+        &sparse_synchronous_logits,
+        &mut sparse_synchronous_state,
+        8,
+    );
     unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "window") };
     let window_sparse = model
         .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
     unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
-    assert_eq!(window_sparse.output_ids, ordinary_sparse.output_ids);
+    assert_eq!(window_sparse.output_ids, ordinary_sparse);
     unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "latent") };
     let latent_sparse = model
         .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
@@ -530,8 +549,8 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(model: &crate::engine:
         .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
     unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
-    assert_eq!(latent_sparse.output_ids, ordinary_sparse.output_ids);
-    assert_eq!(absorbed_sparse.output_ids, ordinary_sparse.output_ids);
+    assert_eq!(latent_sparse.output_ids, ordinary_sparse);
+    assert_eq!(absorbed_sparse.output_ids, ordinary_sparse);
     let actual = latent_sparse.speculation.as_ref().unwrap();
     let expected = window_sparse.speculation.as_ref().unwrap();
     assert_eq!(actual.blocks, expected.blocks);

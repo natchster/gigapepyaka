@@ -1246,10 +1246,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn verify_batch_prefill_and_teacher_forced_decode(model: &GigaChat4) {
-        let prompt = [
-            1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
-            24039, 128000, 128014, 128015, 127825,
-        ];
+        let prompt = crate::test_support::REAL_PROMPT;
 
         let mut ordinary_prefill_state = model.initial_state().unwrap();
         let ordinary_logits = model
@@ -1375,18 +1372,13 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn verify_batch_greedy_fixed64(model: &GigaChat4) {
-        use sha2::{Digest, Sha256};
-
-        let prompt = [
-            1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
-            24039, 128000, 128014, 128015, 127825,
-        ];
+    pub(crate) fn verify_batch_greedy_fixed64(model: &GigaChat4) -> GenerationResult {
+        let prompt = crate::test_support::REAL_PROMPT;
         let ordinary = model.generate(&prompt, 64, u32::MAX).unwrap();
         assert_eq!(ordinary.output_ids.len(), 64);
         assert_eq!(
             ordinary.output_ids[..7],
-            [9375, 10383, 2356, 3712, 783, 21900, 16]
+            crate::test_support::REAL_OUTPUT_PREFIX
         );
 
         for batch_size in [2, 4] {
@@ -1398,14 +1390,9 @@ pub(crate) mod tests {
             for (request_id, result) in results.iter().enumerate() {
                 assert_eq!(result.request_id, request_id);
                 assert_eq!(result.output_ids, ordinary.output_ids);
-                let bytes = result
-                    .output_ids
-                    .iter()
-                    .flat_map(|token| token.to_le_bytes())
-                    .collect::<Vec<_>>();
                 assert_eq!(
-                    format!("{:x}", Sha256::digest(&bytes)),
-                    "dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d"
+                    crate::test_support::token_ids_sha256(&result.output_ids),
+                    crate::test_support::REAL_FIXED64_SHA256
                 );
             }
         }
@@ -1420,6 +1407,7 @@ pub(crate) mod tests {
         assert!(results[0].stopped_on_eos);
         assert_eq!(results[1].output_ids, ordinary.output_ids[..12]);
         assert!(!results[1].stopped_on_eos);
+        ordinary
     }
 
     pub(crate) fn verify_batch_distinct_128(model: &GigaChat4) {
