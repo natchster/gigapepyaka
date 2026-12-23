@@ -416,7 +416,7 @@ fn gated_norm_metal(
         }
         let borrowed = slot.borrow();
         let mut outputs = unsafe {
-            // SAFETY: four threadgroups each write four disjoint BF16 hidden values;
+            // SAFETY: sixteen threadgroups each write one disjoint BF16 hidden value;
             // reads stay within the width-element normalized vector and [16, width] weight.
             borrowed.as_ref().unwrap().apply(
                 &[&normalized, up_weight],
@@ -424,7 +424,7 @@ fn gated_norm_metal(
                     shape: vec![16],
                     dtype: Dtype::Bfloat16,
                 }],
-                (4 * 256, 1, 1),
+                (16 * 256, 1, 1),
                 (256, 1, 1),
                 fast::MetalKernelApplyOptions {
                     template_args: vec![("K".into(), fast::TemplateArg::Int(width))],

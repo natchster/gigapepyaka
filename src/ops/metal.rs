@@ -107,24 +107,23 @@ giga_qmm_mpp_run<RowTile, K, N>(
 pub(super) const GATED_NORM_UP_SILU: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Replicates MLX gemv_bfloat16_bm1_bn8_sm1_sn32_tm4_tn4 for [16, K] and
-// fused BF16 SiLU. Rows are split across 4 threadgroups of 256 threads.
+// fused BF16 SiLU. Each of the 16 threadgroups owns one output row while
+// keeping all 256 threads and the exact 8-simdgroup column split per row.
 const uint block = threadgroup_position_in_grid.x;
 const uint local = thread_position_in_threadgroup.x;
 const uint lane = local & 31u;
 const uint sg = local >> 5;
-const int out_row = int(block) * 4;
+const int out_row = int(block);
 int bn = int(local) * 4;
-float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+float result = 0.0f;
 for (int iter = 0; iter < K / 1024; ++iter) {
     float v_coeff[4];
     for (int tn = 0; tn < 4; ++tn) {
         v_coeff[tn] = float(normalized[bn + tn]);
     }
-    for (int tm = 0; tm < 4; ++tm) {
-        const device bfloat* row = up_weight + (out_row + tm) * K + bn;
-        for (int tn = 0; tn < 4; ++tn) {
-            result[tm] += float(row[tn]) * v_coeff[tn];
-        }
+    const device bfloat* row = up_weight + out_row * K + bn;
+    for (int tn = 0; tn < 4; ++tn) {
+        result += float(row[tn]) * v_coeff[tn];
     }
     bn += 1024;
 }
@@ -134,39 +133,29 @@ for (int iter = 0; iter < K / 1024; ++iter) {
         const int k = bn + tn;
         v_coeff[tn] = k < K ? float(normalized[k]) : 0.0f;
     }
-    for (int tm = 0; tm < 4; ++tm) {
-        const int base = (out_row + tm) * K;
-        for (int tn = 0; tn < 4; ++tn) {
-            const int k = bn + tn;
-            const bfloat w = k < K ? up_weight[base + k] : bfloat(0.0f);
-            result[tm] += float(w) * v_coeff[tn];
-        }
+    const int base = out_row * K;
+    for (int tn = 0; tn < 4; ++tn) {
+        const int k = bn + tn;
+        const bfloat w = k < K ? up_weight[base + k] : bfloat(0.0f);
+        result += float(w) * v_coeff[tn];
     }
 }
-for (int tm = 0; tm < 4; ++tm) {
-    for (int s = 16; s >= 1; s >>= 1) {
-        result[tm] += simd_shuffle_down(result[tm], ushort(s));
-    }
+for (int s = 16; s >= 1; s >>= 1) {
+    result += simd_shuffle_down(result, ushort(s));
 }
-threadgroup float partials[8 * 4];
+threadgroup float partials[8];
 if (lane == 0u) {
-    for (int tm = 0; tm < 4; ++tm) {
-        partials[int(sg) * 4 + tm] = result[tm];
-    }
+    partials[int(sg)] = result;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sg == 0u && lane == 0u) {
     for (int sgn = 1; sgn < 8; ++sgn) {
-        for (int tm = 0; tm < 4; ++tm) {
-            result[tm] += partials[sgn * 4 + tm];
-        }
+        result += partials[sgn];
     }
-    for (int tm = 0; tm < 4; ++tm) {
-        const bfloat h = bfloat(result[tm]);
-        auto sy = 1 / (1 + metal::exp(metal::abs(h)));
-        const bfloat sig = h < 0 ? sy : 1 - sy;
-        hidden[out_row + tm] = h * sig;
-    }
+    const bfloat h = bfloat(result);
+    auto sy = 1 / (1 + metal::exp(metal::abs(h)));
+    const bfloat sig = h < 0 ? sy : 1 - sy;
+    hidden[out_row] = h * sig;
 }
 "#;
 
