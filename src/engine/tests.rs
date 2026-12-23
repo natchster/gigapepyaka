@@ -293,6 +293,38 @@ fn joint_weight_evaluation_is_the_default_with_explicit_fallbacks() {
 }
 
 #[test]
+fn wired_limit_defaults_cover_large_high_bit_checkpoints_and_allow_off() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(
+        auto_wired_limit_bytes(8, 40 * GIB),
+        Some(DEFAULT_WIRED_LIMIT_BYTES)
+    );
+    assert_eq!(auto_wired_limit_bytes(6, 30 * GIB), None);
+    assert_eq!(auto_wired_limit_bytes(4, 40 * GIB), None);
+    assert_eq!(auto_wired_limit_bytes(8, 23 * GIB), None);
+    let off = std::ffi::OsStr::new("OFF");
+    let gib48 = std::ffi::OsStr::new("48");
+    assert_eq!(
+        parse_wired_limit_override(None).unwrap(),
+        WiredLimitOverride::Auto
+    );
+    assert_eq!(
+        parse_wired_limit_override(Some(off)).unwrap(),
+        WiredLimitOverride::Off
+    );
+    assert_eq!(
+        parse_wired_limit_override(Some(gib48)).unwrap(),
+        WiredLimitOverride::Explicit(48 * GIB as usize)
+    );
+    for bad in ["0", "-1", "NaN", "inf", "abc"] {
+        assert!(
+            parse_wired_limit_override(Some(std::ffi::OsStr::new(bad))).is_err(),
+            "accepted {bad}"
+        );
+    }
+}
+
+#[test]
 fn decode_pipeline_defaults_to_cold_only() {
     assert!(pipelined_prefill_decode_enabled(false));
     assert!(!pipelined_prefill_decode_enabled(true));

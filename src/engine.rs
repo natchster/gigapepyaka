@@ -575,19 +575,28 @@ impl GigaChat4 {
         moe_backend: MoeBackend,
         speculation: SpeculationMode,
     ) -> Result<Self> {
-        if let Some(limit) = std::env::var_os("GIGA_WIRED_LIMIT_GIB") {
-            let gib = limit
-                .to_string_lossy()
-                .parse::<f64>()
-                .map_err(|_| anyhow!("GIGA_WIRED_LIMIT_GIB must be numeric"))?;
-            if !gib.is_finite() || gib <= 0.0 {
-                bail!("GIGA_WIRED_LIMIT_GIB must be positive and finite");
-            }
-            mlx_rs::memory::set_wired_limit((gib * (1_u64 << 30) as f64) as usize)
-                .context("could not set MLX wired memory limit")?;
-        }
+        let wired_limit = wired_limit_override()?;
         let package = ModelPackage::load(model_dir)
             .with_context(|| format!("could not load model at {}", model_dir.display()))?;
+        let wired_limit = match wired_limit {
+            WiredLimitOverride::Auto => auto_wired_limit_bytes(
+                package.summary().quantization.bits,
+                package.summary().mapped_bytes,
+            )
+            .map(|bytes| (bytes, false)),
+            WiredLimitOverride::Off => None,
+            WiredLimitOverride::Explicit(bytes) => Some((bytes, true)),
+        };
+        if let Some((bytes, required)) = wired_limit {
+            if required {
+                mlx_rs::memory::set_wired_limit(bytes)
+                    .context("could not set MLX wired memory limit")?;
+            } else {
+                // Hosts below the 48 GiB Metal ceiling or without residency sets keep
+                // the normal lazy allocator rather than failing model load.
+                let _ = mlx_rs::memory::set_wired_limit(bytes);
+            }
+        }
         let root = PathBuf::from(&package.summary().model_path);
         let mut arrays = BTreeMap::new();
         for shard in &package.summary().shards {
@@ -1684,6 +1693,44 @@ fn dflash_adaptive_enabled() -> bool {
 
 fn async_prefill_enabled() -> bool {
     std::env::var("GIGA_PREFILL_ASYNC").is_ok_and(|value| value.trim().eq_ignore_ascii_case("on"))
+}
+
+const DEFAULT_WIRED_LIMIT_BYTES: usize = 48 * (1_u64 << 30) as usize;
+const DEFAULT_WIRED_MIN_MAPPED_BYTES: u64 = 24 * (1_u64 << 30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WiredLimitOverride {
+    Auto,
+    Off,
+    Explicit(usize),
+}
+
+fn wired_limit_override() -> Result<WiredLimitOverride> {
+    parse_wired_limit_override(std::env::var_os("GIGA_WIRED_LIMIT_GIB").as_deref())
+}
+
+fn parse_wired_limit_override(value: Option<&std::ffi::OsStr>) -> Result<WiredLimitOverride> {
+    let Some(value) = value else {
+        return Ok(WiredLimitOverride::Auto);
+    };
+    let limit = value.to_string_lossy();
+    if limit.trim().eq_ignore_ascii_case("off") {
+        return Ok(WiredLimitOverride::Off);
+    }
+    let gib = limit
+        .parse::<f64>()
+        .map_err(|_| anyhow!("GIGA_WIRED_LIMIT_GIB must be numeric or off"))?;
+    if !gib.is_finite() || gib <= 0.0 {
+        bail!("GIGA_WIRED_LIMIT_GIB must be positive and finite");
+    }
+    Ok(WiredLimitOverride::Explicit(
+        (gib * (1_u64 << 30) as f64) as usize,
+    ))
+}
+
+fn auto_wired_limit_bytes(quantization_bits: u8, mapped_bytes: u64) -> Option<usize> {
+    (quantization_bits == 8 && mapped_bytes >= DEFAULT_WIRED_MIN_MAPPED_BYTES)
+        .then_some(DEFAULT_WIRED_LIMIT_BYTES)
 }
 
 fn eager_non_moe_weights_enabled() -> bool {

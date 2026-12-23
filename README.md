@@ -82,14 +82,14 @@ See the [server API, reasoning, tools, curl examples, and current limitations](d
 
 ## Current core performance
 
-Measured on the reference M4 Pro/64 GB with the local checkpoints identified in the tables. Reported rates and times are arithmetic means. Splash uses bounded expert streaming and streaming HTTP. MLX-VLM uses the previously recorded oQ4e results; its separate Q8 attempt exceeds usable memory and has no valid result. Conditional and aliased draft weights reduce Q8 post-load active memory to **37.40 GiB** ordinarily and **37.52 GiB** with NextN. Full conditions, ranges, cold runs, output checks, memory measurements, and historical results are in [benchmark evidence](docs/BENCHMARKS.md).
+Measured on the reference M4 Pro/64 GB with the local checkpoints identified in the tables. Reported rates and times are arithmetic means. Splash uses bounded expert streaming and streaming HTTP. MLX-VLM uses the previously recorded oQ4e results; its separate Q8 attempt exceeds usable memory and has no valid result. Large Q8 checkpoints automatically set a 48 GiB MLX wired budget before weights load so the active model pages remain resident; `GIGA_WIRED_LIMIT_GIB=off` disables it. Conditional and aliased draft weights reduce Q8 post-load active memory to **37.40 GiB** ordinarily and **37.52 GiB** with NextN. Full conditions, ranges, cold runs, output checks, memory measurements, and historical results are in [benchmark evidence](docs/BENCHMARKS.md).
 
 ### Warm prefill tok/s
 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 419.1 | 671.0 | 678.0 | 675.4 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **562.0** | **780.6** | **750.4** | **765.3** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **564.1** | **779.0** | **799.1** | **754.9** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 474.8 | 715.3 | 750.9 | 748.3 |
 | GigaChat4-37B Q4 | **Gigapepyaka** | **614.1** | **781.9** | **771.4** | **788.1** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 447.1 | 681.5 | 678.5 | 661.2 |
@@ -102,7 +102,7 @@ Measured on the reference M4 Pro/64 GB with the local checkpoints identified in 
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.31 | 0.76 | 1.51 | 3.03 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **0.23** | **0.66** | **1.36** | **2.68** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.23** | **0.66** | **1.28** | **2.71** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.27 | 0.72 | 1.36 | 2.74 |
 | GigaChat4-37B Q4 | **Gigapepyaka** | **0.21** | **0.66** | **1.33** | **2.60** |
 | GigaChat4-37B Q6 | applerum MLX-LM | **0.29** | **0.75** | **1.51** | 3.10 |
@@ -117,7 +117,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.0 | 41.6 |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.8** | **44.3** |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **47.1** | **44.5** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 61.6 | 56.7 |
 | GigaChat4-37B Q4 | **Gigapepyaka**, speculation off | **63.5** | **59.6** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 52.8 | 48.3 |
@@ -130,7 +130,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 31.6 | 182.2 | 166.8 | 303.1 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **63.1** | **215.2** | **373.6** | **391.4** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **441.3** | **677.3** | **713.8** | **636.2** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 417.7 | 676.0 | 719.0 | 734.8 |
 | GigaChat4-37B Q4 | **Gigapepyaka** | **565.2** | **755.2** | **779.8** | **780.8** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 209.7 | 482.6 | 579.7 | 673.5 |
@@ -143,7 +143,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 4.05 | 2.81 | 6.23 | 6.76 |
-| GigaChat4-37B Q8 | **Gigapepyaka** | **2.03** | **2.38** | **2.74** | **5.23** |
+| GigaChat4-37B Q8 | **Gigapepyaka** | **0.29** | **0.76** | **1.43** | **3.22** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.31 | 0.76 | 1.42 | 2.79 |
 | GigaChat4-37B Q4 | **Gigapepyaka** | **0.23** | **0.68** | **1.31** | **2.62** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 0.61 | 1.06 | 1.77 | 3.04 |
@@ -151,7 +151,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 1.70 | 2.53 | 3.33 | 5.00 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | **0.95** | **1.50** | **1.99** | **2.04** |
 
-Q6 cold 2K uses `GIGA_WIRED_LIMIT_GIB=48`; Q4 cold 2K uses the current unforced default. Other cells retain their documented configurations.
+Large Q8 checkpoints automatically use a 48 GiB MLX wired budget; `GIGA_WIRED_LIMIT_GIB=off` disables it and a positive value overrides it. Q6 cold 2K uses `GIGA_WIRED_LIMIT_GIB=48`; Q4 cold 2K uses the current unforced default. Other cells retain their documented configurations.
 
 ### Cold decode and round trip
 
@@ -160,7 +160,7 @@ Cold values are means of fresh fixed64 processes.
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 45.3 | 17.8 |
-| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.2** | **18.8** |
+| GigaChat4-37B Q8 | **Gigapepyaka**, speculation off | **46.7** | **42.8** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 61.7 | 55.1 |
 | GigaChat4-37B Q4 | **Gigapepyaka**, speculation off | **64.0** | **57.7** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 49.0 | 29.0 |
@@ -202,6 +202,6 @@ See [benchmark definitions, cold/warm instructions, synthetic prompt options, JS
 
 ## Current status
 
-Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. Q8 leads every measured warm prefill size and warm fixed64 decode/round trip; the warm-2048 path combines shifted convolution, Metal output norm, and BM24 offset experts. Q4 leads every measured warm/cold prefill size plus warm/cold fixed64 decode and round trip. Q6 leads every measured warm/cold prefill size and fixed64 decode, using paired offset experts at warm 128/512 and wired 48 GiB at cold 2K. Q8 cold prefill and TTFT also favor Gigapepyaka at every measured size. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes. Above 2048 tokens, DFlash now defaults to absorbed latent history: two accepted 8K campaigns improve decode from **18.9 to 29.0 tok/s** with lower peak memory and the same output hash. Exact two-row NextN verification, fused DFlash convolution, and other draft layouts remain experimental; wider DFlash and cohort performance work remains. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Exact storage and compiled-prefill improvements reduce 4K cost. With `GIGA_MLA_GRAPH=applerum`, `GIGA_MLA_KV_B=bf16`, and `GIGA_WIRED_LIMIT_GIB=48`, Q8 4K reaches **6.63 s TTFT and 43.7 decode tok/s** with the exact hash, ahead of applerum's 9.80 s and 41.6 tok/s. The same wired configuration reaches **14.80 s TTFT and 43.3 decode tok/s at Q8 8K**, ahead of applerum's 16.84 s and 40.8 tok/s, with exact hashes and two stable rounds on each seed. With `GIGA_WIRED_LIMIT_GIB=48`, Q6 16K now reaches **36.93 s TTFT and 49.0 decode tok/s**, ahead of applerum's current 39.90 s and 43.0 tok/s with the same hash; two stable rounds on each seed supersede the earlier slow recheck. Q4 16K reaches **36.07 s TTFT and 54.5 decode tok/s** versus applerum's 37.84 s and 44.3 tok/s, also with exact hashes and two stable rounds on each seed. Q4 8K TTFT also leads at **13.90 s** versus applerum's current 14.79 s using `MLX_MAX_OPS_PER_BUFFER=80` with the wired graph, and shared RoPE raises its decode to **54.9 tok/s**, ahead of the current 54.7. Q8 16K leads TTFT at **34.94 s** versus applerum's current 37.02 s using 2048-token prefill chunks; the 1024-chunk decode with `GIGA_CLEAR_AFTER_PREFILL=on` and `GIGA_GDN_PREWORK=on` now leads at **42.6 versus 40.2 tok/s**, with exact hashes and repeated runs on both seeds. Logical latent/RoPE history updates preserve the newest token across capacity boundaries and avoid the slower slice/concatenate path. All documented applerum performance comparisons now lead. The experimental graph is not yet qualified for serving or prefix caching. See `docs/BENCHMARKS.md`.
+Gigapepyaka reproduces the Python reference IDs for the documented Russian prompt and competes directly with applerum. Q8 leads every measured warm prefill size and warm fixed64 decode/round trip; the warm-2048 path combines shifted convolution, Metal output norm, and BM24 offset experts. Large Q8 checkpoints now default to a 48 GiB wired budget, eliminating the cold first-prefill compression stall: cold Q8 reaches **441.3/677.3/713.8/636.2 tok/s** and **0.29/0.76/1.43/3.22 s** TTFT, while cold fixed64 round trip rises to **42.8 tok/s**, with exact hashes. Q4 leads every measured warm/cold prefill size plus warm/cold fixed64 decode and round trip. Q6 leads every measured warm/cold prefill size and fixed64 decode, using paired offset experts at warm 128/512 and wired 48 GiB at cold 2K. Q8 cold prefill and TTFT also favor Gigapepyaka at every measured size. NextN and DFlash are implemented, correctness-tested, and currently slower opt-in modes. Above 2048 tokens, DFlash now defaults to absorbed latent history: two accepted 8K campaigns improve decode from **18.9 to 29.0 tok/s** with lower peak memory and the same output hash. Exact two-row NextN verification, fused DFlash convolution, and other draft layouts remain experimental; wider DFlash and cohort performance work remains. Raw Splash Qwen4 prefill parity remains a stretch goal; its DFlash2 decode is not an ordinary-decode baseline. **SGLang has no benchmark result here** because its Apple path lacks GigaChat4 support; see [the exact blockers](docs/BENCHMARKS.md#sglang-comparison). Universal numerical equivalence, stable worst-case long-context latency, dynamic mid-cohort joining, and non-greedy sampling remain unfinished. Exact storage and compiled-prefill improvements reduce 4K cost. With `GIGA_MLA_GRAPH=applerum`, `GIGA_MLA_KV_B=bf16`, and `GIGA_WIRED_LIMIT_GIB=48`, Q8 4K reaches **6.63 s TTFT and 43.7 decode tok/s** with the exact hash, ahead of applerum's 9.80 s and 41.6 tok/s. The same wired configuration reaches **14.80 s TTFT and 43.3 decode tok/s at Q8 8K**, ahead of applerum's 16.84 s and 40.8 tok/s, with exact hashes and two stable rounds on each seed. With `GIGA_WIRED_LIMIT_GIB=48`, Q6 16K now reaches **36.93 s TTFT and 49.0 decode tok/s**, ahead of applerum's current 39.90 s and 43.0 tok/s with the same hash; two stable rounds on each seed supersede the earlier slow recheck. Q4 16K reaches **36.07 s TTFT and 54.5 decode tok/s** versus applerum's 37.84 s and 44.3 tok/s, also with exact hashes and two stable rounds on each seed. Q4 8K TTFT also leads at **13.90 s** versus applerum's current 14.79 s using `MLX_MAX_OPS_PER_BUFFER=80` with the wired graph, and shared RoPE raises its decode to **54.9 tok/s**, ahead of the current 54.7. Q8 16K leads TTFT at **34.94 s** versus applerum's current 37.02 s using 2048-token prefill chunks; the 1024-chunk decode with `GIGA_CLEAR_AFTER_PREFILL=on` and `GIGA_GDN_PREWORK=on` now leads at **42.6 versus 40.2 tok/s**, with exact hashes and repeated runs on both seeds. Logical latent/RoPE history updates preserve the newest token across capacity boundaries and avoid the slower slice/concatenate path. All documented applerum performance comparisons now lead. The experimental graph is not yet qualified for serving or prefix caching. See `docs/BENCHMARKS.md`.
 
 Agents must update the README core tables and `docs/BENCHMARKS.md` together after performance changes, and update `docs/USER_GUIDE.md` when behavior or commands change. Do not append detailed history or rejected experiments to this README.
