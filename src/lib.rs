@@ -44,7 +44,12 @@ pub(crate) mod test_support {
     fn real_model_batch_and_engine_contract_fixtures() {
         let _guard = lock_real_model();
         let root = real_model_root();
-        let model = GigaChat4::load(&root).unwrap_or_else(|error| {
+        let model = GigaChat4::load_with_speculation(
+            &root,
+            crate::moe::MoeBackend::GatherQmm,
+            crate::speculation::SpeculationMode::NextN,
+        )
+        .unwrap_or_else(|error| {
             panic!(
                 "local model fixture at {} is required: {error}",
                 root.display()
@@ -54,5 +59,6 @@ pub(crate) mod test_support {
         crate::batch::tests::verify_batch_greedy_fixed64(&model);
         crate::batch::tests::verify_batch_distinct_128(&model);
         crate::engine::tests::verify_final_moe_row_pruning(&model);
+        crate::engine::tests::verify_nextn_pair_verification(&model);
     }
 }

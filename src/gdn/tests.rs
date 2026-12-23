@@ -1011,6 +1011,11 @@ fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
     let legacy = fused_decode_prework(&qkvz, &history, &weights).unwrap();
     let params =
         fused_decode_prework_params(&qkvz, &history, &weights, &ba, &a_log, &dt_bias).unwrap();
+    let expected_q_values = expected_q.to_vec_exact::<f32>().unwrap();
+    let expected_k_values = expected_k.to_vec_exact::<f32>().unwrap();
+    let expected_v_values = expected_v.to_vec_exact::<bf16>().unwrap();
+    let expected_z_values = expected_z.to_vec_exact::<bf16>().unwrap();
+    let expected_history_values = expected_history.to_vec_exact::<bf16>().unwrap();
     for (q, k, v, z, history) in [
         (
             &legacy.q,
@@ -1027,25 +1032,13 @@ fn fused_decode_prework_matches_separate_gigachat_path_bitwise() {
             &params.convolution_history,
         ),
     ] {
-        assert_eq!(
-            q.to_vec_exact::<f32>().unwrap(),
-            expected_q.to_vec_exact::<f32>().unwrap()
-        );
-        assert_eq!(
-            k.to_vec_exact::<f32>().unwrap(),
-            expected_k.to_vec_exact::<f32>().unwrap()
-        );
-        assert_eq!(
-            v.to_vec_exact::<bf16>().unwrap(),
-            expected_v.to_vec_exact::<bf16>().unwrap()
-        );
-        assert_eq!(
-            z.to_vec_exact::<bf16>().unwrap(),
-            expected_z.to_vec_exact::<bf16>().unwrap()
-        );
+        assert_eq!(q.to_vec_exact::<f32>().unwrap(), expected_q_values);
+        assert_eq!(k.to_vec_exact::<f32>().unwrap(), expected_k_values);
+        assert_eq!(v.to_vec_exact::<bf16>().unwrap(), expected_v_values);
+        assert_eq!(z.to_vec_exact::<bf16>().unwrap(), expected_z_values);
         assert_eq!(
             history.to_vec_exact::<bf16>().unwrap(),
-            expected_history.to_vec_exact::<bf16>().unwrap()
+            expected_history_values
         );
     }
     assert_eq!(

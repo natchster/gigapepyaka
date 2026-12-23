@@ -423,18 +423,9 @@ fn state_layout_validation_rejects_missing_mismatched_and_misaligned_layers() {
     assert!(error.contains("MLA history length"), "{error}");
 }
 
-#[test]
-fn real_nextn_pair_verification_matches_sequential_golden_output() {
-    let _guard = crate::test_support::lock_real_model();
+pub(crate) fn verify_nextn_pair_verification(model: &GigaChat4) {
     use sha2::{Digest, Sha256};
 
-    let root = crate::test_support::real_model_root();
-    let model = GigaChat4::load_with_speculation(
-        &root,
-        crate::moe::MoeBackend::GatherQmm,
-        SpeculationMode::NextN,
-    )
-    .unwrap();
     let prompt = [
         1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
         24039, 128000, 128014, 128015, 127825,

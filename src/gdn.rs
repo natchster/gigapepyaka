@@ -1089,15 +1089,19 @@ fn recurrent_prefill_threadgroup_rows_for(tokens: i32, two_row_decode: bool) -> 
     if tokens == 1 && two_row_decode { 2 } else { 1 }
 }
 
+fn toggle_override(name: &str) -> Option<bool> {
+    match std::env::var(name).as_deref() {
+        Ok("on") => Some(true),
+        Ok("off") => Some(false),
+        _ => None,
+    }
+}
+
 fn decode_prework_enabled(bits: u8) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     decode_prework_enabled_for(
         bits,
-        *OVERRIDE.get_or_init(|| match std::env::var("GIGA_GDN_PREWORK").as_deref() {
-            Ok("on") => Some(true),
-            Ok("off") => Some(false),
-            _ => None,
-        }),
+        *OVERRIDE.get_or_init(|| toggle_override("GIGA_GDN_PREWORK")),
     )
 }
 
@@ -1109,13 +1113,7 @@ fn decode_output_metal_enabled(bits: u8) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     decode_output_metal_enabled_for(
         bits,
-        *OVERRIDE.get_or_init(
-            || match std::env::var("GIGA_GDN_OUTNORM_DECODE").as_deref() {
-                Ok("on") => Some(true),
-                Ok("off") => Some(false),
-                _ => None,
-            },
-        ),
+        *OVERRIDE.get_or_init(|| toggle_override("GIGA_GDN_OUTNORM_DECODE")),
     )
 }
 
@@ -1127,13 +1125,7 @@ fn decode_prework_params_enabled(bits: u8) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     decode_prework_params_enabled_for(
         bits,
-        *OVERRIDE.get_or_init(
-            || match std::env::var("GIGA_GDN_DECODE_PARAMS").as_deref() {
-                Ok("on") => Some(true),
-                Ok("off") => Some(false),
-                _ => None,
-            },
-        ),
+        *OVERRIDE.get_or_init(|| toggle_override("GIGA_GDN_DECODE_PARAMS")),
     )
 }
 
