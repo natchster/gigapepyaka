@@ -106,7 +106,7 @@ giga_qmm_mpp_run<RowTile, K, N>(
 
 pub(super) const GATED_NORM_UP_SILU: &str = r#"
 #pragma METAL fp math_mode(safe)
-// Replicates MLX gemv_bfloat16_bm1_bn8_sm1_sn32_tm4_tn4 for [16, 2560] and
+// Replicates MLX gemv_bfloat16_bm1_bn8_sm1_sn32_tm4_tn4 for [16, K] and
 // fused BF16 SiLU. Rows are split across 4 threadgroups of 256 threads.
 const uint block = threadgroup_position_in_grid.x;
 const uint local = thread_position_in_threadgroup.x;
@@ -115,13 +115,13 @@ const uint sg = local >> 5;
 const int out_row = int(block) * 4;
 int bn = int(local) * 4;
 float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-for (int iter = 0; iter < 2; ++iter) {
+for (int iter = 0; iter < K / 1024; ++iter) {
     float v_coeff[4];
     for (int tn = 0; tn < 4; ++tn) {
         v_coeff[tn] = float(normalized[bn + tn]);
     }
     for (int tm = 0; tm < 4; ++tm) {
-        const device bfloat* row = up_weight + (out_row + tm) * 2560 + bn;
+        const device bfloat* row = up_weight + (out_row + tm) * K + bn;
         for (int tn = 0; tn < 4; ++tn) {
             result[tm] += float(row[tn]) * v_coeff[tn];
         }
@@ -132,13 +132,13 @@ for (int iter = 0; iter < 2; ++iter) {
     float v_coeff[4];
     for (int tn = 0; tn < 4; ++tn) {
         const int k = bn + tn;
-        v_coeff[tn] = k < 2560 ? float(normalized[k]) : 0.0f;
+        v_coeff[tn] = k < K ? float(normalized[k]) : 0.0f;
     }
     for (int tm = 0; tm < 4; ++tm) {
-        const int base = (out_row + tm) * 2560;
+        const int base = (out_row + tm) * K;
         for (int tn = 0; tn < 4; ++tn) {
             const int k = bn + tn;
-            const bfloat w = k < 2560 ? up_weight[base + k] : bfloat(0.0f);
+            const bfloat w = k < K ? up_weight[base + k] : bfloat(0.0f);
             result[tm] += float(w) * v_coeff[tn];
         }
     }
@@ -172,7 +172,7 @@ if (sg == 0u && lane == 0u) {
 
 pub(super) const GATED_NORM_DOWN_EPILOGUE: &str = r#"
 #pragma METAL fp math_mode(safe)
-// Replicates MLX gemv_bfloat16_bm1_bn1_sm8_sn4_tm4_tn4 for [2560, 16] and
+// Replicates MLX gemv_bfloat16_bm1_bn1_sm8_sn4_tm4_tn4 for [W, 16] and
 // fuses the FP32 sigmoid gate, BF16 scaling and optional BF16 residual add.
 const uint block = threadgroup_position_in_grid.x;
 const uint lane = thread_position_in_threadgroup.x;
