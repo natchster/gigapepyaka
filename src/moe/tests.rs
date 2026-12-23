@@ -91,19 +91,70 @@ fn grouped_q8_linear(experts: usize, rows: usize, inputs: usize) -> GroupedLinea
     grouped_q8_linear_with_seed(experts, rows, inputs, 0)
 }
 
+fn packed_grouped_q8_weights(experts: usize, rows: usize, inputs: usize, seed: usize) -> Vec<u32> {
+    assert_eq!(inputs % 4, 0);
+    let mut packed = Vec::with_capacity(experts * rows * inputs / 4);
+    for expert in 0..experts {
+        for row in 0..rows {
+            let global_row = expert * rows + row;
+            let base = global_row * inputs * 37 + global_row * 29 + expert * 61 + seed * 43;
+            let mut value = (base & 0xff) as u32;
+            for _ in 0..inputs / 4 {
+                let b0 = value;
+                value = (value + 37) & 0xff;
+                let b1 = value;
+                value = (value + 37) & 0xff;
+                let b2 = value;
+                value = (value + 37) & 0xff;
+                let b3 = value;
+                value = (value + 37) & 0xff;
+                packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+            }
+        }
+    }
+    packed
+}
+
+fn packed_grouped_affine_weights(
+    experts: usize,
+    rows: usize,
+    inputs: usize,
+    bits: usize,
+    seed: usize,
+) -> Vec<u32> {
+    assert!(matches!(bits, 4 | 6 | 8));
+    let mask = (1usize << bits) - 1;
+    let mut packed = Vec::with_capacity(experts * rows * inputs * bits / 32);
+    let mut word = 0_u64;
+    let mut used = 0_u32;
+    for expert in 0..experts {
+        for row in 0..rows {
+            let global_row = expert * rows + row;
+            let base =
+                (global_row * inputs * 37 + global_row * 29 + expert * 61 + seed * 43) & mask;
+            let mut value = base;
+            for _ in 0..inputs {
+                word |= (value as u64) << used;
+                used += bits as u32;
+                if used >= 32 {
+                    packed.push(word as u32);
+                    word >>= 32;
+                    used -= 32;
+                }
+                value = (value + 37) & mask;
+            }
+        }
+    }
+    assert_eq!(used, 0);
+    packed
+}
+
 fn grouped_q8_linear_with_seed(
     experts: usize,
     rows: usize,
     inputs: usize,
     seed: usize,
 ) -> GroupedLinear {
-    let elements = experts * rows * inputs;
-    let quantized = (0..elements)
-        .map(|index| {
-            ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61 + seed * 43) % 256)
-                as u8
-        })
-        .collect::<Vec<_>>();
     let groups = inputs / 64;
     let scales = (0..experts * rows * groups)
         .map(|index| 0.03125 * (1 + (index + seed) % 5) as f32)
@@ -113,7 +164,7 @@ fn grouped_q8_linear_with_seed(
         .collect::<Vec<_>>();
     GroupedLinear {
         weight: Array::from_slice(
-            &pack_q8(&quantized),
+            &packed_grouped_q8_weights(experts, rows, inputs, seed),
             &[experts as i32, rows as i32, (inputs / 4) as i32],
         ),
         scales: bf16_array(&scales, &[experts as i32, rows as i32, groups as i32]),
@@ -129,26 +180,6 @@ fn grouped_affine_linear_with_seed(
     bits: usize,
     seed: usize,
 ) -> GroupedLinear {
-    let elements = experts * rows * inputs;
-    let quantized = (0..elements)
-        .map(|index| {
-            ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61 + seed * 43)
-                % (1 << bits)) as u32
-        })
-        .collect::<Vec<_>>();
-    let mut packed = Vec::with_capacity(elements * bits / 32);
-    let mut word = 0_u64;
-    let mut used = 0;
-    for value in quantized {
-        word |= u64::from(value) << used;
-        used += bits;
-        if used >= 32 {
-            packed.push(word as u32);
-            word >>= 32;
-            used -= 32;
-        }
-    }
-    assert_eq!(used, 0);
     let groups = inputs / 64;
     let scales = (0..experts * rows * groups)
         .map(|index| 0.03125 * (1 + (index + seed) % 5) as f32)
@@ -158,7 +189,7 @@ fn grouped_affine_linear_with_seed(
         .collect::<Vec<_>>();
     GroupedLinear {
         weight: Array::from_slice(
-            &packed,
+            &packed_grouped_affine_weights(experts, rows, inputs, bits, seed),
             &[experts as i32, rows as i32, (inputs * bits / 32) as i32],
         ),
         scales: bf16_array(&scales, &[experts as i32, rows as i32, groups as i32]),
@@ -210,48 +241,38 @@ fn assert_tiled_matches_mlx_configs(
         .unwrap();
     let expected_values = expected.to_vec_cast::<f32>().unwrap();
     for tile_rows in [32, 48, 64] {
-        let row_configs = configs
-            .iter()
-            .filter(|(tile, _, _)| *tile == tile_rows)
-            .map(|&(_, block_k, adaptive)| (block_k, adaptive))
-            .collect::<Vec<_>>();
-        if row_configs.is_empty() {
+        if !configs.iter().any(|&(tile, _, _)| tile == tile_rows) {
             continue;
         }
         let baseline = linear
             .gather_tiled_impl(&x, &ids, lhs, tile_rows, None, 32, false)
             .unwrap()
             .remove(0);
+        assert_eq!(baseline.shape(), expected.shape());
+        assert_eq!(baseline.dtype(), Dtype::Bfloat16);
         let baseline_values = baseline.to_vec_cast::<f32>().unwrap();
-        for (block_k, adaptive) in row_configs {
-            let is_baseline = block_k == 32 && !adaptive;
-            let actual = if is_baseline {
-                baseline.clone()
-            } else {
-                linear
-                    .gather_tiled_impl(&x, &ids, lhs, tile_rows, None, block_k, adaptive)
-                    .unwrap()
-                    .remove(0)
-            };
+        for (index, (&actual, &expected)) in
+            baseline_values.iter().zip(&expected_values).enumerate()
+        {
+            let difference = (actual - expected).abs();
+            assert!(
+                actual.is_finite()
+                    && expected.is_finite()
+                    && difference <= max_abs + 0.05 * expected.abs(),
+                "BM={tile_rows}, BK=32, adaptive=false, rows={rows}, gather={gather}, element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
+            );
+        }
+        for &(tile, block_k, adaptive) in configs {
+            if tile != tile_rows || (block_k == 32 && !adaptive) {
+                continue;
+            }
+            let actual = linear
+                .gather_tiled_impl(&x, &ids, lhs, tile_rows, None, block_k, adaptive)
+                .unwrap()
+                .remove(0);
             assert_eq!(actual.shape(), expected.shape());
             assert_eq!(actual.dtype(), Dtype::Bfloat16);
-            let actual_values = if is_baseline {
-                baseline_values.clone()
-            } else {
-                assert_same_bf16(&actual, &baseline);
-                actual.to_vec_cast::<f32>().unwrap()
-            };
-            for (index, (&actual, &expected)) in
-                actual_values.iter().zip(&expected_values).enumerate()
-            {
-                let difference = (actual - expected).abs();
-                assert!(
-                    actual.is_finite()
-                        && expected.is_finite()
-                        && difference <= max_abs + 0.05 * expected.abs(),
-                    "BM={tile_rows}, BK={block_k}, adaptive={adaptive}, rows={rows}, gather={gather}, element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
-                );
-            }
+            assert_same_bf16(&actual, &baseline);
         }
     }
 }
@@ -402,6 +423,53 @@ fn assert_bf16_close(actual: &Array, expected: &[f32], max_ulps: i32) {
         assert!(
             (actual_bits - expected_bits).abs() <= max_ulps,
             "element {index}: got {actual}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn packed_test_weight_builders_match_reference_formula() {
+    let (experts, rows, inputs) = (3, 4, 64);
+    let elements = experts * rows * inputs;
+    for bits in [4, 6, 8] {
+        for seed in [0, 1] {
+            let quantized = (0..elements)
+                .map(|index| {
+                    ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61 + seed * 43)
+                        % (1 << bits)) as u32
+                })
+                .collect::<Vec<_>>();
+            let mut expected = Vec::with_capacity(elements * bits / 32);
+            let mut word = 0_u64;
+            let mut used = 0;
+            for value in quantized {
+                word |= u64::from(value) << used;
+                used += bits;
+                if used >= 32 {
+                    expected.push(word as u32);
+                    word >>= 32;
+                    used -= 32;
+                }
+            }
+            assert_eq!(used, 0);
+            assert_eq!(
+                packed_grouped_affine_weights(experts, rows, inputs, bits, seed),
+                expected,
+                "bits={bits} seed={seed}"
+            );
+        }
+    }
+    for seed in [0, 1] {
+        let quantized = (0..elements)
+            .map(|index| {
+                ((index * 37 + index / inputs * 29 + index / (rows * inputs) * 61 + seed * 43)
+                    % 256) as u8
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            packed_grouped_q8_weights(experts, rows, inputs, seed),
+            pack_q8(&quantized),
+            "q8 seed={seed}"
         );
     }
 }

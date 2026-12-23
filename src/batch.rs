@@ -735,7 +735,8 @@ fn seconds(duration: Duration) -> f64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use mlx_rs::ops::indexing::TryIndexOp;
+    use half::bf16;
+    use mlx_rs::{Dtype, ops::indexing::TryIndexOp};
 
     use super::*;
 
@@ -1127,29 +1128,70 @@ pub(crate) mod tests {
     fn compare_array(label: &str, actual: &Array, expected: &Array) {
         assert_eq!(actual.shape(), expected.shape(), "{label} shape");
         assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
-        let actual_values = actual.to_vec_cast::<f32>().unwrap();
-        let expected_values = expected.to_vec_cast::<f32>().unwrap();
-        let different = actual_values
-            .iter()
-            .zip(&expected_values)
-            .filter(|(actual, expected)| actual.to_bits() != expected.to_bits())
-            .count();
-        let max_abs = actual_values
-            .iter()
-            .zip(&expected_values)
-            .map(|(actual, expected)| (actual - expected).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            actual_values.iter().all(|value| value.is_finite())
-                && expected_values.iter().all(|value| value.is_finite()),
-            "{label} contains non-finite values"
-        );
-        assert_eq!(
-            different,
-            0,
-            "{label}: different={different}/{}, max_abs={max_abs}",
-            actual_values.len()
-        );
+        match actual.dtype() {
+            Dtype::Bfloat16 => {
+                let actual_values = actual.to_vec_exact::<bf16>().unwrap();
+                let expected_values = expected.to_vec_exact::<bf16>().unwrap();
+                let mut different = 0_usize;
+                let mut max_abs = 0.0_f32;
+                for (&actual, &expected) in actual_values.iter().zip(&expected_values) {
+                    let actual_f32 = actual.to_f32();
+                    let expected_f32 = expected.to_f32();
+                    assert!(
+                        actual_f32.is_finite() && expected_f32.is_finite(),
+                        "{label} contains non-finite values"
+                    );
+                    if actual.to_bits() != expected.to_bits() {
+                        different += 1;
+                    }
+                    max_abs = max_abs.max((actual_f32 - expected_f32).abs());
+                }
+                assert_eq!(
+                    different,
+                    0,
+                    "{label}: different={different}/{}, max_abs={max_abs}",
+                    actual_values.len()
+                );
+            }
+            Dtype::Float32 => {
+                let actual_values = actual.to_vec_exact::<f32>().unwrap();
+                let expected_values = expected.to_vec_exact::<f32>().unwrap();
+                let mut different = 0_usize;
+                let mut max_abs = 0.0_f32;
+                for (&actual, &expected) in actual_values.iter().zip(&expected_values) {
+                    assert!(
+                        actual.is_finite() && expected.is_finite(),
+                        "{label} contains non-finite values"
+                    );
+                    if actual.to_bits() != expected.to_bits() {
+                        different += 1;
+                    }
+                    max_abs = max_abs.max((actual - expected).abs());
+                }
+                assert_eq!(
+                    different,
+                    0,
+                    "{label}: different={different}/{}, max_abs={max_abs}",
+                    actual_values.len()
+                );
+            }
+            Dtype::Uint32 => {
+                let actual_values = actual.to_vec_exact::<u32>().unwrap();
+                let expected_values = expected.to_vec_exact::<u32>().unwrap();
+                let different = actual_values
+                    .iter()
+                    .zip(&expected_values)
+                    .filter(|(actual, expected)| actual != expected)
+                    .count();
+                assert_eq!(
+                    different,
+                    0,
+                    "{label}: different={different}/{}",
+                    actual_values.len()
+                );
+            }
+            dtype => panic!("{label} unsupported test dtype {dtype:?}"),
+        }
     }
 
     fn compare_states(label: &str, actual: &GenerationState, expected: &GenerationState) {

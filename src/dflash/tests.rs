@@ -267,54 +267,124 @@ fn candidate_selection_matches_sequential_predecessor_successor_reference() {
     assert_eq!(actual, expected);
 }
 
-fn hash_prefill_array(hasher: &mut Sha256, array: &Array) {
-    hasher.update(format!("{:?}", array.dtype()).as_bytes());
-    for dimension in array.shape() {
-        hasher.update(dimension.to_le_bytes());
-    }
-    match array.dtype() {
+fn compare_prefill_array(label: &str, actual: &Array, expected: &Array) {
+    assert_eq!(actual.shape(), expected.shape(), "{label} shape");
+    assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
+    match actual.dtype() {
         Dtype::Bfloat16 => {
-            for value in array.to_vec_exact::<bf16>().unwrap() {
-                hasher.update(value.to_bits().to_le_bytes());
+            let actual = actual.to_vec_exact::<bf16>().unwrap();
+            let expected = expected.to_vec_exact::<bf16>().unwrap();
+            assert_eq!(actual.len(), expected.len(), "{label} length");
+            if let Some(index) = actual
+                .iter()
+                .zip(&expected)
+                .position(|(actual, expected)| actual.to_bits() != expected.to_bits())
+            {
+                panic!(
+                    "{label} differs at element {index}: {:?} vs {:?}",
+                    actual[index], expected[index]
+                );
             }
         }
         Dtype::Float32 => {
-            for value in array.to_vec_exact::<f32>().unwrap() {
-                hasher.update(value.to_bits().to_le_bytes());
+            let actual = actual.to_vec_exact::<f32>().unwrap();
+            let expected = expected.to_vec_exact::<f32>().unwrap();
+            assert_eq!(actual.len(), expected.len(), "{label} length");
+            if let Some(index) = actual
+                .iter()
+                .zip(&expected)
+                .position(|(actual, expected)| actual.to_bits() != expected.to_bits())
+            {
+                panic!(
+                    "{label} differs at element {index}: {:?} vs {:?}",
+                    actual[index], expected[index]
+                );
             }
         }
         Dtype::Uint32 => {
-            for value in array.to_vec_exact::<u32>().unwrap() {
-                hasher.update(value.to_le_bytes());
+            let actual = actual.to_vec_exact::<u32>().unwrap();
+            let expected = expected.to_vec_exact::<u32>().unwrap();
+            assert_eq!(actual.len(), expected.len(), "{label} length");
+            if let Some(index) = actual
+                .iter()
+                .zip(&expected)
+                .position(|(actual, expected)| actual != expected)
+            {
+                panic!(
+                    "{label} differs at element {index}: {} vs {}",
+                    actual[index], expected[index]
+                );
             }
         }
-        dtype => panic!("unsupported prefill state dtype {dtype:?}"),
+        dtype => panic!("unsupported prefill state dtype {dtype:?} in {label}"),
     }
 }
 
-fn hash_prefill_state(logits: Option<&Array>, state: &crate::engine::GenerationState) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(state.position().to_le_bytes());
-    if let Some(logits) = logits {
-        hash_prefill_array(&mut hasher, logits);
+fn assert_prefill_state_matches(
+    label: &str,
+    actual_logits: Option<&Array>,
+    actual: &crate::engine::GenerationState,
+    expected_logits: Option<&Array>,
+    expected: &crate::engine::GenerationState,
+) {
+    assert_eq!(actual.position(), expected.position(), "{label} position");
+    match (actual_logits, expected_logits) {
+        (Some(actual), Some(expected)) => {
+            compare_prefill_array(&format!("{label} logits"), actual, expected)
+        }
+        (None, None) => {}
+        _ => panic!("{label} logits presence mismatch"),
     }
-    for layer in state.layers() {
-        match layer {
-            crate::engine::LayerState::GatedDeltaNet(state) => {
-                hash_prefill_array(&mut hasher, &state.convolution_history);
-                hash_prefill_array(&mut hasher, &state.recurrent_state);
+    assert_eq!(
+        actual.layers().len(),
+        expected.layers().len(),
+        "{label} layer count"
+    );
+    for (index, (actual, expected)) in actual.layers().iter().zip(expected.layers()).enumerate() {
+        match (actual, expected) {
+            (
+                crate::engine::LayerState::GatedDeltaNet(actual),
+                crate::engine::LayerState::GatedDeltaNet(expected),
+            ) => {
+                compare_prefill_array(
+                    &format!("{label} GDN layer {index} convolution"),
+                    &actual.convolution_history,
+                    &expected.convolution_history,
+                );
+                compare_prefill_array(
+                    &format!("{label} GDN layer {index} recurrent"),
+                    &actual.recurrent_state,
+                    &expected.recurrent_state,
+                );
             }
-            crate::engine::LayerState::Mla(state) => {
-                hash_prefill_array(&mut hasher, &state.keys);
-                hash_prefill_array(&mut hasher, &state.values);
-                hash_prefill_array(&mut hasher, &state.index_keys);
-                if let Some(indices) = &state.last_selected_indices {
-                    hash_prefill_array(&mut hasher, indices);
+            (crate::engine::LayerState::Mla(actual), crate::engine::LayerState::Mla(expected)) => {
+                for (name, actual, expected) in [
+                    ("keys", &actual.keys, &expected.keys),
+                    ("values", &actual.values, &expected.values),
+                    ("index keys", &actual.index_keys, &expected.index_keys),
+                ] {
+                    compare_prefill_array(
+                        &format!("{label} MLA layer {index} {name}"),
+                        actual,
+                        expected,
+                    );
+                }
+                match (
+                    &actual.last_selected_indices,
+                    &expected.last_selected_indices,
+                ) {
+                    (Some(actual), Some(expected)) => compare_prefill_array(
+                        &format!("{label} MLA layer {index} selected indices"),
+                        actual,
+                        expected,
+                    ),
+                    (None, None) => {}
+                    _ => panic!("{label} MLA layer {index} selected-index presence mismatch"),
                 }
             }
+            _ => panic!("{label} layer {index} state kind mismatch"),
         }
     }
-    format!("{:x}", hasher.finalize())
 }
 
 #[test]
@@ -423,16 +493,17 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
         let synchronous_logits = model
             .prefill_with_chunk_size_and_async(&prompt, &mut synchronous_state, chunk_size, false)
             .unwrap();
-        let synchronous_hash = hash_prefill_state(Some(&synchronous_logits), &synchronous_state);
         let mut actual_state = model.initial_state().unwrap();
         let actual_logits = model
             .prefill_with_chunk_size_and_async(&prompt, &mut actual_state, chunk_size, true)
             .unwrap();
         assert_eq!(actual_state.position(), 2048);
-        assert_eq!(
-            hash_prefill_state(Some(&actual_logits), &actual_state),
-            synchronous_hash,
-            "asynchronous 2K state/logits differ at chunk size {chunk_size}"
+        assert_prefill_state_matches(
+            &format!("asynchronous 2K state/logits at chunk size {chunk_size}"),
+            Some(&actual_logits),
+            &actual_state,
+            Some(&synchronous_logits),
+            &synchronous_state,
         );
         let actual_token = ops::indexing::argmax(&actual_logits, None)
             .unwrap()
@@ -460,10 +531,12 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
     let sparse_async_logits = model
         .prefill_with_chunk_size_and_async(&sparse_prompt, &mut sparse_async_state, 1024, true)
         .unwrap();
-    assert_eq!(
-        hash_prefill_state(Some(&sparse_async_logits), &sparse_async_state),
-        hash_prefill_state(Some(&sparse_synchronous_logits), &sparse_synchronous_state),
-        "asynchronous 2049-token sparse output/state differs from synchronous execution"
+    assert_prefill_state_matches(
+        "asynchronous 2049-token sparse output/state",
+        Some(&sparse_async_logits),
+        &sparse_async_state,
+        Some(&sparse_synchronous_logits),
+        &sparse_synchronous_state,
     );
 
     let ordinary_sparse = model
@@ -504,10 +577,12 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
     let _prefix_logits = model
         .prefill_with_chunk_size_and_async(&prompt[..1024], &mut prefix_state, 1024, false)
         .unwrap();
-    assert_eq!(
-        hash_prefill_state(None, &failed_state),
-        hash_prefill_state(None, &prefix_state),
-        "failed async prefill did not preserve the evaluated prefix state"
+    assert_prefill_state_matches(
+        "failed async prefill preserved prefix state",
+        None,
+        &failed_state,
+        None,
+        &prefix_state,
     );
 }
 
