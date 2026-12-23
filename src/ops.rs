@@ -559,11 +559,55 @@ impl Mlp {
                 .into_iter()
                 .any(|projection| projection.bits() != 8)
             {
-                return self.forward_uncompiled(x);
+                return self.forward_non_q8_affine(x);
             }
             return compiled_mlp_q8(x, &self.gate_proj, &self.up_proj, &self.down_proj);
         }
         self.forward_uncompiled(x)
+    }
+
+    #[inline(never)]
+    fn forward_non_q8_affine(&self, x: &Array) -> Result<Array> {
+        if mlp_compile_affine_enabled() && compiled_affine_eligible_shape(x) {
+            if let Some(bits) = self.uniform_affine_bits() {
+                if matches!(bits, 4 | 6) {
+                    return compiled_mlp_affine(
+                        x,
+                        &self.gate_proj,
+                        &self.up_proj,
+                        &self.down_proj,
+                        bits,
+                    );
+                }
+            }
+        }
+        self.forward_uncompiled(x)
+    }
+
+    fn uniform_affine_bits(&self) -> Option<u8> {
+        match (&self.gate_proj, &self.up_proj, &self.down_proj) {
+            (
+                Linear::Affine {
+                    bits: gate_bits, ..
+                },
+                Linear::Affine { bits: up_bits, .. },
+                Linear::Affine {
+                    bits: down_bits, ..
+                },
+            ) if gate_bits == up_bits && up_bits == down_bits => Some(*gate_bits),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn forward_with_compile_policy(&self, x: &Array, compile_affine: bool) -> Result<Array> {
+        match self.uniform_affine_bits() {
+            Some(8) => compiled_mlp_q8(x, &self.gate_proj, &self.up_proj, &self.down_proj),
+            Some(bits @ (4 | 6)) if compile_affine => {
+                compiled_mlp_affine(x, &self.gate_proj, &self.up_proj, &self.down_proj, bits)
+            }
+            _ => self.forward_uncompiled(x),
+        }
     }
 
     fn forward_uncompiled(&self, x: &Array) -> Result<Array> {
@@ -578,6 +622,91 @@ impl Mlp {
         )?;
         self.down_proj.forward(&silu(&gate)?.multiply(up)?)
     }
+}
+
+fn compiled_affine_eligible_shape(x: &Array) -> bool {
+    let shape = x.shape();
+    !shape.is_empty() && x.size() == shape[shape.len() - 1] as usize
+}
+
+fn mlp_compile_affine_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "uncompiled" | "legacy")
+    )
+}
+
+fn mlp_compile_affine_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        mlp_compile_affine_policy(std::env::var("GIGA_MLP_COMPILE").ok().as_deref())
+    })
+}
+
+type CompiledMlpFn = Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>;
+
+thread_local! {
+    static COMPILED_MLP_Q4: RefCell<Option<CompiledMlpFn>> = const { RefCell::new(None) };
+    static COMPILED_MLP_Q6: RefCell<Option<CompiledMlpFn>> = const { RefCell::new(None) };
+}
+
+fn compiled_mlp_affine(
+    x: &Array,
+    gate: &Linear,
+    up: &Linear,
+    down: &Linear,
+    bits: u8,
+) -> Result<Array> {
+    match bits {
+        4 => COMPILED_MLP_Q4.with(|slot| compiled_mlp_affine_cached(slot, x, gate, up, down, bits)),
+        6 => COMPILED_MLP_Q6.with(|slot| compiled_mlp_affine_cached(slot, x, gate, up, down, bits)),
+        _ => unreachable!(),
+    }
+}
+
+fn compiled_mlp_affine_cached(
+    slot: &RefCell<Option<CompiledMlpFn>>,
+    x: &Array,
+    gate: &Linear,
+    up: &Linear,
+    down: &Linear,
+    bits: u8,
+) -> Result<Array> {
+    let mut compiled = slot.borrow_mut();
+    let compiled = compiled.get_or_insert_with(|| {
+        Box::new(transforms::compile::compile(
+            move |args: &[Array]| {
+                let linear = |offset: usize| Linear::Affine {
+                    weight: args[offset].clone(),
+                    scales: args[offset + 1].clone(),
+                    biases: args[offset + 2].clone(),
+                    bits,
+                };
+                Ok(vec![q8_mlp_graph(
+                    &args[0],
+                    &linear(1),
+                    &linear(4),
+                    &linear(7),
+                )?])
+            },
+            true,
+        ))
+    });
+    let mut args = vec![x.clone()];
+    for linear in [gate, up, down] {
+        let Linear::Affine {
+            weight,
+            scales,
+            biases,
+            bits: linear_bits,
+        } = linear
+        else {
+            unreachable!()
+        };
+        debug_assert_eq!(*linear_bits, bits);
+        args.extend([weight.clone(), scales.clone(), biases.clone()]);
+    }
+    Ok(compiled(&args)?.remove(0))
 }
 
 fn compiled_mlp_q8(x: &Array, gate: &Linear, up: &Linear, down: &Linear) -> Result<Array> {
@@ -937,6 +1066,83 @@ mod tests {
                     .iter()
                     .all(|x| x.is_finite())
             );
+        }
+    }
+
+    #[test]
+    fn compiled_affine_mlp_matches_uncompiled_across_bits_and_shapes() {
+        let affine = |rows: usize, inputs: usize, bits: u8, seed: u64| {
+            let weights = bf16_array(
+                &synthetic_bf16(seed, rows * inputs, 0.5),
+                &[rows as i32, inputs as i32],
+            );
+            let (weight, scales, biases) = ops::quantize(
+                &weights,
+                ops::QuantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(bits as i32),
+                },
+            )
+            .unwrap();
+            Linear::Affine {
+                weight,
+                scales,
+                biases: biases.expect("affine quantization returns biases"),
+                bits,
+            }
+        };
+        for bits in [4, 6, 8] {
+            let mlp = Mlp {
+                gate_proj: affine(128, 64, bits, 11 + bits as u64),
+                up_proj: affine(128, 64, bits, 23 + bits as u64),
+                down_proj: affine(64, 128, bits, 37 + bits as u64),
+            };
+            let x_values = synthetic_bf16(41 + bits as u64, 2 * 64, 9.0);
+            for shape in [vec![64], vec![2, 64]] {
+                let size = shape.iter().product::<i32>() as usize;
+                let x = bf16_array(&x_values[..size], &shape);
+                let compiled = mlp.forward_with_compile_policy(&x, true).unwrap();
+                let fallback = mlp.forward_with_compile_policy(&x, false).unwrap();
+                let uncompiled = mlp.forward_uncompiled(&x).unwrap();
+                assert_eq!(
+                    compiled.to_vec_exact::<bf16>().unwrap(),
+                    uncompiled.to_vec_exact::<bf16>().unwrap(),
+                    "bits={bits} shape={shape:?}"
+                );
+                assert_eq!(
+                    fallback.to_vec_exact::<bf16>().unwrap(),
+                    uncompiled.to_vec_exact::<bf16>().unwrap(),
+                    "fallback bits={bits} shape={shape:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_affine_mlp_shape_gate_is_single_row() {
+        assert!(compiled_affine_eligible_shape(&bf16_array(
+            &[0.0; 64],
+            &[64]
+        )));
+        assert!(compiled_affine_eligible_shape(&bf16_array(
+            &[0.0; 64],
+            &[1, 64]
+        )));
+        assert!(!compiled_affine_eligible_shape(&bf16_array(
+            &[0.0; 128],
+            &[2, 64]
+        )));
+    }
+
+    #[test]
+    fn mlp_compile_affine_policy_defaults_on_with_explicit_off() {
+        assert!(mlp_compile_affine_policy(None));
+        for enabled in ["on", "1", "all", "affine"] {
+            assert!(mlp_compile_affine_policy(Some(enabled)));
+        }
+        for disabled in ["off", "0", "false", "none", "uncompiled", "legacy"] {
+            assert!(!mlp_compile_affine_policy(Some(disabled)));
         }
     }
 
