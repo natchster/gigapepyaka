@@ -1558,6 +1558,46 @@ fn fused_recurrent_prefill(
     fused_recurrent_prefill_with_beta(state, q, k, v, &beta, decay, shape, two_row_decode)
 }
 
+#[derive(Clone, Copy)]
+enum RecurrentPrefillVariant {
+    Scalar,
+    Vec2,
+}
+
+impl RecurrentPrefillVariant {
+    fn from_vec2(vec2: bool) -> Self {
+        if vec2 { Self::Vec2 } else { Self::Scalar }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Scalar => "giga_gdn_recurrent_prefill",
+            Self::Vec2 => "giga_gdn_recurrent_prefill_vec2",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Scalar => metal::RECURRENT_PREFILL,
+            Self::Vec2 => metal::RECURRENT_PREFILL_VEC2,
+        }
+    }
+
+    fn grid(self) -> (i32, i32, i32) {
+        match self {
+            Self::Scalar => (32, 16, 32),
+            Self::Vec2 => (32, 8, 32),
+        }
+    }
+
+    fn cache_index(self) -> usize {
+        match self {
+            Self::Scalar => 0,
+            Self::Vec2 => 1,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_recurrent_prefill(
     kernel: &MetalKernel,
@@ -1567,9 +1607,9 @@ fn apply_recurrent_prefill(
     v: &Array,
     beta: &Array,
     decay: &Array,
+    variant: RecurrentPrefillVariant,
     tokens: i32,
     two_row_decode: bool,
-    vec2: bool,
 ) -> Result<(Array, Array)> {
     let mut outputs = unsafe {
         // SAFETY: each value row owns disjoint state elements; one lane writes each output.
@@ -1586,7 +1626,7 @@ fn apply_recurrent_prefill(
                     dtype: Dtype::Float32,
                 },
             ],
-            if vec2 { (32, 8, 32) } else { (32, 16, 32) },
+            variant.grid(),
             (
                 32,
                 recurrent_prefill_threadgroup_rows(tokens, two_row_decode),
@@ -1643,68 +1683,38 @@ fn fused_recurrent_prefill_with_beta_for(
     assert_eq!(decay.shape(), [tokens, 32]);
     assert_eq!(decay.dtype(), Dtype::Float32);
     thread_local! {
-        static KERNEL: std::cell::RefCell<Option<MetalKernel>> =
-            const { std::cell::RefCell::new(None) };
-        static KERNEL_VEC2: std::cell::RefCell<Option<MetalKernel>> =
-            const { std::cell::RefCell::new(None) };
+        static KERNELS: std::cell::RefCell<[Option<MetalKernel>; 2]> =
+            const { std::cell::RefCell::new([None, None]) };
     }
-    if vec2 {
-        KERNEL_VEC2.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
-                    "giga_gdn_recurrent_prefill_vec2",
-                    &["state_in", "q", "k", "v", "beta", "decay"],
-                    &["state_out", "out"],
-                    metal::RECURRENT_PREFILL_VEC2,
-                    MetalKernelOptions {
-                        ensure_row_contiguous: true,
-                        ..Default::default()
-                    },
-                )?);
-            }
-            apply_recurrent_prefill(
-                cached.as_ref().unwrap(),
-                state,
-                q,
-                k,
-                v,
-                beta,
-                decay,
-                tokens,
-                two_row_decode,
-                true,
-            )
-        })
-    } else {
-        KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
-                    "giga_gdn_recurrent_prefill",
-                    &["state_in", "q", "k", "v", "beta", "decay"],
-                    &["state_out", "out"],
-                    metal::RECURRENT_PREFILL,
-                    MetalKernelOptions {
-                        ensure_row_contiguous: true,
-                        ..Default::default()
-                    },
-                )?);
-            }
-            apply_recurrent_prefill(
-                cached.as_ref().unwrap(),
-                state,
-                q,
-                k,
-                v,
-                beta,
-                decay,
-                tokens,
-                two_row_decode,
-                false,
-            )
-        })
-    }
+    let variant = RecurrentPrefillVariant::from_vec2(vec2);
+    KERNELS.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        let slot = &mut cached[variant.cache_index()];
+        if slot.is_none() {
+            *slot = Some(MetalKernel::new(
+                variant.name(),
+                &["state_in", "q", "k", "v", "beta", "decay"],
+                &["state_out", "out"],
+                variant.source(),
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        apply_recurrent_prefill(
+            slot.as_ref().unwrap(),
+            state,
+            q,
+            k,
+            v,
+            beta,
+            decay,
+            variant,
+            tokens,
+            two_row_decode,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
