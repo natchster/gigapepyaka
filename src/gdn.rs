@@ -1152,58 +1152,67 @@ fn fused_decode_prework(
     assert_eq!(history.dtype(), Dtype::Bfloat16);
     assert_eq!(conv1d_weight.shape(), [8192, 1, 4]);
     assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
-    let kernel = MetalKernel::new(
-        "giga_gdn_decode_prework",
-        &["qkvz", "history_in", "weight"],
-        &["q_out", "k_out", "v_out", "z_out", "history_out"],
-        metal::DECODE_PREWORK,
-        MetalKernelOptions {
-            ensure_row_contiguous: true,
-            ..Default::default()
-        },
-    )?;
-    let mut outputs = unsafe {
-        // SAFETY: each logical head writes disjoint mixed channels and Q/K/V/Z output rows.
-        kernel.apply(
-            &[qkvz, history, conv1d_weight],
-            &[
-                MetalKernelOutput {
-                    shape: vec![32, 128],
-                    dtype: Dtype::Float32,
+    thread_local! {
+        static KERNEL: std::cell::RefCell<Option<MetalKernel>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_gdn_decode_prework",
+                &["qkvz", "history_in", "weight"],
+                &["q_out", "k_out", "v_out", "z_out", "history_out"],
+                metal::DECODE_PREWORK,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
                 },
-                MetalKernelOutput {
-                    shape: vec![32, 128],
-                    dtype: Dtype::Float32,
-                },
-                MetalKernelOutput {
-                    shape: vec![4096],
-                    dtype: Dtype::Bfloat16,
-                },
-                MetalKernelOutput {
-                    shape: vec![4096],
-                    dtype: Dtype::Bfloat16,
-                },
-                MetalKernelOutput {
-                    shape: vec![3, 8192],
-                    dtype: Dtype::Bfloat16,
-                },
-            ],
-            (32, 64, 1),
-            (32, 1, 1),
-            Default::default(),
-        )?
-    };
-    let convolution_history = outputs.remove(4);
-    let z = outputs.remove(3);
-    let v = outputs.remove(2);
-    let k = outputs.remove(1);
-    let q = outputs.remove(0);
-    Ok(FusedDecodePrework {
-        q,
-        k,
-        v,
-        z,
-        convolution_history,
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: each logical head writes disjoint mixed channels and Q/K/V/Z output rows.
+            cached.as_ref().unwrap().apply(
+                &[qkvz, history, conv1d_weight],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![32, 128],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![32, 128],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![4096],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![4096],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![3, 8192],
+                        dtype: Dtype::Bfloat16,
+                    },
+                ],
+                (32, 64, 1),
+                (32, 1, 1),
+                Default::default(),
+            )?
+        };
+        let convolution_history = outputs.remove(4);
+        let z = outputs.remove(3);
+        let v = outputs.remove(2);
+        let k = outputs.remove(1);
+        let q = outputs.remove(0);
+        Ok(FusedDecodePrework {
+            q,
+            k,
+            v,
+            z,
+            convolution_history,
+        })
     })
 }
 
@@ -1249,79 +1258,88 @@ fn fused_decode_prework_params(
     assert_eq!(a_log.dtype(), Dtype::Bfloat16);
     assert_eq!(dt_bias.shape(), [32]);
     assert_eq!(dt_bias.dtype(), Dtype::Bfloat16);
-    let kernel = MetalKernel::new(
-        "giga_gdn_decode_prework_params",
-        &["qkvz", "history_in", "weight", "ba", "a_log", "dt_bias"],
-        &[
-            "q_out",
-            "k_out",
-            "v_out",
-            "z_out",
-            "history_out",
-            "beta_out",
-            "decay_out",
-        ],
-        decode_prework_params_source(),
-        MetalKernelOptions {
-            ensure_row_contiguous: true,
-            ..Default::default()
-        },
-    )?;
-    let mut outputs = unsafe {
-        // SAFETY: each logical head writes disjoint mixed channels and Q/K/V/Z rows; the
-        // first value-head threadgroup writes all 32 beta and decay elements.
-        kernel.apply(
-            &[qkvz, history, conv1d_weight, ba, a_log, dt_bias],
-            &[
-                MetalKernelOutput {
-                    shape: vec![32, 128],
-                    dtype: Dtype::Float32,
+    thread_local! {
+        static KERNEL: std::cell::RefCell<Option<MetalKernel>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_gdn_decode_prework_params",
+                &["qkvz", "history_in", "weight", "ba", "a_log", "dt_bias"],
+                &[
+                    "q_out",
+                    "k_out",
+                    "v_out",
+                    "z_out",
+                    "history_out",
+                    "beta_out",
+                    "decay_out",
+                ],
+                decode_prework_params_source(),
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
                 },
-                MetalKernelOutput {
-                    shape: vec![32, 128],
-                    dtype: Dtype::Float32,
-                },
-                MetalKernelOutput {
-                    shape: vec![4096],
-                    dtype: Dtype::Bfloat16,
-                },
-                MetalKernelOutput {
-                    shape: vec![4096],
-                    dtype: Dtype::Bfloat16,
-                },
-                MetalKernelOutput {
-                    shape: vec![3, 8192],
-                    dtype: Dtype::Bfloat16,
-                },
-                MetalKernelOutput {
-                    shape: vec![32],
-                    dtype: Dtype::Bfloat16,
-                },
-                MetalKernelOutput {
-                    shape: vec![32],
-                    dtype: Dtype::Float32,
-                },
-            ],
-            (32, 64, 1),
-            (32, 1, 1),
-            Default::default(),
-        )?
-    };
-    let decay = outputs.remove(6);
-    let beta = outputs.remove(5);
-    let convolution_history = outputs.remove(4);
-    let z = outputs.remove(3);
-    let v = outputs.remove(2);
-    let k = outputs.remove(1);
-    let q = outputs.remove(0);
-    Ok(FusedDecodePreworkParams {
-        q,
-        k,
-        v,
-        z,
-        beta,
-        decay,
-        convolution_history,
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: each logical head writes disjoint mixed channels and Q/K/V/Z rows; the
+            // first value-head threadgroup writes all 32 beta and decay elements.
+            cached.as_ref().unwrap().apply(
+                &[qkvz, history, conv1d_weight, ba, a_log, dt_bias],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![32, 128],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![32, 128],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![4096],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![4096],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![3, 8192],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![32],
+                        dtype: Dtype::Bfloat16,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![32],
+                        dtype: Dtype::Float32,
+                    },
+                ],
+                (32, 64, 1),
+                (32, 1, 1),
+                Default::default(),
+            )?
+        };
+        let decay = outputs.remove(6);
+        let beta = outputs.remove(5);
+        let convolution_history = outputs.remove(4);
+        let z = outputs.remove(3);
+        let v = outputs.remove(2);
+        let k = outputs.remove(1);
+        let q = outputs.remove(0);
+        Ok(FusedDecodePreworkParams {
+            q,
+            k,
+            v,
+            z,
+            beta,
+            decay,
+            convolution_history,
+        })
     })
 }
 
@@ -1552,42 +1570,51 @@ fn fused_recurrent_prefill_with_beta(
     assert_eq!(beta.dtype(), Dtype::Bfloat16);
     assert_eq!(decay.shape(), [tokens, 32]);
     assert_eq!(decay.dtype(), Dtype::Float32);
-    let kernel = MetalKernel::new(
-        "giga_gdn_recurrent_prefill",
-        &["state_in", "q", "k", "v", "beta", "decay"],
-        &["state_out", "out"],
-        metal::RECURRENT_PREFILL,
-        MetalKernelOptions {
-            ensure_row_contiguous: true,
-            ..Default::default()
-        },
-    )?;
-    let mut outputs = unsafe {
-        // SAFETY: each value row owns disjoint state elements; one lane writes each output.
-        kernel.apply(
-            &[state, q, k, v, beta, decay],
-            &[
-                MetalKernelOutput {
-                    shape: vec![32, 128, 128],
-                    dtype: Dtype::Float32,
+    thread_local! {
+        static KERNEL: std::cell::RefCell<Option<MetalKernel>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_gdn_recurrent_prefill",
+                &["state_in", "q", "k", "v", "beta", "decay"],
+                &["state_out", "out"],
+                metal::RECURRENT_PREFILL,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
                 },
-                MetalKernelOutput {
-                    shape: vec![tokens, 32, 128],
-                    dtype: Dtype::Float32,
-                },
-            ],
-            (32, 16, 32),
-            (
-                32,
-                recurrent_prefill_threadgroup_rows(tokens, two_row_decode),
-                1,
-            ),
-            Default::default(),
-        )?
-    };
-    let out = outputs.remove(1);
-    let state = outputs.remove(0);
-    Ok((state, out))
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: each value row owns disjoint state elements; one lane writes each output.
+            cached.as_ref().unwrap().apply(
+                &[state, q, k, v, beta, decay],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![32, 128, 128],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![tokens, 32, 128],
+                        dtype: Dtype::Float32,
+                    },
+                ],
+                (32, 16, 32),
+                (
+                    32,
+                    recurrent_prefill_threadgroup_rows(tokens, two_row_decode),
+                    1,
+                ),
+                Default::default(),
+            )?
+        };
+        let out = outputs.remove(1);
+        let state = outputs.remove(0);
+        Ok((state, out))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

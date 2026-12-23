@@ -20,38 +20,47 @@ pub(super) fn metal_gated_output_norm(
     assert_eq!(norm_weight.shape(), [shape.head_dim]);
     let out = out.contiguous()?;
     let rows = tokens * shape.num_value_heads;
-    let kernel = MetalKernel::new(
-        "giga_gdn_output_norm_gate",
-        &["out_in", "z", "weight"],
-        &["gated"],
-        metal::OUTPUT_NORM,
-        MetalKernelOptions {
-            ensure_row_contiguous: false,
-            ..Default::default()
-        },
-    )?;
-    let mut outputs = unsafe {
-        // SAFETY: each 32-lane group owns one token/head row and writes four disjoint BF16 values
-        // per lane. Z uses its actual strides, and all input/output indices stay in their shapes.
-        kernel.apply(
-            &[&out, z, norm_weight],
-            &[MetalKernelOutput {
-                shape: vec![tokens, shape.value_size()],
-                dtype: Dtype::Bfloat16,
-            }],
-            (rows * 32, 1, 1),
-            (32, 1, 1),
-            fast::MetalKernelApplyOptions {
-                template_args: vec![
-                    ("D".into(), TemplateArg::Int(shape.head_dim)),
-                    ("R".into(), TemplateArg::Int(shape.head_repeat())),
-                    ("HV".into(), TemplateArg::Int(shape.num_value_heads)),
-                ],
-                ..Default::default()
-            },
-        )?
-    };
-    Ok(outputs.remove(0))
+    thread_local! {
+        static KERNEL: std::cell::RefCell<Option<MetalKernel>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_gdn_output_norm_gate",
+                &["out_in", "z", "weight"],
+                &["gated"],
+                metal::OUTPUT_NORM,
+                MetalKernelOptions {
+                    ensure_row_contiguous: false,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: each 32-lane group owns one token/head row and writes four disjoint BF16 values
+            // per lane. Z uses its actual strides, and all input/output indices stay in their shapes.
+            cached.as_ref().unwrap().apply(
+                &[&out, z, norm_weight],
+                &[MetalKernelOutput {
+                    shape: vec![tokens, shape.value_size()],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (rows * 32, 1, 1),
+                (32, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("D".into(), TemplateArg::Int(shape.head_dim)),
+                        ("R".into(), TemplateArg::Int(shape.head_repeat())),
+                        ("HV".into(), TemplateArg::Int(shape.num_value_heads)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
 }
 
 pub(super) fn direct_convolution_step(
