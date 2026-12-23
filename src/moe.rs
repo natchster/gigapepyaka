@@ -277,6 +277,103 @@ impl GroupedLinear {
         Ok(outputs.remove(0))
     }
 
+    fn gather_mpp_offset_with_tile_rows(
+        &self,
+        x: &Array,
+        ids: &Array,
+        tile_rows: i32,
+        shared_offsets: Option<&Array>,
+    ) -> Result<Array> {
+        self.gather_mpp_offset(x, ids, tile_rows, mpp_q8_sgs(), shared_offsets)
+    }
+
+    fn gather_mpp_offset(
+        &self,
+        x: &Array,
+        ids: &Array,
+        tile_rows: i32,
+        sgs: i32,
+        shared_offsets: Option<&Array>,
+    ) -> Result<Array> {
+        assert!(matches!(tile_rows, 8 | 16 | 24 | 32));
+        assert!(matches!(sgs, 1 | 2 | 4));
+        let rows = ids.shape()[0];
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        if self.bits != 8
+            || x.ndim() != 3
+            || x.shape()[0] != rows
+            || x.shape()[1] != 1
+            || x.dtype() != Dtype::Bfloat16
+            || ids.ndim() != 1
+            || ids.dtype() != Dtype::Uint32
+            || self.weight.shape() != [experts, outputs, inputs * 8 / 32]
+            || self.scales.shape() != [experts, outputs, inputs / 64]
+            || self.biases.shape() != self.scales.shape()
+            || self.scales.dtype() != Dtype::Bfloat16
+            || self.biases.dtype() != Dtype::Bfloat16
+            || rows < tile_rows
+            || inputs % 64 != 0
+            || outputs % 32 != 0
+        {
+            return Err(Exception::custom(
+                "expert-offset MPP down requires sorted BF16 rows and aligned affine Q8 shapes",
+            ));
+        }
+        let offsets = match shared_offsets {
+            Some(offsets) => offsets.clone(),
+            None => expert_offsets(ids, experts)?,
+        };
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_mpp_q8",
+                    &["x", "w", "scales", "biases", "offsets"],
+                    &["out"],
+                    metal::MPP_Q8_OFFSET,
+                    MetalKernelOptions {
+                        header: metal::MPP_Q8_HEADER.to_string(),
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let tiles = std::cmp::min(rows, (rows + tile_rows - 1) / tile_rows + experts - 1);
+            let column_groups = ((outputs / 32) + sgs - 1) / sgs;
+            let mut outputs = unsafe {
+                // SAFETY: scheduled tiles cover every sorted row exactly once; each simdgroup
+                // stages weights for its own 32-column tile and clamps its input window inside
+                // the gathered activation rows, discarding partial-tile rows past the expert.
+                cached.as_ref().unwrap().apply(
+                    &[x, &self.weight, &self.scales, &self.biases, &offsets],
+                    &[MetalKernelOutput {
+                        shape: vec![rows, 1, outputs],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (column_groups * 32 * sgs, tiles, 1),
+                    (32 * sgs, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("ROWS".into(), TemplateArg::Int(tile_rows)),
+                            ("SGS".into(), TemplateArg::Int(sgs)),
+                            ("K".into(), TemplateArg::Int(inputs)),
+                            ("N".into(), TemplateArg::Int(outputs)),
+                            ("M".into(), TemplateArg::Int(rows)),
+                            ("E".into(), TemplateArg::Int(experts)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        })
+    }
+
     fn gather_offset_pair_q6(
         &self,
         other: &Self,
@@ -908,6 +1005,39 @@ fn stock_offset_tile_rows(bits: u8, tokens: i32, warm_prefill: bool) -> i32 {
     )
 }
 
+fn mpp_q8_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool {
+    forced.unwrap_or(warm_prefill && matches!(tokens, 512 | 1024))
+}
+
+fn mpp_q8_enabled(tokens: i32, warm_prefill: bool) -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP").as_deref() {
+        Ok("1" | "on" | "all" | "true") => Some(true),
+        Ok("0" | "off" | "false" | "stock") => Some(false),
+        _ => None,
+    });
+    mpp_q8_policy(forced, tokens, warm_prefill)
+}
+
+fn mpp_q8_sgs() -> i32 {
+    static SGS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SGS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP_SGS").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 4,
+    })
+}
+
+fn mpp_q8_tile_rows() -> i32 {
+    static ROWS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP_BM").as_deref() {
+        Ok("8") => 8,
+        Ok("16") => 16,
+        Ok("24") => 24,
+        _ => 32,
+    })
+}
+
 fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
     offset_down_enabled(rows) || (warm_prefill && rows == 4096)
 }
@@ -1178,20 +1308,38 @@ impl GroupedExperts {
                         &ids,
                         self.gate_proj.weight.shape()[0],
                     )?;
-                    (
-                        self.gate_proj.gather_offset_down_with_tile_rows(
-                            &gathered,
-                            &ids,
-                            tile_rows,
-                            Some(&offsets),
-                        )?,
-                        self.up_proj.gather_offset_down_with_tile_rows(
-                            &gathered,
-                            &ids,
-                            tile_rows,
-                            Some(&offsets),
-                        )?,
-                    )
+                    let mpp_rows = mpp_q8_tile_rows();
+                    if q8 && mpp_q8_enabled(tokens, warm_prefill) && slots >= mpp_rows {
+                        (
+                            self.gate_proj.gather_mpp_offset_with_tile_rows(
+                                &gathered,
+                                &ids,
+                                mpp_rows,
+                                Some(&offsets),
+                            )?,
+                            self.up_proj.gather_mpp_offset_with_tile_rows(
+                                &gathered,
+                                &ids,
+                                mpp_rows,
+                                Some(&offsets),
+                            )?,
+                        )
+                    } else {
+                        (
+                            self.gate_proj.gather_offset_down_with_tile_rows(
+                                &gathered,
+                                &ids,
+                                tile_rows,
+                                Some(&offsets),
+                            )?,
+                            self.up_proj.gather_offset_down_with_tile_rows(
+                                &gathered,
+                                &ids,
+                                tile_rows,
+                                Some(&offsets),
+                            )?,
+                        )
+                    }
                 } else if stock_rhs {
                     (
                         self.gate_proj.gather_mlx(&gathered, &ids, None, true)?,
@@ -1225,12 +1373,23 @@ impl GroupedExperts {
         {
             let offsets =
                 shared_expert_offsets(&mut shared_offsets, &ids, self.gate_proj.weight.shape()[0])?;
-            self.down_proj.gather_offset_down_with_tile_rows(
-                &hidden,
-                &ids,
-                stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill),
-                Some(&offsets),
-            )?
+            let tile_rows = stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
+            let mpp_rows = mpp_q8_tile_rows();
+            if q8 && mpp_q8_enabled(tokens, warm_prefill) && slots >= mpp_rows {
+                self.down_proj.gather_mpp_offset_with_tile_rows(
+                    &hidden,
+                    &ids,
+                    mpp_rows,
+                    Some(&offsets),
+                )?
+            } else {
+                self.down_proj.gather_offset_down_with_tile_rows(
+                    &hidden,
+                    &ids,
+                    tile_rows,
+                    Some(&offsets),
+                )?
+            }
         } else if stock_rhs {
             self.down_proj.gather_mlx(&hidden, &ids, None, true)?
         } else {

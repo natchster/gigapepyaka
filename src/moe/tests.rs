@@ -518,6 +518,59 @@ fn assert_offset_pair_q6_matches_mlx(
     assert_same_bf16(&shared_up, &expected_up);
 }
 
+fn assert_mpp_offset_matches_mlx(linear: &GroupedLinear, ids: &[u32], combos: &[(i32, i32, bool)]) {
+    let rows = ids.len() as i32;
+    let inputs = linear.weight.shape()[2] * 32 / 8;
+    let values = (0..rows as usize * inputs as usize)
+        .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[rows, 1, inputs]);
+    let ids = Array::from_slice(ids, &[rows]);
+    let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
+    let offsets = expert_offsets(&ids, linear.weight.shape()[0]).unwrap();
+    for &(tile_rows, sgs, shared) in combos {
+        let actual = linear
+            .gather_mpp_offset(&x, &ids, tile_rows, sgs, shared.then_some(&offsets))
+            .unwrap();
+        assert_same_bf16(&actual, &expected);
+    }
+}
+
+#[test]
+fn expert_mpp_offset_matches_stock_bitwise() {
+    let linear = grouped_q8_linear(7, 64, 128);
+    let all_combos = [8, 16, 24, 32]
+        .into_iter()
+        .flat_map(|tile_rows| {
+            [1, 2, 4]
+                .into_iter()
+                .map(move |sgs| (tile_rows, sgs, false))
+        })
+        .collect::<Vec<_>>();
+    for rows in [32, 33, 47, 48, 63, 64, 65, 127, 128, 130] {
+        let mut ids = (0..rows)
+            .map(|row| ((row * 37 + row / 3) % 7) as u32)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_mpp_offset_matches_mlx(&linear, &ids, &all_combos);
+    }
+    let mut ids = (0..65)
+        .map(|row| ((row * 37 + row / 3) % 7) as u32)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_mpp_offset_matches_mlx(&linear, &ids, &[(8, 1, true)]);
+    let sparse = vec![3_u32; 33];
+    assert_mpp_offset_matches_mlx(&linear, &sparse, &[(8, 4, false), (32, 4, true)]);
+    let mut ids = (0..1024)
+        .map(|row| ((row * 37 + row / 5 + row / 97 * 13) % 65) as u32)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    for (rows, inputs) in [(2560, 768), (768, 2560)] {
+        let linear = grouped_affine_linear_with_seed(65, rows, inputs, 8, 0);
+        assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 4, true)]);
+    }
+}
+
 #[test]
 fn expert_offset_down_matches_stock_bitwise_at_row_and_expert_boundaries() {
     let linear = grouped_q8_linear(7, 64, 128);
@@ -1222,6 +1275,13 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(gather_rhs_enabled(2048, true));
     assert!(!prefer_stock_rhs(2048, false));
     assert!(prefer_stock_rhs(2048, true));
+    assert!(mpp_q8_policy(None, 512, true));
+    assert!(mpp_q8_policy(None, 1024, true));
+    assert!(!mpp_q8_policy(None, 2048, true));
+    assert!(!mpp_q8_policy(None, 512, false));
+    assert!(mpp_q8_policy(Some(true), 2048, true));
+    assert!(mpp_q8_policy(Some(true), 512, false));
+    assert!(!mpp_q8_policy(Some(false), 1024, true));
 }
 
 #[test]
@@ -1445,4 +1505,120 @@ fn saturated_one_scores_remain_finite_with_equal_extreme_weights() {
         &[2.5 / EXPERTS_PER_TOKEN as f32; EXPERTS_PER_TOKEN],
         0.0,
     );
+}
+
+#[test]
+#[ignore]
+fn expert_mpp_kernel_microbench() {
+    let mut layers: Vec<Vec<u32>> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("target/research24-route-stats.log") {
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('{') && line.contains("route_stats") {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                    rows.push(value);
+                }
+            }
+        }
+        for row in rows.iter().rev().take(32).rev() {
+            let counts = row["counts"].as_array().unwrap();
+            let mut ids = Vec::with_capacity(16384);
+            for (expert, count) in counts.iter().enumerate() {
+                for _ in 0..count.as_u64().unwrap() {
+                    ids.push(expert as u32);
+                }
+            }
+            layers.push(ids);
+        }
+    }
+    if layers.is_empty() {
+        layers.push(
+            (0..16384)
+                .map(|row: usize| ((row * 37 + row / 5 + row / 97 * 13) % 192) as u32)
+                .collect(),
+        );
+    }
+    println!("real layers={}", layers.len());
+    for (outputs, inputs) in [(768i32, 2560i32), (2560, 768)] {
+        let linear = grouped_affine_linear_with_seed(192, outputs as usize, inputs as usize, 8, 0);
+        let values = (0..16384usize * inputs as usize)
+            .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
+            .collect::<Vec<_>>();
+        let x = bf16_array(&values, &[16384, 1, inputs]);
+        let prepared: Vec<(Array, Array)> = layers
+            .iter()
+            .map(|ids| {
+                let ids_array = Array::from_slice(ids, &[ids.len() as i32]);
+                let offsets = expert_offsets(&ids_array, 192).unwrap();
+                (ids_array, offsets)
+            })
+            .collect();
+        let variants: Vec<(&str, Box<dyn Fn(&Array, &Array) -> Array>)> = vec![
+            (
+                "offset bm24",
+                Box::new(|ids, offsets| {
+                    linear
+                        .gather_offset_down_with_tile_rows(&x, ids, 24, Some(offsets))
+                        .unwrap()
+                }),
+            ),
+            (
+                "mpp bm24 sgs4",
+                Box::new(|ids, offsets| {
+                    linear
+                        .gather_mpp_offset(&x, ids, 24, 4, Some(offsets))
+                        .unwrap()
+                }),
+            ),
+            (
+                "mpp bm32 sgs4",
+                Box::new(|ids, offsets| {
+                    linear
+                        .gather_mpp_offset(&x, ids, 32, 4, Some(offsets))
+                        .unwrap()
+                }),
+            ),
+            (
+                "mpp bm32 sgs2",
+                Box::new(|ids, offsets| {
+                    linear
+                        .gather_mpp_offset(&x, ids, 32, 2, Some(offsets))
+                        .unwrap()
+                }),
+            ),
+            (
+                "mpp bm32 sgs1",
+                Box::new(|ids, offsets| {
+                    linear
+                        .gather_mpp_offset(&x, ids, 32, 1, Some(offsets))
+                        .unwrap()
+                }),
+            ),
+        ];
+        println!("=== shape {outputs}x{inputs} ===");
+        for (label, run) in variants {
+            // warm kernel compile
+            let out = run(&prepared[0].0, &prepared[0].1);
+            out.eval().unwrap();
+            let mut totals = Vec::new();
+            for rep in 0..4 {
+                let start = std::time::Instant::now();
+                for (ids, offsets) in &prepared {
+                    let out = run(ids, offsets);
+                    out.eval().unwrap();
+                }
+                let secs = start.elapsed().as_secs_f64() / prepared.len() as f64;
+                if rep >= 1 {
+                    totals.push(secs);
+                }
+            }
+            println!(
+                "{label:16} mean={:.5}s min={:.5}s max={:.5}s (per layer projection)",
+                totals.iter().sum::<f64>() / totals.len() as f64,
+                totals.iter().cloned().fold(f64::INFINITY, f64::min),
+                totals.iter().cloned().fold(0.0, f64::max)
+            );
+        }
+    }
 }

@@ -1,6 +1,6 @@
 # MLX and Metal optimization research
 
-This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current unforced core measurements are **704.2 warm prefill tok/s at 1K** and **46.4 decode tok/s**. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
+This is a living research backlog for Gigapepyaka. External speedups come from different models and GPUs and are evidence of mechanisms, not additive forecasts. The current unforced core measurements are **750.4 warm prefill tok/s at 1K** and **46.4 decode tok/s**. Local Qwen4 references are 769.6 prefill tok/s with Splash Q8 and 42.4 ordinary decode tok/s with MLX-VLM oQ4e; the size-aware comparison below keeps quantization and speculative execution separate.
 
 ## Current implementation facts
 
@@ -48,7 +48,7 @@ Port requirements:
 
 Chunking changes reduction order and must not be assumed bitwise-identical.
 
-The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination reached 701.7/698.4/667.9 in that campaign; the current unforced defaults now report 701.5/704.2/755.2 after joint loading and cache cleanup, with no severe 2048 outlier. Adding stock sorted-RHS experts at single-chunk 1024 reached 656.9 tok/s in its earlier campaign with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
+The initial port passed synthetic state/output checks at `1e-5` absolute-or-relative tolerance and retained the deterministic 128/512/1024/2048 hashes and tested real partitions. Forcing it on the short-text fixture changed fixed64, which blocked global promotion. The later shape-gated policy uses C=8 only at 512+ tokens and preserves the serial short-text golden. Fresh clean warm ABBA rounds initially improve 512/1024/2048 to 620.1/608.5/624.2 tok/s from 587.4/560.4/571.8; the later single-512 fused prologue and 1024 stock-RHS combination reached 701.7/698.4/667.9 in that campaign; the current unforced defaults now report 780.6/750.4/765.3 at 512/1024/2048 after joint loading and the 0.9.36 MPP qualification; warm 512/1024 use MPP Q8 offset experts while 2048 retains the prior BM24 path. Adding stock sorted-RHS experts at single-chunk 1024 reached 656.9 tok/s in its earlier campaign with neutral cold behavior. `GIGA_GDN_PREFILL=fused` retains the serial fallback and `chunked` forces the diagnostic everywhere. Full conditions, memory, hashes, and cold/warm tables are in `docs/BENCHMARKS.md`.
 
 The C=8 prologue can also reuse the existing fused Q/K/decay/beta Metal kernel by returning log-decay before exponentiation. Focused inputs and recurrent state/output match bitwise. Repeated warm and cold qualification promotes it only for a single 512-token prompt, reaching **633.8 warm tok/s** with neutral cold behavior. The 1024 campaign gains only 0.3% and has a round-level regression; 2048 regresses in screening, so both retain separate preparation.
 
@@ -384,12 +384,12 @@ The comparison harness bypasses tokenizer/server code and calls `generate_step` 
 
 | Tokens | Previous Python | Applerum MLX-LM | Gigapepyaka |
 |---:|---:|---:|---:|
-| 128 | 27.0 | 419.1 | 454.2 |
-| 512 | 23.3 | 671.0 | 701.5 |
-| 1024 | 7.4 | 678.0 | 704.2 |
-| 2048 | — | 675.4 | 755.2 |
+| 128 | 27.0 | 419.1 | 458.9 |
+| 512 | 23.3 | 671.0 | 780.6 |
+| 1024 | 7.4 | 678.0 | 750.4 |
+| 2048 | — | 675.4 | 765.3 |
 
-The matched applerum campaigns use two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Current Gigapepyaka defaults use two fresh processes with the same warmup/sample counts after joint loading and cleanup. Applerum warm TTFT means are 0.31/0.76/1.51/3.03 s. The current warm-2048 path reaches 755.2 tok/s and 2.71 s mean TTFT, with a 737.0–768.2 tok/s range and exact hashes. Gigapepyaka leads every measured warm size.
+The matched applerum campaigns use two fresh-process ABBA rounds, five warmups, and five samples per engine/size. Current Gigapepyaka defaults use two fresh processes with the same warmup/sample counts after joint loading and cleanup. Applerum warm TTFT means are 0.31/0.76/1.51/3.03 s. The current warm-2048 path reaches 765.3 tok/s and 2.68 s mean TTFT, with a 756.1–775.5 tok/s range and exact hashes. Warm 512/1024 use the new MPP Q8 offset path. Gigapepyaka leads every measured warm size.
 
 For raw Russian acceptance IDs with 64 greedy outputs, the matched applerum campaign measures **45.0 decode tok/s**, **1.54 s round trip**, and **41.6 round-trip output tok/s**, versus current Gigapepyaka **46.4/1.46/43.8**. The seven-token answer `[9375,10383,2356,3712,783,21900,16]` matches, but applerum fixed64 SHA-256 is `64723ef657dbf0f11dd063fe8e3c69b9539c921652dc59c8073e02478f440b48`, not Gigapepyaka's legacy golden. Full-sequence equivalence is therefore not claimed.
 
@@ -627,7 +627,7 @@ GigaChat offers one-third more average rows per routed-expert weight tile, altho
 
 One explicit padding sensitivity illustrates the remaining scheduling uncertainty. If GigaChat's average 42.67-row range is padded to 48 rows, routed work rises 12.5%. Routed experts are 43.5% of GigaChat's active-linear work, so dividing the equal-compute result by that additional work gives **720.5 tok/s** and **1.42 s TTFT**. No causal-attention allowance is carried over from the old dense-attention comparison: both current architectures are hybrids, and their score/value work is shape-dependent.
 
-The resulting planning band is **about 720–760 prefill tok/s at 1K**, or **1.35–1.42 s TTFT**. The simplest single-number normalization is **759.7 tok/s**. Current 704.2 tok/s is below this band; reaching the 720.5/759.7 tok/s scenarios requires about 2.3%/7.9% more throughput, versus 9.3% for raw Splash parity.
+The resulting planning band is **about 720–760 prefill tok/s at 1K**, or **1.35–1.42 s TTFT**. The simplest single-number normalization is **759.7 tok/s**. Current 750.4 tok/s is inside this planning band and above the 720.5 padding scenario; the 759.7 equal-compute point is 1.2% higher and raw Splash parity is 2.6% higher.
 
 ### Required validation
 
@@ -751,7 +751,7 @@ The original BM24 campaigns were invalidated by a non-test executable that was n
 
 Small-M dense Q8 is numerically rejected. The rebuilt `tiled-small` candidate changes the fixed64 hash to `c23f41aa22173f313bdf4c9004c9cfa29c50c18466cd97dce43a28e74b8fdb11` and regresses cold TTFT/round trip. Earlier hash-preservation claims came from a stale executable; the source was removed.
 
-A rebuilt three-way BM24 + shifted-convolution + Metal-output-norm combination is promoted for warm single-chunk 2048. ABBA/BAAB qualification reached 734.0 tok/s versus a 658.1 control and won every paired process. The subsequent joint-loading/cache-cleanup default refresh now reports 755.2 tok/s with 2.71 s TTFT and exact hashes. This supersedes all unrebuilt three-way rejections. Cold and other prompt shapes retain their prior compute dispatch.
+A rebuilt three-way BM24 + shifted-convolution + Metal-output-norm combination is promoted for warm single-chunk 2048. ABBA/BAAB qualification reached 734.0 tok/s versus a 658.1 control and won every paired process. The subsequent joint-loading/cache-cleanup default refresh reported 755.2 tok/s with 2.71 s TTFT and exact hashes. This superseded all unrebuilt three-way rejections before the 0.9.36 refresh. Cold and other prompt shapes retain their prior compute dispatch.
 
 A four-channel vectorized direct-convolution kernel preserves bitwise output/history and both real hashes. Earlier timing is discarded under the rebuild protocol. The rebuilt warm-2048 comparison is mixed at 682.1/681.0 control/candidate mean tok/s and 687.0/682.1 median tok/s, despite lower candidate memory. Cold fixed64 is also mixed at 2.80/2.77 s TTFT and 15.4/15.4 round-trip tok/s at displayed precision. `GIGA_GDN_CONV=vec4` remains diagnostic only.
 
@@ -1188,12 +1188,12 @@ This table uses **6.73 GFLOP/token** for GigaChat and **6.643417 GFLOP/token** f
 
 | Prompt | Gigapepyaka Q8 | Applerum Q8 | Splash Qwen4 Q8, non-MLX | Result |
 |---|---:|---:|---:|---|
-| 128 | 3.06 TF/s / 37.8% | 2.82 / 34.9% | 2.34 / 29.0% | Gigapepyaka leads both effective-compute proxies |
-| 512 | 4.72 TF/s / 58.4% | 4.52 / 55.9% | 4.36 / 54.0% | Gigapepyaka leads both |
-| 1K | 4.74 TF/s / 58.7% | 4.56 / 56.5% | 5.11 / 63.3% | Above MLX parity; 7.3% below Splash effective compute |
-| 2K | 5.08 TF/s / 62.9% | 4.55 / 56.3% | 6.72 / 83.2% | Above MLX parity; 24.4% below Splash effective compute |
+| 128 | 3.09 TF/s / 38.2% | 2.82 / 34.9% | 2.34 / 29.0% | Gigapepyaka leads both effective-compute proxies |
+| 512 | 5.25 TF/s / 65.0% | 4.52 / 55.9% | 4.36 / 54.0% | Gigapepyaka leads both and clears 60% |
+| 1K | 5.05 TF/s / 62.5% | 4.56 / 56.5% | 5.11 / 63.3% | Above MLX parity and 60%; 1.3% below Splash effective compute |
+| 2K | 5.15 TF/s / 63.7% | 4.55 / 56.3% | 6.72 / 83.2% | Above MLX parity; 23.4% below Splash effective compute |
 
-The best overall prefill comparison is therefore mixed rather than a universal win. Gigapepyaka leads the best same-model MLX implementation at every size and leads Splash's effective-compute proxy at 128/512. The remaining gaps are 1K and especially 2K against Splash. At 1K the raw throughput gap is 8.5% (704.2 versus 769.6 tok/s); at 2K it is 25.4% (755.2 versus 1011.9 tok/s). Active-linear normalization removes only part of those gaps.
+The best overall prefill comparison is therefore mixed rather than a universal win. Gigapepyaka leads the best same-model MLX implementation at every size, clears the 60% proxy at warm 512/1K/2K, and leads Splash's effective-compute proxy at 128/512. The remaining gaps are 1K and especially 2K against Splash. At 1K the raw throughput gap is 2.5% (750.4 versus 769.6 tok/s); at 2K it is 24.4% (765.3 versus 1011.9 tok/s). Active-linear normalization leaves a 1.3% effective-compute gap at 1K and a 23.4% gap at 2K.
 
 ### Host CPU utilization is not a bandwidth percentage
 
@@ -1217,7 +1217,7 @@ The negative results in sections 59–62 remain constraints: constant reuse, pac
 
 The lowest-utilization campaign starts with route sharing and a proposed Q8 offset pipeline. One expert-offset array is now shared by gate/up/down within each sorted chunk. Focused tests compare shared and independent offset execution bitwise at BM8/16/24/32 and diverse row/expert boundaries. This is a neutral code-path cleanup, not a claimed throughput promotion: one 128 pair is effectively tied and the other improves.
 
-The proposed double-buffered/register-prefetch Q8 shader initially appeared faster, but the full GigaChat-shape test then exposed missing stage-synchronization barriers. All timings from that variant are discarded. Adding the required barriers makes every projection test bitwise-exact, but the corrected kernel regresses both accepted 128 pairs: 314.8/294.8 tok/s versus 326.9/323.5 controls in a host-slower campaign. The shader and its dispatch were removed. No 470.1 tok/s result is retained, and the core Q8 128 row remains **454.2 tok/s / 37.8%**.
+The proposed double-buffered/register-prefetch Q8 shader initially appeared faster, but the full GigaChat-shape test then exposed missing stage-synchronization barriers. All timings from that variant are discarded. Adding the required barriers makes every projection test bitwise-exact, but the corrected kernel regresses both accepted 128 pairs: 314.8/294.8 tok/s versus 326.9/323.5 controls in a host-slower campaign. The shader and its dispatch were removed. No 470.1 tok/s result is retained. The core Q8 128 row was **454.2 tok/s / 37.8%** in that campaign and refreshes to 458.9 tok/s / 38.2% in 0.9.36.
 
 The target of 720.3 tok/s remains **58.6% above** the current result. This is not a demonstrated hardware impossibility. At that target the whole prompt takes 177.69 ms; the measured 23.34 GB selected expert traffic would take 142.43 ms at 60% of theoretical bandwidth, leaving 35.26 ms for all other work. Low expert-row occupancy and stock dense projections are therefore implementation constraints that must be addressed together. A full Splash-style packed/staged pipeline and route-adaptive small-expert execution remain open; this failed offset-only pipeline does not establish their limits.
 
@@ -1393,3 +1393,17 @@ A second smaller candidate is ZMLX's FP32 no-FMA routed combine. One Metal dispa
 The 8K qualification resolves the earlier measurement blocker. Two accepted fresh-process campaigns improve mean and median decode by 53.3% and 51.8%, from 18.97/18.93 to 29.10/28.75 tok/s, while lowering peak memory from 41.66 to 41.46 GiB. Draft time falls from 1.33 to 0.18 s, with the same output hash. Accepted proposals are 53 versus 49, so acceptance is not assumed identical.
 
 Above 2048 tokens, `auto` now selects absorbed latent attention. Below that boundary the original full-context recompute remains unchanged, as do ordinary inference and all core performance tables. The split 80 MiB weight layout is created only on first absorbed use, and `off` provides the original fallback. This promotion does not certify universal numerical equivalence or make the earlier rejected M=2, fused-convolution, or Q4-draft candidates defaults. An unforced 16K run confirms the automatic path at 27.4 tok/s with 0.20 s draft time, 43.55 GiB peak memory, and the established output hash.
+
+## 77. MPP Q8 MoE qualification and dense opt-in
+
+MetalPerformancePrimitives `matmul2d` now executes the MoE offset gate/up/down projections for warm 512 and 1024-token chunks after a layer has completed an earlier prefill. The kernel stages BF16 dequantized weights in double-buffered per-simdgroup threadgroup storage, overlaps register prefetch, clamps partial expert-row input windows, shares chunk expert offsets across gate/up/down, and adaptively selects 8/16/24/32-row inner tiles. The compiled Metal kernel object is retained thread-locally. Boundary, sparse-expert, row-tail, shared-offset, all tested tile/SGS combinations, and real 65-expert shapes match stock MLX bitwise.
+
+Two independent fresh-process ABBA rounds at 512 improve pooled warm prefill from 705.1/705.3 to **778.2/778.0 tok/s** mean/median (**+10.4%**), with TTFT 0.726 to 0.658 s and the exact `b3e0...` hash. At 1024 the two rounds improve 698.4/698.0 to **745.4/744.3 tok/s** (**+6.7%**), TTFT 1.467 to 1.374 s, and exact `cec7...` hash. Every candidate process mean beats every control process mean at both sizes. The final unforced refresh confirms the new defaults with pooled means **780.6/750.4 tok/s** at 512/1024, plus 458.9 at 128 and 765.3 at 2048 on unchanged paths; all hashes match and warm TTFT is 0.28/0.66/1.36/2.68 s.
+
+Forced MPP does not justify changing cold defaults: cold 512 is 189.4 control versus 191.1 MPP tok/s, mixed by round; cold 1024 is 323.4 versus 291.7 after retaining a 188.8 tok/s / 5.424 s external-spike sample, otherwise neutral. Default remains cold-off.
+
+Warm 2048 MPP has a real clean-run win of about 5.3%: clean candidate process means are 792.0/794.4/800.0/785.2 tok/s versus 757.3/749.6/752.5/752.8 controls, same `3b545...` hash, TTFT 2.56–2.61 versus 2.70–2.73 s. It is not promoted because recurring severe within-process tails remain even in accepted low-external-load runs: 632.7 tok/s mean with 568.6/367.1 samples, a 584.2 screen sample, and a 662.8 process declining to 469.9 that later reran clean at 800.0. The strict outlier-inclusive paired no-regression contract is therefore unmet. Warm 2048 retains the BM24 offset path; `GIGA_MOE_Q8_MPP=1` remains available for diagnosis.
+
+A separate opt-in dense affine-Q8 MPP projection (`GIGA_MPP_Q8=on`) uses the same staged-dequantization approach with shape gating at rows >= max(tile_rows, 512) and large projections, thread-local kernel caching, and a stock `forward_stock` fallback inside compiled graphs. Focused tests match stock `affine_qmm_t` bitwise for tested grids >=512 tiles and cover tail and batched shapes. Single real opt-in runs preserve the 1024 and 2048 hashes (751.2 tok/s at 1K; 492.8 tok/s at 2K) but are not paired qualification evidence, so default remains stock. The accepted isolated probe shows 1–4% gains on large gdn_in_qkvz/mlp/mla projections, mixed/regressing `mla_q_a` at M=1024, neutral `mla_kv_b` at M=512, and regressing N=768 shared gate (excluded by gating). These are kernel diagnostics, not end-to-end claims; raw logs are `target/mpp-dense-research/`.
+
+The 60% warm-prefill proxy target of 720.3 tok/s is now cleared at 512 and 1024 (65.0% and 62.5% of the illustrative 8.08 TFLOP/s roof), and 2K is 63.7%. Q8 128 remains at 38.2% because its 5.33 average rows/expert still prevents large-tile amortization; the next useful work is route-adaptive/small-expert execution and, for 2K, understanding the MPP tail mechanism before qualifying a replacement. Dense MPP and Q4/Q6 offsets remain candidates for paired campaigns. Full tables, retained outliers, raw report paths, and microbenchmark rows are in `docs/BENCHMARKS.md`.

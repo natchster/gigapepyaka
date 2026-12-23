@@ -1,8 +1,10 @@
+mod metal;
+
 use std::cell::RefCell;
 
 use mlx_rs::{
     Array, Dtype, array,
-    error::Result,
+    error::{Exception, Result},
     fast, nn,
     ops::{self, QuantizationMode, QuantizedMatmulOptions},
     transforms,
@@ -87,6 +89,29 @@ impl Linear {
     }
 
     pub fn forward_mlx(&self, x: &Array) -> Result<Array> {
+        if let Self::Affine {
+            weight,
+            scales,
+            biases,
+            bits: 8,
+        } = self
+        {
+            if mpp_q8_dense_enabled() {
+                let tile_rows = mpp_q8_dense_tile_rows();
+                let sgs = mpp_q8_dense_sgs();
+                let inputs = x.shape().last().copied().unwrap_or(0);
+                let rows = (x.size() / inputs.max(1) as usize) as i32;
+                let outputs = weight.shape()[0];
+                if dense_mpp_q8_eligible(rows, inputs, outputs, tile_rows) {
+                    return mpp_q8_dense_matmul(x, weight, scales, biases, tile_rows, sgs);
+                }
+            }
+        }
+        self.forward_stock(x)
+    }
+
+    /// Stock MLX affine projection, usable inside compiled graphs.
+    pub fn forward_stock(&self, x: &Array) -> Result<Array> {
         match self {
             Self::Dense { weight } => x.matmul(weight.t()),
             Self::Affine {
@@ -108,6 +133,127 @@ impl Linear {
             )?),
         }
     }
+}
+
+fn mpp_q8_dense_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("GIGA_MPP_Q8").as_deref(),
+            Ok("1" | "on" | "true" | "all")
+        )
+    })
+}
+
+fn dense_mpp_q8_eligible(rows: i32, inputs: i32, outputs: i32, tile_rows: i32) -> bool {
+    rows >= tile_rows
+        && rows >= 512
+        && ((inputs >= 1024 && outputs >= 1024) || (inputs >= 512 && outputs >= 8192))
+}
+
+fn mpp_q8_dense_tile_rows() -> i32 {
+    static ROWS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("GIGA_MPP_Q8_BM")
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|rows| matches!(rows, 8 | 16 | 24 | 32 | 48))
+            .unwrap_or(32)
+    })
+}
+
+fn mpp_q8_dense_sgs() -> i32 {
+    static SGS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SGS.get_or_init(|| {
+        std::env::var("GIGA_MPP_Q8_SGS")
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|sgs| matches!(sgs, 1 | 2 | 4))
+            .unwrap_or(4)
+    })
+}
+
+pub(crate) fn mpp_q8_dense_matmul(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: &Array,
+    tile_rows: i32,
+    sgs: i32,
+) -> Result<Array> {
+    if !matches!(tile_rows, 8 | 16 | 24 | 32 | 48) || !matches!(sgs, 1 | 2 | 4) {
+        return Err(Exception::custom("unsupported dense MPP Q8 tile"));
+    }
+    let inputs = x.shape().last().copied().unwrap_or(0);
+    let outputs = weight.shape()[0];
+    let rows = x.size() as i32 / inputs.max(1);
+    if x.ndim() < 1
+        || x.dtype() != Dtype::Bfloat16
+        || weight.ndim() != 2
+        || weight.dtype() != Dtype::Uint32
+        || weight.shape()[1] != inputs / 4
+        || scales.ndim() != 2
+        || scales.dtype() != Dtype::Bfloat16
+        || biases.ndim() != 2
+        || biases.dtype() != Dtype::Bfloat16
+        || scales.shape() != [outputs, inputs / 64]
+        || biases.shape() != [outputs, inputs / 64]
+        || inputs % 64 != 0
+        || outputs % 32 != 0
+        || rows < tile_rows
+    {
+        return Err(Exception::custom(
+            "dense MPP Q8 matmul requires aligned affine Q8 shapes and BF16 rows",
+        ));
+    }
+    let mut shape = x.shape().to_vec();
+    *shape.last_mut().unwrap() = outputs;
+    let tiles = (rows + tile_rows - 1) / tile_rows;
+    let column_groups = ((outputs / 32) + sgs - 1) / sgs;
+    thread_local! {
+        static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(fast::MetalKernel::new(
+                "giga_qmm_mpp",
+                &["x", "w", "scales", "biases"],
+                &["out"],
+                metal::MPP_Q8_DENSE,
+                fast::MetalKernelOptions {
+                    header: metal::MPP_Q8_DENSE_HEADER.to_string(),
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let borrowed = slot.borrow();
+        let kernel = borrowed.as_ref().unwrap();
+        let mut outputs_array = unsafe {
+            // SAFETY: dense tiles cover [0, rows) and [0, outputs) exactly;
+            // tail tiles clamp to rows - tile_rows and store only their live rows.
+            kernel.apply(
+                &[x, weight, scales, biases],
+                &[fast::MetalKernelOutput {
+                    shape,
+                    dtype: Dtype::Bfloat16,
+                }],
+                (column_groups * 32 * sgs, tiles, 1),
+                (32 * sgs, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("RowTile".into(), fast::TemplateArg::Int(tile_rows)),
+                        ("SGS".into(), fast::TemplateArg::Int(sgs)),
+                        ("K".into(), fast::TemplateArg::Int(inputs)),
+                        ("N".into(), fast::TemplateArg::Int(outputs)),
+                        ("M".into(), fast::TemplateArg::Int(rows)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs_array.remove(0))
+    })
 }
 
 /// RMS normalization followed by GigaChat's low-rank multiplicative gate.
@@ -332,17 +478,17 @@ pub(crate) fn q8_mlp_graph(
     up_proj: &Linear,
     down_proj: &Linear,
 ) -> Result<Array> {
-    let gate = gate_proj.forward(x)?;
+    let gate = gate_proj.forward_stock(x)?;
     let gate = ops::minimum(gate, array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?)?;
     let up = ops::clip(
-        up_proj.forward(x)?,
+        up_proj.forward_stock(x)?,
         (
             array!(-MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
             array!(MLP_CLIP).as_dtype(Dtype::Bfloat16)?,
         ),
     )?;
     let hidden = gate.multiply(nn::sigmoid(&gate)?)?.multiply(up)?;
-    down_proj.forward(&hidden)
+    down_proj.forward_stock(&hidden)
 }
 
 /// Applies the final `30 * tanh(logits / 30)` cap with an FP32 tanh and BF16 output.
@@ -830,6 +976,247 @@ mod tests {
         assert!(expected[1].abs() < 1e-5);
         assert!(expected[2] < -7.0);
         assert_bf16_close(&output, &expected, 2);
+    }
+
+    fn synthetic_bf16(seed: u64, len: usize, scale: f32) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = ((state >> 40) as f32) / ((1_u64 << 24) as f32);
+                (unit * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn assert_bitwise_q8_dense(rows: i32, inputs: i32, outputs: i32, tiles: &[i32], sgs: &[i32]) {
+        let weights = bf16_array(
+            &synthetic_bf16(
+                (rows as u64) << 32 | (inputs as u64) << 16 | outputs as u64,
+                (outputs * inputs) as usize,
+                0.25,
+            ),
+            &[outputs, inputs],
+        );
+        let (weight, scales, biases) = ops::quantize(
+            &weights,
+            ops::QuantizeOptions {
+                mode: ops::QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(8),
+            },
+        )
+        .unwrap();
+        let biases = biases.expect("affine quantization returns biases");
+        let x = bf16_array(
+            &synthetic_bf16(rows as u64 ^ 0x9e37, (rows * inputs) as usize, 1.25),
+            &[rows, inputs],
+        );
+        let expected = ops::quantized_matmul(
+            &x,
+            &weight,
+            &scales,
+            Some(&biases),
+            QuantizedMatmulOptions {
+                mode: QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(8),
+                transpose: true,
+            },
+        )
+        .unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for &tile_rows in tiles {
+            if rows < tile_rows {
+                continue;
+            }
+            for &sgs in sgs {
+                let actual =
+                    mpp_q8_dense_matmul(&x, &weight, &scales, &biases, tile_rows, sgs).unwrap();
+                assert_eq!(actual.shape(), expected_shape(&x, outputs));
+                let actual = actual.to_vec_cast::<f32>().unwrap();
+                for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(actual.is_finite() && expected.is_finite());
+                    assert_eq!(
+                        bf16::from_f32(actual).to_bits(),
+                        bf16::from_f32(expected).to_bits(),
+                        "bitwise mismatch rows={rows} inputs={inputs} outputs={outputs} tile={tile_rows} sgs={sgs} element={index}: got {actual}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn expected_shape(x: &Array, outputs: i32) -> Vec<i32> {
+        let mut shape = x.shape().to_vec();
+        *shape.last_mut().unwrap() = outputs;
+        shape
+    }
+
+    #[test]
+    #[ignore]
+    fn dense_mpp_q8_microbench() {
+        use std::time::Instant;
+        let shapes = [
+            ("gdn_in_qkvz", 12288, 2560),
+            ("gdn_out", 2560, 4096),
+            ("mla_q_a", 1536, 2560),
+            ("mla_q_b", 6144, 1536),
+            ("mla_kv_b", 8192, 512),
+            ("mla_gate", 4096, 2560),
+            ("mla_wqb", 8192, 1536),
+            ("shared_gate", 768, 2560),
+            ("shared_down", 2560, 768),
+            ("mlp_gate", 8192, 2560),
+            ("mlp_down", 2560, 8192),
+        ];
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as u32
+        };
+        for (name, n, k) in shapes {
+            let weight_u32: Vec<u32> = (0..(n * (k / 4)) as usize).map(|_| next()).collect();
+            let weight = Array::from_slice(&weight_u32, &[n, k / 4]);
+            let scales = Array::from_slice(
+                &(0..(n * (k / 64)) as usize)
+                    .map(|i| bf16::from_f32(0.01 + (i % 7) as f32 * 0.002))
+                    .collect::<Vec<_>>(),
+                &[n, k / 64],
+            );
+            let biases = Array::from_slice(
+                &(0..(n * (k / 64)) as usize)
+                    .map(|i| bf16::from_f32(-0.02 + (i % 5) as f32 * 0.003))
+                    .collect::<Vec<_>>(),
+                &[n, k / 64],
+            );
+            for m in [512, 1024, 2048] {
+                let x = bf16_array(&synthetic_bf16(99, (m * k) as usize, 1.0), &[m, k]);
+                let flops = 2.0 * m as f64 * n as f64 * k as f64;
+                let mut stock_times = Vec::new();
+                let mut mpp_times = Vec::new();
+                for _ in 0..2 {
+                    ops::quantized_matmul(
+                        &x,
+                        &weight,
+                        &scales,
+                        Some(&biases),
+                        QuantizedMatmulOptions {
+                            mode: QuantizationMode::Affine,
+                            group_size: Some(64),
+                            bits: Some(8),
+                            transpose: true,
+                        },
+                    )
+                    .unwrap()
+                    .eval()
+                    .unwrap();
+                    mpp_q8_dense_matmul(&x, &weight, &scales, &biases, 32, 4)
+                        .unwrap()
+                        .eval()
+                        .unwrap();
+                }
+                for _ in 0..5 {
+                    let start = Instant::now();
+                    ops::quantized_matmul(
+                        &x,
+                        &weight,
+                        &scales,
+                        Some(&biases),
+                        QuantizedMatmulOptions {
+                            mode: QuantizationMode::Affine,
+                            group_size: Some(64),
+                            bits: Some(8),
+                            transpose: true,
+                        },
+                    )
+                    .unwrap()
+                    .eval()
+                    .unwrap();
+                    stock_times.push(start.elapsed().as_secs_f64());
+                    let start = Instant::now();
+                    mpp_q8_dense_matmul(&x, &weight, &scales, &biases, 32, 4)
+                        .unwrap()
+                        .eval()
+                        .unwrap();
+                    mpp_times.push(start.elapsed().as_secs_f64());
+                }
+                stock_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                mpp_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let stock = stock_times[2];
+                let mpp = mpp_times[2];
+                eprintln!(
+                    "{name} M={m} N={n} K={k}: stock {:.3} ms ({:.2} TFLOP/s), mpp {:.3} ms ({:.2} TFLOP/s)",
+                    stock * 1e3,
+                    flops / stock / 1e12,
+                    mpp * 1e3,
+                    flops / mpp / 1e12
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dense_mpp_q8_eligibility_covers_large_only_shapes() {
+        assert!(dense_mpp_q8_eligible(512, 2560, 12288, 32));
+        assert!(dense_mpp_q8_eligible(512, 512, 8192, 32));
+        assert!(dense_mpp_q8_eligible(2048, 2560, 8192, 32));
+        assert!(!dense_mpp_q8_eligible(511, 2560, 12288, 32));
+        assert!(!dense_mpp_q8_eligible(512, 2560, 768, 32));
+        assert!(!dense_mpp_q8_eligible(512, 768, 2560, 32));
+        assert!(!dense_mpp_q8_eligible(512, 2560, 576, 32));
+        assert!(!dense_mpp_q8_eligible(512, 2560, 128, 32));
+        assert!(!dense_mpp_q8_eligible(512, 256, 2560, 32));
+    }
+
+    #[test]
+    fn dense_mpp_q8_matches_stock_quantized_matmul_bitwise() {
+        // Keep grid tiles >= 512 so stock selects affine_qmm_t rather than split-K.
+        assert_bitwise_q8_dense(65, 128, 5472, &[8, 16, 24, 32, 48], &[1, 2, 4]);
+        assert_bitwise_q8_dense(33, 64, 8192, &[8, 16, 32], &[1, 2, 4]);
+        assert_bitwise_q8_dense(512, 128, 1024, &[8, 16, 24, 32], &[4]);
+        assert_bitwise_q8_dense(1024, 640, 768, &[32], &[4]);
+        assert_bitwise_q8_dense(512, 2560, 768, &[32], &[2, 4]);
+        assert_bitwise_q8_dense(512, 768, 2560, &[32], &[4]);
+        assert_bitwise_q8_dense(1024, 1024, 2560, &[16, 32, 48], &[1, 2, 4]);
+        let shaped = bf16_array(&synthetic_bf16(77, 65 * 8 * 128, 1.0), &[65, 8, 128]);
+        let weights = bf16_array(&synthetic_bf16(88, 1024 * 128, 0.25), &[1024, 128]);
+        let (weight, scales, biases) = ops::quantize(
+            &weights,
+            ops::QuantizeOptions {
+                mode: ops::QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(8),
+            },
+        )
+        .unwrap();
+        let biases = biases.unwrap();
+        let expected = ops::quantized_matmul(
+            &shaped,
+            &weight,
+            &scales,
+            Some(&biases),
+            QuantizedMatmulOptions {
+                mode: QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(8),
+                transpose: true,
+            },
+        )
+        .unwrap();
+        let actual = mpp_q8_dense_matmul(&shaped, &weight, &scales, &biases, 32, 4).unwrap();
+        assert_eq!(actual.shape(), [65, 8, 1024]);
+        let actual = actual.to_vec_cast::<f32>().unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                bf16::from_f32(actual).to_bits(),
+                bf16::from_f32(expected).to_bits(),
+                "batched mismatch element={index}: got {actual}, expected {expected}"
+            );
+        }
     }
 
     #[test]

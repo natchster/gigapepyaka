@@ -15,18 +15,20 @@ This file contains the detailed benchmark record. The README carries only the cu
 
 ## Current deterministic prefill results
 
-Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it additionally uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter; at 512/1024 tokens it uses custom offset-all projections after the sorted-RHS gather. Decode and longer prompts retain the original convolution. Joint required-weight evaluation and load-time MLX cache cleanup are now default. All four rows were refreshed together after that promotion: two fresh default processes per size give ten warm measurements with five warmups and five samples each, plus two cold measurements with no warmup. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Raw reports are under `target/promoted-joint-clear-default/`; the earlier matched `55a032d` campaign and subsequent promotions remain historical evidence.
+Current implementation uses vectorized BK=64, per-expert static 32/48/64-row grouped-Q8 loops, and direct depthwise GDN convolution for total prompts/chunks through 1024 tokens. At 128 tokens it uses custom sorted-RHS gate/up/down, expert-offset down projection, fused GDN preparation, and inverse-route scatter. At warm 512/1024 tokens after an earlier prefill, the default adds MetalPerformancePrimitives affine-Q8 offset gate/up/down with adaptive 8/16/24/32-row inner tiles and staged BF16 dequantization, dispatched through the existing shared expert offsets. Warm 2048 retains the shifted-convolution, Metal-output-norm, and BM24 offset combination because the faster clean MPP runs still showed recurring severe tails. Cold paths, decode, and longer prompts retain their prior dispatch. Joint required-weight evaluation and load-time MLX cache cleanup remain default.
+
+The warm rows were refreshed together after finalizing the 0.9.36 MPP policy: two fresh default processes per size, five warmups and five samples each, yielding ten warm measurements per size. Chunk size is 1024 except for automatic 2048-token prefill, which uses one 2048 chunk; speculation is off. Cold rows were not rerun for this warm-only refresh and retain the previously accepted joint-loading/cache-cleanup campaign. Throughput columns are arithmetic means of per-sample rates, so they need not equal token count divided by a displayed mean time. Warm raw reports and all retry/contention load reports are under `target/mpp-moe-refresh/warm*-default-*`; cold reports remain under `target/promoted-joint-clear-default/`.
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.28 | 454.2 | 0.28 | 2.03 | 63.1 | 2.03 |
-| 512 | 0.73 | 701.5 | 0.73 | 2.38 | 215.2 | 2.38 |
-| 1024 | 1.45 | 704.2 | 1.45 | 2.74 | 373.6 | 2.74 |
-| 2048 | 2.71 | 755.2 | 2.71 | 5.23 | 391.4 | 5.23 |
+| 128 | 0.28 | 458.9 | 0.28 | 2.03 | 63.1 | 2.03 |
+| 512 | 0.66 | 780.6 | 0.66 | 2.38 | 215.2 | 2.38 |
+| 1024 | 1.36 | 750.4 | 1.36 | 2.74 | 373.6 | 2.74 |
+| 2048 | 2.68 | 765.3 | 2.68 | 5.23 | 391.4 | 5.23 |
 
-These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
+The 512/1024 warm gains are new; 128 uses the unchanged path and reflects clean-run variance around the previous 454.2 tok/s result, while 2048 retains its prior path. These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
-Output hashes were identical across every warmup/sample in each series:
+Output hashes were identical across every warmup/sample in each refreshed series and match the established applerum-verified hashes:
 
 | Prompt tokens | Little-endian-u32 output SHA-256 |
 |---:|---|
@@ -35,9 +37,9 @@ Output hashes were identical across every warmup/sample in each series:
 | 1024 | `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b` |
 | 2048 | `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d` |
 
-Current warm TTFT ranges are 0.28–0.28 s at 128, 0.73–0.73 s at 512, 1.42–1.49 s at 1K, and 2.67–2.78 s at 2K. Cold TTFT ranges are 2.01–2.05/2.34–2.42/2.70–2.78/5.17–5.30 s. Final warm per-sample throughput ranges are 453.4–455.0/700.8–701.9/688.9–721.7/737.0–768.2 tok/s, with no severe outlier. All output hashes match across both engines and all warmups/samples.
+Current warm TTFT ranges are 0.28–0.28 s at 128, 0.65–0.66 s at 512, 1.34–1.41 s at 1K, and 2.64–2.71 s at 2K. Cold TTFT ranges remain 2.01–2.05/2.34–2.42/2.70–2.78/5.17–5.30 s. Final warm per-sample throughput ranges are 458.3–459.4/777.0–782.1/726.6–765.9/756.1–775.5 tok/s, with no severe outlier in the final accepted processes. All output hashes match across both engines and all warmups/samples.
 
-The current defaults add joint required-weight evaluation and load-time MLX cache cleanup to the rebuilt three-way warm-2048 promotion. The final refresh uses two fresh default processes per size, five warmups and five samples for warm runs, and no warmup for cold runs. Warm 2048 pools to **755.2/755.8 mean/median tok/s** with 2.71 s mean/median TTFT; conditional NextN loading lowers the subsequent measured peak from 40.80 to **39.99 GiB**. Warm fixed64 from the earlier joint-loading refresh pooled ten samples at 45.4 decode tok/s and 42.9 round-trip output tok/s; the subsequent warm-only gate/up promotion now reports **46.4/43.8** from its final defaults. Every output retains its established hash. Raw reports are under `target/promoted-joint-clear-default/`; earlier three-way qualification reports remain in `target/rebuilt-three-way-9a6f5d3/` and `target/promoted-three-way-default/`.
+The 0.9.36 refresh keeps joint required-weight evaluation and load-time MLX cache cleanup, and adds the promoted warm 512/1024 MPP offset path. Pooled warm means/medians are **458.9/458.9**, **780.6/781.1**, **750.4/751.8**, and **765.3/766.3 tok/s** at 128/512/1024/2048. Warm 2048 mean/median TTFT is 2.68/2.67 s, with conditional NextN loading keeping the peak at **39.99 GiB**. Warm fixed64 from the earlier gate/up refresh reports **46.4/43.8** decode/round-trip output tok/s from its final defaults; direct shared-slot fusion remains the documented 46.8/44.2 opt-in row. Every output retains its established hash. Earlier joint-loading/cache-cleanup reports remain under `target/promoted-joint-clear-default/`, and earlier three-way qualification reports remain in `target/rebuilt-three-way-9a6f5d3/` and `target/promoted-three-way-default/`.
 
 ## December 2026 128-token research controls
 
@@ -1177,7 +1179,7 @@ All retain the expected 2048 hash. None of these additions exceeds applerum in i
 
 The follow-up 15-sample ABBA rounds retain complete slowdown episodes and favor the fused single-chunk candidate in both rounds: **667.9/681.9 mean/median tok/s**, versus 617.3/639.9 for two-chunk execution. Warm TTFT mean/median is 3.08/3.00 s. Ranges are 485.3–700.5 versus 349.9–650.7 tok/s, with every outlier included. This promotes automatic warm 2048 to one stock offset-all chunk with the fused C=8 prologue; cold remains on its prior single-chunk custom path.
 
-Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not, so this historical promotion did not establish parity. Its 667.9 tok/s qualified mean and the subsequent 653.2 tok/s matched recheck are superseded first by the three-way promotion and then by the current joint-loading/cache-cleanup default at **755.2 tok/s**, with no severe outlier in the final default processes. Raw historical reports are `target/applerum-parity/best-single-final-*.json`; current raw reports are listed at the start of this document.
+Three final automatic warm processes measure 706.2/630.0/660.9 tok/s (665.7 pooled), including a 390.8 outlier. One process exceeds applerum, but the pooled confirmation does not, so this historical promotion did not establish parity. Its 667.9 tok/s qualified mean and the subsequent 653.2 tok/s matched recheck are superseded first by the three-way promotion, then by the joint-loading/cache-cleanup default at 755.2 tok/s, and then by the 0.9.36 default refresh at **765.3 tok/s**, with no severe outlier in the final default processes. Raw historical reports are `target/applerum-parity/best-single-final-*.json`; current raw reports are listed at the start of this document.
 
 A later five-warmup/five-sample screen tests 1536- and 1792-token maximum chunks on the current path. Automatic single-chunk, 1536, and 1792 means are **698.8/600.2/537.5 tok/s**, with medians of 704.7/599.3/591.3 and mean TTFT of 2.93/3.41/4.05 s. The 1792 arm retains a 321.1 tok/s outlier. All hashes match. Intermediate partitions regress rather than reducing tails, so automatic warm 2048 remains a single chunk. Raw reports are `target/chunk-partition-2048-9247c0b/`.
 
@@ -1600,7 +1602,7 @@ Applerum runs locally with the existing Q8 checkpoint, deterministic raw IDs, gr
 |---|---:|---:|---:|---:|
 | Applerum warm TTFT, s | 0.31 | 0.76 | 1.51 | 3.03 |
 | Applerum warm prefill tok/s | 419.1 | 671.0 | 678.0 | 675.4 |
-| This version warm prefill tok/s | 454.2 | 701.5 | 704.2 | 755.2 |
+| This version warm prefill tok/s | 458.9 | 780.6 | 750.4 | 765.3 |
 | Previous Python warm prefill tok/s | 27.0 | 23.3 | 7.4 | — |
 | Qwen4 oQ4e MLX-VLM prefill tok/s | 352.6 | 628.8 | 577.9 | 564.1 |
 | Qwen4 Q8 Splash prefill tok/s | 352.8 | 656.6 | 769.6 | 1011.9 |
@@ -1621,11 +1623,11 @@ The README's wide comparison uses these exact values. Warm rows are the establis
 |---|---|---|---|---|
 | GigaChat4-37B Q8 | lesa80 Python | 4.73 / 22.06 / 139.28 / — | 8.96 / 23.74 / 88.52 / — | 14.3 / 21.6 / 11.6 / — |
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.31 / 0.76 / 1.51 / 3.03 | 4.05 / 2.81 / 6.23 / 6.76 | 31.6 / 182.2 / 166.8 / 303.1 |
-| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.73 / 1.45 / 2.71 | 2.03 / 2.38 / 2.74 / 5.23 | 63.1 / 215.2 / 373.6 / 391.4 |
+| GigaChat4-37B Q8 | Gigapepyaka | 0.28 / 0.66 / 1.36 / 2.68 | 2.03 / 2.38 / 2.74 / 5.23 | 63.1 / 215.2 / 373.6 / 391.4 |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 0.36 / 0.81 / 1.77 / 3.63 | 1.70 / 2.53 / 3.33 / 5.00 | 79.5 / 202.6 / 307.5 / 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.7.6, HTTP | 0.36 / 0.78 / 1.33 / 2.02 | 0.95 / 1.50 / 1.99 / 2.04 | 135.3 / 342.0 / 515.3 / 1002.6 |
 
-Cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/6.75–6.76 s, and current Gigapepyaka ranges are 2.01–2.05/2.34–2.42/2.70–2.78/5.17–5.30 s. MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Applerum cold prefill ranges are 31.2–32.1/181.0–183.5/146.7–187.0/302.9–303.4 tok/s; current Gigapepyaka ranges are 62.5–63.7/211.9–218.4/368.5–378.7/386.4–396.4 tok/s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 1024 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Current Gigapepyaka raw reports are under `target/promoted-joint-clear-default/`; applerum reports remain under `target/full-gigachat-55a032d/`; Qwen reports are under `target/comparison-cold/`.
+Cold TTFT ranges for applerum are 3.99–4.11/2.79–2.83/5.48–6.98/6.75–6.76 s, and current Gigapepyaka ranges are 2.01–2.05/2.34–2.42/2.70–2.78/5.17–5.30 s. MLX-VLM oQ4e ranges are 1.30–2.10/2.52–2.53/3.31–3.35/4.96–5.05 s; Splash ranges are 0.92–0.97/1.47–1.52/1.97–2.01/2.04–2.05 s. Applerum cold prefill ranges are 31.2–32.1/181.0–183.5/146.7–187.0/302.9–303.4 tok/s; current Gigapepyaka ranges are 62.5–63.7/211.9–218.4/368.5–378.7/386.4–396.4 tok/s. MLX-VLM oQ4e cold prefill ranges are 60.9–98.1/202.5–202.8/305.4–309.6/405.8–412.8 tok/s; Splash ranges are 131.3–139.3/336.7–347.3/509.9–520.8/1001.1–1004.2 tok/s. All samples are retained, including applerum's variable 1024 cold pair. Applerum output hashes match the corresponding deterministic Gigapepyaka hashes. Every accepted Splash run reports zero cached tokens and the requested output count. Current warm Gigapepyaka raw reports are under `target/mpp-moe-refresh/`, with cold reports remaining under `target/promoted-joint-clear-default/`; applerum reports remain under `target/full-gigachat-55a032d/`; Qwen reports are under `target/comparison-cold/`.
 
 ### Cold fixed64 decode and round trip
 
@@ -1647,8 +1649,8 @@ The earlier matched cold campaign at `29268cb` used two fresh-process ABBA round
 
 | Metric | Current GigaChat | Qwen4 reference | Status |
 |---|---:|---:|---|
-| 1K prefill | 704.2 tok/s | 769.6 tok/s, Splash Q8 | 91.5% raw; 92.7% compute-normalized |
-| 1K TTFT | 1.45 s | 1.33 s, Splash Q8 HTTP | Raw parity not reached |
+| 1K prefill | 750.4 tok/s | 769.6 tok/s, Splash Q8 | 97.5% raw; 98.8% compute-normalized |
+| 1K TTFT | 1.36 s | 1.33 s, Splash Q8 HTTP | Raw parity not reached (0.03 s gap) |
 | Ordinary decode, speculation off | 46.8 tok/s with direct shared slot | 42.4 tok/s, MLX-VLM oQ4e | 10.4% above ordinary Qwen4; above applerum's 45.0 |
 | One-proposal NextN | 36.4 tok/s | Not comparable | 15.8% slower than its off control; opt-in |
 | Seven-proposal DFlash2 | 33.0 tok/s | 133.8 tok/s, Splash Q8 DFlash2 HTTP | Different model/engine; current mode remains opt-in |
@@ -2476,3 +2478,54 @@ Two independent 8K campaigns compare cache-off with absorbed mode under `GIGA_WI
 | BAAB | 18.93 | 28.75 | 51.8% | 41.66 | 41.46 |
 
 Absorbed has 53 accepted proposals versus 49 for cache-off, so the output hash is identical but acceptance differs. Draft time is 0.18 s versus 1.33 s in both rounds. Means and medians improve in every pair. Above 2048 tokens, `auto` now selects absorbed history; short DFlash keeps the original full-context path, and `off` forces that fallback. The split projection builds lazily on first absorbed use, avoiding its 80 MiB layout cost for short generations. Raw files are `target/dflash-absorbed-8k-*.json` and `target/dflash-absorbed-8k-baab-*.json` with their `-load.json` reports. The unforced 16K default was also accepted with 10.8% mean external CPU and no retry reasons: **27.4 decode tok/s**, **0.20 s draft**, **43.55 GiB peak**, and the established hash `25dd27c91f73a1dd8062404e75b52601bd80fca2d6c9294a87f34afec42e1ca1`. See `target/dflash-auto-16k.json` and `target/dflash-auto-16k-load.json`.
+
+## 0.9.36 MPP Q8 offset promotion and dense opt-in
+
+The MetalPerformancePrimitives affine-Q8 MoE path now handles gate/up/down offset projections for warm 512 and 1024-token chunks. It uses `matmul2d` with per-simdgroup double-buffered BF16 staged dequantization, register prefetch, clamped input windows for partial expert rows, adaptive 8/16/24/32-row inner tiles, shared chunk expert offsets, and a thread-local cached Metal kernel object. Full tests compare all tested tile/SGS combinations, sparse/single-expert/shared-offset cases, row tails, and real projection shapes with 65 experts against stock MLX bitwise. `GIGA_MOE_Q8_MPP_BM=8|16|24|32` (default 32) and `GIGA_MOE_Q8_MPP_SGS=1|2|4` (default 4) remain calibration diagnostics.
+
+The unset policy is deliberately narrow: after a MoE layer has completed an earlier prefill, only `tokens == 512 || tokens == 1024` use MPP Q8 offset experts. Cold first prefills and warm 128/2048 retain their previous paths. `GIGA_MOE_Q8_MPP=on|all|1|true` forces MPP for diagnostics and `off|stock|0|false` disables the default warm path.
+
+### Warm 512/1024 two-round qualification
+
+Two independent fresh-process ABBA rounds per size use seven warmups and five samples per process, giving four fresh processes and 20 measured samples per arm. Every output retains the established hash, all load reports are accepted, and every candidate process mean exceeds every control process mean.
+
+| Tokens | Control process means, tok/s | MPP process means, tok/s | Control pooled mean/median, tok/s | MPP pooled mean/median, tok/s | Gain |
+|---:|---|---|---:|---:|---:|
+| 512 | 704.8 / 705.5 / 705.4 / 704.7 | 777.3 / 778.5 / 778.5 / 778.6 | 705.1 / 705.3 | **778.2 / 778.0** | **+10.4%** |
+| 1024 | 693.4 / 698.9 / 702.1 / 699.3 | 737.1 / 752.9 / 747.6 / 744.0 | 698.4 / 698.0 | **745.4 / 744.3** | **+6.7%** |
+
+At 512 the pooled warm per-sample range is 700.6–707.6 tok/s for control and 776.0–780.5 tok/s for MPP; mean TTFT falls from 0.726 to 0.658 s, with SHA-256 `b3e0adaf40f19d19ae5846a499ef09653350f3f359d52424cec547a12789b1fe`. At 1024 the ranges are 669.3–724.2 versus 720.8–769.6 tok/s; mean TTFT falls from 1.467 to 1.374 s, with SHA-256 `cec7aba2ed1822cf4974c4e09f55d51cbac00d11873c3dba12d74d7b8899f78b`. Raw accepted reports and their load reports are `target/mpp-moe-research/abba512-*` and `target/mpp-moe-research/abba1024-*`.
+
+Forced cold checks with `GIGA_MOE_Q8_MPP=1` do not justify changing cold defaults. Four fresh cold processes each pool 512 to 189.4 control versus 191.1 MPP tok/s, mixed by round and pair. Cold 1024 pools to 323.4 control versus 291.7 MPP tok/s after retaining a 188.8 tok/s / 5.424 s TTFT sample under a 42.3% external CPU maximum; the other MPP samples are neutral. Cold 512/1024 therefore keep their prior paths. Raw reports are `target/mpp-moe-research/cold512-*` and `target/mpp-moe-research/cold1024-*`.
+
+### Warm 2048 MPP remains opt-in
+
+Forced-MPP 2048 campaigns contain clean fast runs but also recurring severe within-process tails that are not explained by the final accepted external-load samples. In the final ABBA set, four clean MPP process means are 792.0/794.4/800.0/785.2 tok/s (TTFT 2.56–2.61 s) versus 757.3/749.6/752.5/752.8 tok/s controls (TTFT 2.70–2.73 s), about **+5.3%**, with matching hash `3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d`. However, `abba2048-r1-mpp-b`, accepted at 11.7% mean/28.8% max external CPU, retains samples 746.9/736.6/744.1/568.6/367.1 tok/s (mean 632.7). Another accepted `screen2048-mpp` sample drops to 584.2 tok/s. The prior retained `final2048-r2-default-b-attempt2` process, accepted at 11.1% mean/22.2% max external CPU, declines 736.6/723.5/716.6/667.5/469.9 tok/s (mean 662.8), while a clean rerun of the same process reaches 800.0 tok/s over 797.3–803.3 tok/s. The one rejected 2048 MPP process is retained as an external-load rejection. Because the strict paired outlier-inclusive no-regression contract is not established, warm 2048 keeps the old BM24 offset path and MPP remains available via `GIGA_MOE_Q8_MPP=1`. Raw files are `target/mpp-moe-research/{abba,screen}2048-*` and `target/mpp-moe-final/`, including `superseded-contended/`.
+
+### Final unforced default refresh
+
+After the policy was fixed, two fresh default processes per size use five warmups and five samples, yielding ten warm measurements per size. All eight accepted processes retain their established hashes; rejected earlier attempts for external CPU spikes remain in the corresponding load reports. The current core table above records the pooled means: **458.9/780.6/750.4/765.3 tok/s** at 128/512/1024/2048, with warm TTFT **0.28/0.66/1.36/2.68 s** and mean/median **458.9/458.9, 780.6/781.1, 750.4/751.8, 765.3/766.3 tok/s**. Warm 128 keeps its prior path and reflects clean-run variation versus 454.2 tok/s; warm 512/1024 use MPP; warm 2048 keeps the prior BM24 path. Raw reports are `target/mpp-moe-refresh/warm{128,512,1024,2048}-default-*.json` with matching load reports.
+
+The real acceptance path still returns the seven golden IDs `[9375,10383,2356,3712,783,21900,16]` and text `Столица России — Москва.` (`target/mpp-moe-refresh/golden7.json`), and fixed64 retains SHA-256 `dd322fb8503d986c15c7636d6e4cb7d977f2fd341855401887b4d6d8c7fa091d` (`target/mpp-moe-refresh/fixed64-default.json`).
+
+### Opt-in dense affine-Q8 MPP projection
+
+`GIGA_MPP_Q8=on` enables an experimental dense affine-Q8 MetalPerformancePrimitives matmul for rows >= max(tile_rows, 512) and large shapes (inputs/outputs >= 1024, plus inputs >= 512 with outputs >= 8192). It uses `matmul2d`, double-buffered per-simdgroup staged BF16 dequantization, clamped tail rows, and a thread-local cached kernel. Small/shared projections and compiled MLP graphs stay on stock MLX; `Linear::forward_stock` is the explicit compiled-graph fallback. Synthetic grids with at least 512 tiles match stock `affine_qmm_t` bitwise; focused tests cover multiple tile/SGS choices, tail and batched shapes, and eligibility boundaries. Smaller grids use stock split-K and are intentionally not dispatched. `GIGA_MPP_Q8_BM=8|16|24|32|48` and `GIGA_MPP_Q8_SGS=1|2|4` are diagnostics.
+
+Single opt-in real runs preserve hashes: warm 1024 reaches 751.2 tok/s / 1.363 s with `cec7...`, and 2048 reaches 492.8 tok/s / 4.156 s with `3b545...`. These are single uncontrolled processes, not a paired qualification; default 1024 already measures 750.4 tok/s and 2048's dense run is far slower, so the dense path remains opt-in.
+
+The ignored isolated microbenchmark (`dense_mpp_q8_microbench`, M=512/1024/2048, 5 interleaved timed samples after 2 warmups) compares stock `quantized_matmul` with the dense MPP kernel at tile 32/SGS 4. The monitor retried attempt 1 for consecutive external-CPU spikes; attempt 2 was accepted at 25.2% mean external CPU with a retained 75.6% isolated maximum. Both attempts agree on the main shape ordering:
+
+| Shape, M=512/1024/2048 | Stock ms, attempt 2 | MPP ms, attempt 2 | Outcome |
+|---|---:|---:|---|
+| gdn_in_qkvz N=12288 K=2560 | 5.001 / 9.760 / 19.284 | 4.882 / 9.454 / 18.598 | 2.4–3.6% faster |
+| mlp_gate N=8192 K=2560 | 3.403 / 6.580 / 12.940 | 3.356 / 6.401 / 12.474 | 1.4–3.6% faster |
+| mlp_down N=2560 K=8192 | 3.370 / 6.493 / 12.769 | 3.362 / 6.375 / 12.457 | 0.2–2.4% faster |
+| mla_q_b N=6144 K=1536 | 1.626 / 3.058 / 5.903 | 1.617 / 2.966 / 5.711 | 0.6–3.3% faster |
+| mla_gate N=4096 K=2560 | 1.820 / 3.403 / 6.577 | 1.813 / 3.341 / 6.390 | 0.4–2.8% faster |
+| mla_wqb N=8192 K=1536 | 2.109 / 3.934 / 7.736 | 2.080 / 3.817 / 7.442 | 1.4–3.8% faster |
+| mla_q_a N=1536 K=2560 | 0.864 / 1.368 / 2.596 | 0.835 / 1.488 / 2.562 | mixed; 1024 regresses |
+| mla_kv_b N=8192 K=512 | 0.909 / 1.470 / 2.729 | 0.909 / 1.451 / 2.674 | mixed; equal at 512 in attempt 2 |
+| shared_gate N=768 K=2560 | 0.460 / 0.754 / 1.346 | 0.481 / 0.776 / 1.375 | regresses; excluded by gating |
+
+These are isolated kernel diagnostics, not end-to-end throughput. Raw attempts, contention samples, and compile logs are `target/mpp-dense-research/microbench.attempt{1,2}.log` and `target/mpp-dense-research/microbench.load.json`.
