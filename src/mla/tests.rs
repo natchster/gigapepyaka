@@ -1478,3 +1478,60 @@ fn gigachat4_integration_shapes_match_config_and_decode_contract() {
         5.0_f32.sqrt()
     );
 }
+
+#[test]
+fn metal_decode_attention_matches_legacy_stock_for_boundary_histories() {
+    const HEADS: usize = 32;
+    const QK: usize = 192;
+    const VDIM: usize = 128;
+    const MAX_HISTORY: usize = 2048;
+    let mut state = 0x1234_5678_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        // Keep values small and varied; scores remain well inside exp range.
+        ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 2.0
+    };
+    let keys_data = (0..MAX_HISTORY * HEADS * QK)
+        .map(|_| next())
+        .collect::<Vec<_>>();
+    let values_data = (0..MAX_HISTORY * HEADS * VDIM)
+        .map(|_| next())
+        .collect::<Vec<_>>();
+    let query_data = (0..HEADS * QK).map(|_| next()).collect::<Vec<_>>();
+    let keys = bf16_array(&keys_data, &[MAX_HISTORY as i32, HEADS as i32, QK as i32]);
+    let values_history = bf16_array(
+        &values_data,
+        &[MAX_HISTORY as i32, HEADS as i32, VDIM as i32],
+    );
+    let query = bf16_array(&query_data, &[HEADS as i32, QK as i32]);
+    let scales = [attention_scale(HEADS as i32, QK as i32), 8.0];
+    let histories = [
+        1, 2, 3, 7, 8, 9, 15, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513,
+        1023, 1024, 1025, 2047, 2048,
+    ];
+    for scale in scales {
+        for history in histories {
+            let keys_prefix = keys.try_index(0..history).unwrap();
+            let values_prefix = values_history.try_index(0..history).unwrap();
+            let actual =
+                kernels::decode_attention(&keys_prefix, &values_prefix, &query, scale).unwrap();
+            let expected = attention(&keys_prefix, &values_prefix, &query, scale).unwrap();
+            let actual = values(&actual);
+            let expected = values(&expected);
+            let mismatches = actual
+                .iter()
+                .zip(&expected)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                mismatches,
+                0,
+                "scale {scale} history {history}: {mismatches} bitwise mismatches; first actual/expected {:?}",
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .find(|(a, b)| a.to_bits() != b.to_bits())
+            );
+        }
+    }
+}

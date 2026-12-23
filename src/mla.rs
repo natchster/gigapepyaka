@@ -1,3 +1,6 @@
+mod kernels;
+mod metal;
+
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
@@ -1387,6 +1390,30 @@ fn prefill_attention_with_backend(
     }
 }
 
+fn metal_attention_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("GIGA_MLA_ATTENTION").as_deref(),
+            Ok("0" | "off" | "legacy")
+        )
+    })
+}
+
+fn eligible_for_metal_attention(keys: &Array, values: &Array, query: &Array) -> bool {
+    if !metal_attention_enabled() || keys.ndim() != 3 || values.ndim() != 3 || query.ndim() != 2 {
+        return false;
+    }
+    let history = keys.shape()[0];
+    keys.shape() == [history, 32, 192]
+        && values.shape() == [history, 32, 128]
+        && query.shape() == [32, 192]
+        && (1..=2048).contains(&history)
+        && keys.dtype() == Dtype::Bfloat16
+        && values.dtype() == Dtype::Bfloat16
+        && query.dtype() == Dtype::Bfloat16
+}
+
 fn attention_with_backend(
     keys: &Array,
     values: &Array,
@@ -1395,6 +1422,9 @@ fn attention_with_backend(
     backend: AttentionBackend,
 ) -> Result<Array> {
     match backend {
+        AttentionBackend::Legacy if eligible_for_metal_attention(keys, values, query) => {
+            kernels::decode_attention(keys, values, query, scale)
+        }
         AttentionBackend::Legacy => attention(keys, values, query, scale),
         AttentionBackend::FastSdpa => fast_attention(keys, values, query, scale),
     }
