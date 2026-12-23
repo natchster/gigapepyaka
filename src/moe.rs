@@ -1276,6 +1276,7 @@ impl GroupedExperts {
         let q4_offset_all = self.gate_proj.bits == 4
             && (matches!(tokens, 512 | 1024)
                 || (tokens == 2048 && (!warm_prefill || q4_mpp))
+                || q4_mpp
                 || q4_offset_all_enabled());
         let q6_offset_all = self.gate_proj.bits == 6
             && (q6_offset_all_for_shape(tokens, warm_prefill) || q6_offset_all_enabled());
@@ -1302,7 +1303,7 @@ impl GroupedExperts {
             (ids, token_indices, None)
         };
         let mut shared_offsets = None;
-        if sorted && self.gate_proj.bits == 4 && tokens == 128 {
+        if sorted && self.gate_proj.bits == 4 && tokens == 128 && !q4_mpp {
             let gathered = input.take_axis(&lhs_indices, 0)?;
             let hidden = q4_batch::gate_up(&self.gate_proj, &self.up_proj, &gathered, &ids)?;
             let output = q4_batch::down(&self.down_proj, &hidden, &ids)?.reshape(&[slots, -1])?;

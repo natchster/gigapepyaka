@@ -578,9 +578,8 @@ fn assert_mpp_offset_matches_mlx(linear: &GroupedLinear, ids: &[u32], combos: &[
     }
 }
 
-#[test]
-fn expert_mpp_offset_matches_stock_bitwise() {
-    let linear = grouped_q8_linear(7, 64, 128);
+fn assert_mpp_offset_matrix(bits: u8) {
+    let linear = grouped_affine_linear_with_seed(7, 64, 128, bits as usize, 0);
     let all_combos = [8, 16, 24, 32]
         .into_iter()
         .flat_map(|tile_rows| {
@@ -603,6 +602,11 @@ fn expert_mpp_offset_matches_stock_bitwise() {
     assert_mpp_offset_matches_mlx(&linear, &ids, &[(8, 1, true)]);
     let sparse = vec![3_u32; 33];
     assert_mpp_offset_matches_mlx(&linear, &sparse, &[(8, 4, false), (32, 4, true)]);
+}
+
+#[test]
+fn expert_mpp_offset_matches_stock_bitwise() {
+    assert_mpp_offset_matrix(8);
     let mut ids = (0..1024)
         .map(|row| ((row * 37 + row / 5 + row / 97 * 13) % 65) as u32)
         .collect::<Vec<_>>();
@@ -615,29 +619,7 @@ fn expert_mpp_offset_matches_stock_bitwise() {
 
 #[test]
 fn expert_mpp_q4_offset_matches_stock_bitwise() {
-    let linear = grouped_affine_linear_with_seed(7, 64, 128, 4, 0);
-    let all_combos = [8, 16, 24, 32]
-        .into_iter()
-        .flat_map(|tile_rows| {
-            [1, 2, 4]
-                .into_iter()
-                .map(move |sgs| (tile_rows, sgs, false))
-        })
-        .collect::<Vec<_>>();
-    for rows in [32, 33, 47, 48, 63, 64, 65, 127, 128, 130] {
-        let mut ids = (0..rows)
-            .map(|row| ((row * 37 + row / 3) % 7) as u32)
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        assert_mpp_offset_matches_mlx(&linear, &ids, &all_combos);
-    }
-    let mut ids = (0..65)
-        .map(|row| ((row * 37 + row / 3) % 7) as u32)
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    assert_mpp_offset_matches_mlx(&linear, &ids, &[(8, 1, true)]);
-    let sparse = vec![3_u32; 33];
-    assert_mpp_offset_matches_mlx(&linear, &sparse, &[(8, 4, false), (32, 4, true)]);
+    assert_mpp_offset_matrix(4);
     let linear = grouped_affine_linear_with_seed(65, 96, 192, 4, 0);
     let mut ids = (0..130)
         .map(|row| ((row * 37 + row / 5) % 65) as u32)
