@@ -1310,6 +1310,87 @@ fn prefill_recurrent_decode_matches_legacy_bitwise() {
 }
 
 #[test]
+fn recurrent_prefill_vec2_defaults_on_with_fallback() {
+    assert!(recurrent_prefill_vec2_policy(None));
+    for enabled in ["vec2", "2", "on", "fused"] {
+        assert!(recurrent_prefill_vec2_policy(Some(enabled)));
+    }
+    for disabled in ["scalar", "1", "off", "legacy", ""] {
+        assert!(!recurrent_prefill_vec2_policy(Some(disabled)));
+    }
+}
+
+#[test]
+fn recurrent_prefill_vec2_matches_scalar_bitwise() {
+    let shape = GatedDeltaNetShape::GIGACHAT4;
+    let state_values = diverse_fp32_values(32 * 128 * 128, 0x91a2_b3c4);
+    let state = Array::from_slice(&state_values, &[32, 128, 128]);
+    for tokens in [1_i32, 2] {
+        let q = bf16_array(
+            &diverse_values(tokens as usize * 32 * 128, 0x1234_5678),
+            &[tokens, 32, 128],
+        )
+        .as_dtype(Dtype::Float32)
+        .unwrap();
+        let k = bf16_array(
+            &diverse_values(tokens as usize * 32 * 128, 0x9abc_def1),
+            &[tokens, 32, 128],
+        )
+        .as_dtype(Dtype::Float32)
+        .unwrap();
+        let v = bf16_array(
+            &diverse_values(tokens as usize * 32 * 128, 0x2468_ace0),
+            &[tokens, 32 * 128],
+        );
+        let beta = bf16_array(
+            &values(tokens as usize * 32, 7, 3, 0.125)
+                .into_iter()
+                .map(|value| (value + 1.0) * 0.5)
+                .collect::<Vec<_>>(),
+            &[tokens, 32],
+        );
+        let decay_values = (0..tokens as usize * 32)
+            .map(|index| 0.5 + (index % 29) as f32 / 64.0)
+            .collect::<Vec<_>>();
+        let decay = Array::from_slice(&decay_values, &[tokens, 32]);
+        for two_row_decode in [false, true] {
+            let (expected_state, expected_out) = fused_recurrent_prefill_with_beta_for(
+                &state,
+                &q,
+                &k,
+                &v,
+                &beta,
+                &decay,
+                &shape,
+                two_row_decode,
+                false,
+            )
+            .unwrap();
+            let (actual_state, actual_out) = fused_recurrent_prefill_with_beta_for(
+                &state,
+                &q,
+                &k,
+                &v,
+                &beta,
+                &decay,
+                &shape,
+                two_row_decode,
+                true,
+            )
+            .unwrap();
+            let expected_state_values = expected_state.to_vec_exact::<f32>().unwrap();
+            let actual_state_values = actual_state.to_vec_exact::<f32>().unwrap();
+            let expected_out_values = expected_out.to_vec_exact::<f32>().unwrap();
+            let actual_out_values = actual_out.to_vec_exact::<f32>().unwrap();
+            assert!(expected_state_values.iter().all(|value| value.is_finite()));
+            assert!(expected_out_values.iter().all(|value| value.is_finite()));
+            assert_eq!(actual_state_values, expected_state_values);
+            assert_eq!(actual_out_values, expected_out_values);
+        }
+    }
+}
+
+#[test]
 fn fused_prefill_matches_legacy_outputs_and_nonzero_final_state() {
     let shape = GatedDeltaNetShape::GIGACHAT4;
     let tokens = 3_i32;

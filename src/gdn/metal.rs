@@ -414,6 +414,113 @@ for (int i = 0; i < values_per_lane; ++i) {
 }
 "#;
 
+pub(super) const RECURRENT_PREFILL_VEC2: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Copyright © 2025 Apple Inc. MIT license.
+// Adapted from RECURRENT_PREFILL with two adjacent value dimensions per
+// thread, float2 state accesses, and shared q/k loads; each dimension keeps
+// the exact original accumulation and shuffle-reduction order.
+constexpr int Dk = 128;
+constexpr int Dv = 128;
+constexpr int Hv = 32;
+constexpr int lanes_per_row = 4;
+constexpr int rows_per_simdgroup = 32 / lanes_per_row;
+constexpr int values_per_lane = Dk / lanes_per_row;
+constexpr int partials_per_lane = values_per_lane / 4;
+const int T = q_shape[0];
+const int head = thread_position_in_grid.z;
+const int lane = thread_index_in_simdgroup;
+const int row_in_simdgroup = lane / lanes_per_row;
+const int lane_in_row = lane & (lanes_per_row - 1);
+const int value_pair = thread_position_in_grid.y * rows_per_simdgroup + row_in_simdgroup;
+const int value_dim = value_pair * 2;
+float values0[values_per_lane];
+float values1[values_per_lane];
+for (int i = 0; i < values_per_lane; ++i) {
+    int key_dim = lane_in_row * partials_per_lane + i / 4 + 32 * (i % 4);
+    int index = (head * Dk + key_dim) * Dv + value_dim;
+    float2 pair = *(device const float2*)(state_in + index);
+    values0[i] = pair.x;
+    values1[i] = pair.y;
+}
+for (int token = 0; token < T; ++token) {
+    const float decay_value = decay[token * Hv + head];
+    const float beta_value = float(beta[token * Hv + head]);
+    float partial0[partials_per_lane];
+    float partial1[partials_per_lane];
+    for (int part = 0; part < partials_per_lane; ++part) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            int element = part * 4 + i;
+            int key_dim = lane_in_row * partials_per_lane + part + 32 * i;
+            const float k_value = k[(token * Hv + head) * Dk + key_dim];
+            values0[element] *= decay_value;
+            values1[element] *= decay_value;
+            float product0 = values0[element] * k_value;
+            float product1 = values1[element] * k_value;
+            acc0 += product0;
+            acc1 += product1;
+        }
+        partial0[part] = acc0;
+        partial1[part] = acc1;
+    }
+    float prediction0 =
+        ((partial0[0] + partial0[1]) + (partial0[2] + partial0[3])) +
+        ((partial0[4] + partial0[5]) + (partial0[6] + partial0[7]));
+    float prediction1 =
+        ((partial1[0] + partial1[1]) + (partial1[2] + partial1[3])) +
+        ((partial1[4] + partial1[5]) + (partial1[6] + partial1[7]));
+    prediction0 += simd_shuffle_xor(prediction0, 1);
+    prediction1 += simd_shuffle_xor(prediction1, 1);
+    prediction0 += simd_shuffle_xor(prediction0, 2);
+    prediction1 += simd_shuffle_xor(prediction1, 2);
+    int v_index = (token * Hv + head) * Dv + value_dim;
+    float delta0 = (float(v[v_index]) - prediction0) * beta_value;
+    float delta1 = (float(v[v_index + 1]) - prediction1) * beta_value;
+    for (int part = 0; part < partials_per_lane; ++part) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            int element = part * 4 + i;
+            int key_dim = lane_in_row * partials_per_lane + part + 32 * i;
+            const float k_value = k[(token * Hv + head) * Dk + key_dim];
+            const float q_value = q[(token * Hv + head) * Dk + key_dim];
+            float update0 = k_value * delta0;
+            float update1 = k_value * delta1;
+            values0[element] += update0;
+            values1[element] += update1;
+            float product0 = values0[element] * q_value;
+            float product1 = values1[element] * q_value;
+            acc0 += product0;
+            acc1 += product1;
+        }
+        partial0[part] = acc0;
+        partial1[part] = acc1;
+    }
+    float result0 =
+        ((partial0[0] + partial0[1]) + (partial0[2] + partial0[3])) +
+        ((partial0[4] + partial0[5]) + (partial0[6] + partial0[7]));
+    float result1 =
+        ((partial1[0] + partial1[1]) + (partial1[2] + partial1[3])) +
+        ((partial1[4] + partial1[5]) + (partial1[6] + partial1[7]));
+    result0 += simd_shuffle_xor(result0, 1);
+    result1 += simd_shuffle_xor(result1, 1);
+    result0 += simd_shuffle_xor(result0, 2);
+    result1 += simd_shuffle_xor(result1, 2);
+    if (lane_in_row == 0) {
+        int out_index = (token * Hv + head) * Dv + value_dim;
+        out[out_index] = result0 / metal::sqrt(float(Dk));
+        out[out_index + 1] = result1 / metal::sqrt(float(Dk));
+    }
+}
+for (int i = 0; i < values_per_lane; ++i) {
+    int key_dim = lane_in_row * partials_per_lane + i / 4 + 32 * (i % 4);
+    int index = (head * Dk + key_dim) * Dv + value_dim;
+    *(device float2*)(state_out + index) = float2(values0[i], values1[i]);
+}
+"#;
+
 pub(super) const CHUNKED_RECURRENT_PREFILL_C8: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Copyright © 2024 Apple Inc. MIT license.
