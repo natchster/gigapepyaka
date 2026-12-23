@@ -1015,13 +1015,27 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
             .collect::<Vec<_>>(),
         &[64],
     );
+    let mut sparse_nan_bias = vec![0.0_f32; 192];
+    for index in [0, 3, 7, 50, 191] {
+        sparse_nan_bias[index] = f32::NAN;
+    }
+    let sparse_nan_bias = Array::from_slice(&sparse_nan_bias, &[192]);
+    let all_nan_bias = Array::from_slice(&[f32::NAN; 192], &[192]);
     for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
         for (name, weight, bias) in [
             ("exact ties", zero_weight.clone(), zero_bias.clone()),
             ("near ties", zero_weight.clone(), near_tie_bias.clone()),
             ("saturated", saturated_weight.clone(), zero_bias.clone()),
             ("diverse", diverse_weight.clone(), diverse_bias.clone()),
+            (
+                "sparse NaN bias",
+                diverse_weight.clone(),
+                sparse_nan_bias.clone(),
+            ),
+            ("all NaN bias", diverse_weight.clone(), all_nan_bias.clone()),
         ] {
+            let fp32_bias = bias.as_dtype(Dtype::Float32).unwrap();
+            let fp32_weight = weight.as_dtype(Dtype::Float32).unwrap();
             let router = Router::new(weight, bias).with_epsilon(epsilon);
             for input in [
                 input.clone(),
@@ -1030,6 +1044,13 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
             ] {
                 let expected = router.route_eager(&input).unwrap();
                 let actual = router.route_fused(&input).unwrap();
+                let logits = input
+                    .as_dtype(Dtype::Float32)
+                    .unwrap()
+                    .matmul(fp32_weight.t())
+                    .unwrap();
+                let selected =
+                    super::router::fused_route_select(&logits, &fp32_bias, epsilon).unwrap();
                 assert_eq!(
                     actual.ids.to_vec_cast::<u32>().unwrap(),
                     expected.ids.to_vec_cast::<u32>().unwrap(),
@@ -1037,8 +1058,49 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
                 );
                 assert_same_f32_bits(&actual.scores, &expected.scores);
                 assert_same_f32_bits(&actual.weights, &expected.weights);
+                assert_eq!(
+                    selected.ids.to_vec_cast::<u32>().unwrap(),
+                    expected.ids.to_vec_cast::<u32>().unwrap(),
+                    "fused select ids {name}, {epsilon:?}"
+                );
+                assert_same_f32_bits(&selected.scores, &expected.scores);
+                assert_same_f32_bits(&selected.weights, &expected.weights);
             }
         }
+    }
+}
+
+#[test]
+fn fused_select_matches_eager_bits_for_ten_experts() {
+    let weight = bf16_array(
+        &(0..10 * 4)
+            .map(|index| ((index * 7 + 3) % 19) as f32 * 0.0625 - 0.5625)
+            .collect::<Vec<_>>(),
+        &[10, 4],
+    );
+    let bias = Array::from_slice(
+        &(0..10)
+            .map(|index| (index % 5) as f32 * 0.125 - 0.25)
+            .collect::<Vec<_>>(),
+        &[10],
+    );
+    let input = bf16_array(&[1.0, -0.5, 0.25, 0.75], &[4]);
+    let logits = input
+        .as_dtype(Dtype::Float32)
+        .unwrap()
+        .matmul(weight.as_dtype(Dtype::Float32).unwrap().t())
+        .unwrap();
+    let bias_f32 = bias.as_dtype(Dtype::Float32).unwrap();
+    for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+        let router = Router::new(weight.clone(), bias.clone()).with_epsilon(epsilon);
+        let expected = router.route_eager(&input).unwrap();
+        let actual = super::router::fused_route_select(&logits, &bias_f32, epsilon).unwrap();
+        assert_eq!(
+            actual.ids.to_vec_cast::<u32>().unwrap(),
+            expected.ids.to_vec_cast::<u32>().unwrap()
+        );
+        assert_same_f32_bits(&actual.scores, &expected.scores);
+        assert_same_f32_bits(&actual.weights, &expected.weights);
     }
 }
 
@@ -1050,6 +1112,17 @@ fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
     assert_eq!(router_cast_cache_policy(8, Some("repeat")), (false, false));
     assert_eq!(router_cast_cache_policy(4, Some("cache")), (true, true));
     assert_eq!(router_cast_cache_policy(6, Some("on")), (true, true));
+}
+
+#[test]
+fn router_fused_select_policy_defaults_to_q8_q4_and_honors_override() {
+    assert_eq!(router_fused_select_policy(8, None), true);
+    assert_eq!(router_fused_select_policy(4, None), true);
+    assert_eq!(router_fused_select_policy(6, None), false);
+    assert_eq!(router_fused_select_policy(6, Some("on")), true);
+    assert_eq!(router_fused_select_policy(8, Some("off")), false);
+    assert_eq!(router_fused_select_policy(4, Some("repeat")), false);
+    assert_eq!(router_fused_select_policy(4, Some("unknown")), true);
 }
 
 #[test]

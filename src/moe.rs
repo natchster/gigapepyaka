@@ -1787,11 +1787,25 @@ fn router_cast_cache_policy(bits: u8, forced: Option<&str>) -> (bool, bool) {
     }
 }
 
+fn router_fused_select_policy(bits: u8, forced: Option<&str>) -> bool {
+    match forced {
+        Some("on" | "force") => true,
+        Some("off" | "repeat") => false,
+        _ => bits == 4 || bits == 8,
+    }
+}
+
 fn configure_router_cast_cache(router: &mut Router, bits: u8) {
     let forced = std::env::var("GIGA_MOE_ROUTER_CAST").ok();
     let (weight_cache, decode_cache) = router_cast_cache_policy(bits, forced.as_deref());
     router.set_fp32_cast_cache(weight_cache);
     router.set_decode_cast_cache(decode_cache);
+    let fused_forced = std::env::var("GIGA_MOE_ROUTER_FUSED").ok();
+    let fused_select = router_fused_select_policy(bits, fused_forced.as_deref());
+    router.set_fused_select(fused_select);
+    if fused_select {
+        router::prewarm_fused_route_select();
+    }
 }
 
 impl Moe {

@@ -19,6 +19,89 @@ if (lane < 8) {
 }
 "#;
 
+pub(super) const ROUTE_SELECT: &str = r#"
+#pragma METAL fp math_mode(safe)
+uint lane = thread_index_in_simdgroup;
+constexpr int PER_LANE = (E + 31) / 32;
+float choices[PER_LANE];
+float local_scores[PER_LANE];
+uint remaining = 0;
+for (int j = 0; j < PER_LANE; ++j) {
+    int expert = int(lane) + 32 * j;
+    if (expert < E) {
+        float x = logits[expert];
+        float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+        float score = (x < 0.0f) ? y : 1.0f - y;
+        scores[expert] = score;
+        local_scores[j] = score;
+        choices[j] = score + bias[expert];
+        remaining |= (1u << j);
+    } else {
+        local_scores[j] = 0.0f;
+        choices[j] = 0.0f;
+    }
+}
+float subtotal = 0.0f;
+uint my_id = 0;
+float my_score = 0.0f;
+for (int k = 0; k < 8; ++k) {
+    bool have = false;
+    float best_choice = 0.0f;
+    float best_score = 0.0f;
+    uint best_id = 0;
+    for (int j = 0; j < PER_LANE; ++j) {
+        if ((remaining & (1u << j)) != 0) {
+            uint expert = lane + 32u * j;
+            float c = choices[j];
+            bool an = metal::isnan(c);
+            bool bn = metal::isnan(best_choice);
+            bool better = !have || (an || bn ? (an != bn ? !an : expert < best_id)
+                                             : (c != best_choice ? c > best_choice : expert < best_id));
+            if (better) {
+                have = true;
+                best_choice = c;
+                best_score = local_scores[j];
+                best_id = expert;
+            }
+        }
+    }
+    if (!have) {
+        best_choice = metal::numeric_limits<float>::quiet_NaN();
+        best_id = 0xffffffffu;
+    }
+    for (uint offset = 16; offset > 0; offset >>= 1) {
+        float oc = simd_shuffle_xor(best_choice, offset);
+        float os = simd_shuffle_xor(best_score, offset);
+        uint oi = simd_shuffle_xor(best_id, offset);
+        bool an = metal::isnan(oc);
+        bool bn = metal::isnan(best_choice);
+        bool better = an || bn ? (an != bn ? !an : oi < best_id)
+                               : (oc != best_choice ? oc > best_choice : oi < best_id);
+        if (better) {
+            best_choice = oc;
+            best_score = os;
+            best_id = oi;
+        }
+    }
+    if ((best_id & 31u) == lane) remaining &= ~(1u << (best_id >> 5));
+    if (lane == uint(k)) {
+        my_id = best_id;
+        my_score = best_score;
+    }
+    if (lane == 0u && k < 4) subtotal = best_score + subtotal;
+    if (lane == 1u && k >= 4) subtotal = best_score + subtotal;
+}
+float denominator = simd_broadcast(simd_sum(subtotal), 0);
+if (lane < 8u) {
+    ids[lane] = my_id;
+    if (OFFICIAL) {
+        weights[lane] = (my_score / (denominator + 1e-20f)) * 2.5f;
+    } else {
+        weights[lane] = (my_score * 2.5f) / denominator;
+    }
+}
+"#;
+
 pub(super) const OFFSET_DOWN_BM16: &str = r#"
 // Scheduling and affine tile structure adapted from MLX PR #4572 (MIT).
 // Copyright © 2026 Apple Inc.

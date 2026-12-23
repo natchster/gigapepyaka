@@ -34,6 +34,7 @@ pub struct Router {
     fp32_bias: RefCell<Option<Array>>,
     cache_fp32_weight: bool,
     cache_decode_fp32: bool,
+    fused_select: bool,
 }
 
 impl Router {
@@ -46,6 +47,7 @@ impl Router {
             fp32_bias: RefCell::new(None),
             cache_fp32_weight: true,
             cache_decode_fp32: true,
+            fused_select: false,
         }
     }
 
@@ -59,6 +61,10 @@ impl Router {
         self.cache_decode_fp32 = enabled;
         self.fp32_weight.replace(None);
         self.fp32_bias.replace(None);
+    }
+
+    pub(super) fn set_fused_select(&mut self, enabled: bool) {
+        self.fused_select = enabled;
     }
 
     pub fn with_epsilon(mut self, epsilon: RouterEpsilon) -> Self {
@@ -120,8 +126,12 @@ impl Router {
         let logits = x
             .as_dtype(Dtype::Float32)?
             .matmul(self.fp32_weight(decode_cache)?.t())?;
+        let bias = self.fp32_bias(decode_cache)?;
+        if fused_normalization && self.fused_select {
+            return fused_route_select(&logits, &bias, self.epsilon);
+        }
         let scores = nn::sigmoid(logits)?;
-        let scores_for_choice = scores.add(self.fp32_bias(decode_cache)?)?;
+        let scores_for_choice = scores.add(bias)?;
         let partitioned = ops::argpartition(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32)?;
         let ids = partitioned.try_index(..EXPERTS_PER_TOKEN as i32)?;
         let weights = if fused_normalization {
@@ -306,6 +316,92 @@ pub struct Routing {
     pub ids: Array,
     /// FP32 selected sigmoid scores normalized to a total scale of 2.5.
     pub weights: Array,
+}
+
+pub(super) fn prewarm_fused_route_select() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let logits = Array::from_slice(&[0.0_f32; 192], &[192]);
+        let bias = Array::from_slice(&[0.0_f32; 192], &[192]);
+        if let Ok(routing) = fused_route_select(&logits, &bias, RouterEpsilon::Legacy) {
+            let _ = transforms::eval([&routing.scores, &routing.ids, &routing.weights]);
+        }
+    });
+}
+
+pub(super) fn fused_route_select(
+    logits: &Array,
+    bias: &Array,
+    epsilon: RouterEpsilon,
+) -> Result<Routing> {
+    let shape = logits.shape();
+    if shape.len() != 1
+        || logits.dtype() != Dtype::Float32
+        || bias.shape() != shape
+        || bias.dtype() != Dtype::Float32
+        || shape[0] < EXPERTS_PER_TOKEN as i32
+    {
+        return Err(Exception::custom(
+            "fused routing selection requires matching 1D FP32 logits and bias with at least eight experts",
+        ));
+    }
+    let experts = shape[0];
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_moe_m1_route_select",
+                &["logits", "bias"],
+                &["scores", "ids", "weights"],
+                metal::ROUTE_SELECT,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: each lane covers its strided experts within [0, experts), the single
+            // simdgroup writes each score once, and lanes 0–7 write only the eight outputs.
+            cached.as_ref().unwrap().apply(
+                &[logits, bias],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![experts],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![EXPERTS_PER_TOKEN as i32],
+                        dtype: Dtype::Uint32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![EXPERTS_PER_TOKEN as i32],
+                        dtype: Dtype::Float32,
+                    },
+                ],
+                (32, 1, 1),
+                (32, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("E".into(), TemplateArg::Int(experts)),
+                        (
+                            "OFFICIAL".into(),
+                            TemplateArg::Bool(epsilon == RouterEpsilon::Official),
+                        ),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(Routing {
+            scores: outputs.remove(0),
+            ids: outputs.remove(0),
+            weights: outputs.remove(0),
+        })
+    })
 }
 
 pub(super) fn fused_route_weights(
