@@ -519,12 +519,12 @@ fn assert_offset_down_matches_mlx(linear: &GroupedLinear, ids: &[u32]) {
     let x = bf16_array(&values, &[rows, 1, inputs]);
     let ids = Array::from_slice(ids, &[rows]);
     let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
+    let offsets = expert_offsets(&ids, linear.weight.shape()[0]).unwrap();
     for tile_rows in [8, 16, 24, 32] {
         let actual = linear
             .gather_offset_down_with_tile_rows(&x, &ids, tile_rows, None)
             .unwrap();
         assert_same_bf16(&actual, &expected);
-        let offsets = expert_offsets(&ids, linear.weight.shape()[0]).unwrap();
         let shared = linear
             .gather_offset_down_with_tile_rows(&x, &ids, tile_rows, Some(&offsets))
             .unwrap();
@@ -569,10 +569,14 @@ fn assert_mpp_offset_matches_mlx(linear: &GroupedLinear, ids: &[u32], combos: &[
     let x = bf16_array(&values, &[rows, 1, inputs]);
     let ids = Array::from_slice(ids, &[rows]);
     let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
-    let offsets = expert_offsets(&ids, linear.weight.shape()[0]).unwrap();
+    let offsets = combos
+        .iter()
+        .any(|&(_, _, shared)| shared)
+        .then(|| expert_offsets(&ids, linear.weight.shape()[0]).unwrap());
     for &(tile_rows, sgs, shared) in combos {
+        let shared_offsets = if shared { offsets.as_ref() } else { None };
         let actual = linear
-            .gather_mpp_offset(&x, &ids, tile_rows, sgs, shared.then_some(&offsets))
+            .gather_mpp_offset(&x, &ids, tile_rows, sgs, shared_offsets)
             .unwrap();
         assert_same_bf16(&actual, &expected);
     }
@@ -1273,7 +1277,7 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
             "tokens={tokens}"
         );
         assert_eq!(
-            prefer_stock_rhs(tokens, false),
+            prefer_stock_rhs(8, tokens, false),
             tokens == 512,
             "tokens={tokens}"
         );
@@ -1295,7 +1299,7 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
             "tokens={tokens}"
         );
         assert_eq!(
-            prefer_stock_rhs(tokens, false),
+            prefer_stock_rhs(8, tokens, false),
             matches!(tokens, 512 | 1024),
             "tokens={tokens}"
         );
@@ -1340,10 +1344,12 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(stock_offset_all_enabled(2048, true));
     assert!(!gather_rhs_enabled(2048, false));
     assert!(gather_rhs_enabled(2048, true));
-    assert!(!prefer_stock_rhs(2048, false));
-    assert!(prefer_stock_rhs(2048, true));
-    assert!(!prefer_stock_rhs(128, false));
-    assert!(prefer_stock_rhs(128, true));
+    assert!(!prefer_stock_rhs(8, 2048, false));
+    assert!(prefer_stock_rhs(8, 2048, true));
+    assert!(!prefer_stock_rhs(8, 128, false));
+    assert!(prefer_stock_rhs(8, 128, true));
+    assert!(prefer_stock_rhs(4, 128, false));
+    assert!(prefer_stock_rhs(4, 128, true));
     assert!(!stock_offset_all_enabled(128, false));
     assert!(stock_offset_all_enabled(128, true));
     assert_eq!(mpp_q8_sgs(128), 2);
@@ -1358,18 +1364,13 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(mpp_q8_policy(Some(true), 2048, true));
     assert!(mpp_q8_policy(Some(true), 512, false));
     assert!(!mpp_q8_policy(Some(false), 1024, true));
-    assert!(mpp_q4_policy(None, 512, true));
-    assert!(mpp_q4_policy(None, 512, false));
-    assert!(mpp_q4_policy(None, 1024, true));
-    assert!(mpp_q4_policy(None, 1024, false));
-    assert!(mpp_q4_policy(None, 2048, false));
-    assert!(mpp_q4_policy(None, 2048, true));
-    assert!(mpp_q4_policy(None, 128, true));
-    assert!(mpp_q4_policy(None, 128, false));
-    assert!(!mpp_q4_policy(Some(false), 512, true));
-    assert!(!mpp_q4_policy(Some(false), 128, true));
-    assert!(!mpp_q4_policy(Some(false), 128, false));
-    assert!(mpp_q4_policy(Some(true), 2048, true));
+    assert!(mpp_q4_policy(None, 512));
+    assert!(mpp_q4_policy(None, 1024));
+    assert!(mpp_q4_policy(None, 2048));
+    assert!(mpp_q4_policy(None, 128));
+    assert!(!mpp_q4_policy(Some(false), 512));
+    assert!(!mpp_q4_policy(Some(false), 128));
+    assert!(mpp_q4_policy(Some(true), 2048));
 }
 
 #[test]

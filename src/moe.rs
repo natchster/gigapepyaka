@@ -971,12 +971,12 @@ fn gather_rhs_enabled(tokens: i32, warm_prefill: bool) -> bool {
     forced.unwrap_or(matches!(tokens, 128 | 512 | 1024) || (warm_prefill && tokens == 2048))
 }
 
-fn prefer_stock_rhs(tokens: i32, warm_prefill: bool) -> bool {
+fn prefer_stock_rhs(bits: u8, tokens: i32, warm_prefill: bool) -> bool {
     matches!(tokens, 512 | 1024)
         || (warm_prefill && tokens == 2048)
-        || (warm_prefill
-            && tokens == 128
-            && (mpp_q8_enabled(tokens, warm_prefill) || mpp_q4_enabled(tokens, warm_prefill)))
+        || (tokens == 128
+            && ((bits == 8 && warm_prefill && mpp_q8_enabled(tokens, warm_prefill))
+                || (bits == 4 && mpp_q4_enabled(tokens))))
 }
 
 fn large_tiled_eligible(rows: i32, experts: i32) -> bool {
@@ -1026,32 +1026,37 @@ fn stock_offset_tile_rows(bits: u8, tokens: i32, warm_prefill: bool) -> i32 {
     )
 }
 
+fn forced_env_flag(name: &str) -> Option<bool> {
+    match std::env::var(name).as_deref() {
+        Ok("1" | "on" | "all" | "true") => Some(true),
+        Ok("0" | "off" | "false" | "stock") => Some(false),
+        _ => None,
+    }
+}
+
 fn mpp_q8_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool {
     forced.unwrap_or(warm_prefill && matches!(tokens, 128 | 512 | 1024))
 }
 
-fn mpp_q4_policy(forced: Option<bool>, tokens: i32, _warm_prefill: bool) -> bool {
+fn mpp_q4_policy(forced: Option<bool>, tokens: i32) -> bool {
     forced.unwrap_or(matches!(tokens, 128 | 512 | 1024 | 2048))
 }
 
-fn mpp_q4_enabled(tokens: i32, warm_prefill: bool) -> bool {
+fn mpp_q4_enabled(tokens: i32) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q4_MPP").as_deref() {
-        Ok("1" | "on" | "all" | "true") => Some(true),
-        Ok("0" | "off" | "false" | "stock") => Some(false),
-        _ => None,
-    });
-    mpp_q4_policy(forced, tokens, warm_prefill)
+    mpp_q4_policy(
+        *FORCED.get_or_init(|| forced_env_flag("GIGA_MOE_Q4_MPP")),
+        tokens,
+    )
 }
 
 fn mpp_q8_enabled(tokens: i32, warm_prefill: bool) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP").as_deref() {
-        Ok("1" | "on" | "all" | "true") => Some(true),
-        Ok("0" | "off" | "false" | "stock") => Some(false),
-        _ => None,
-    });
-    mpp_q8_policy(forced, tokens, warm_prefill)
+    mpp_q8_policy(
+        *FORCED.get_or_init(|| forced_env_flag("GIGA_MOE_Q8_MPP")),
+        tokens,
+        warm_prefill,
+    )
 }
 
 fn mpp_q8_sgs(tokens: i32) -> i32 {
@@ -1274,7 +1279,7 @@ impl GroupedExperts {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
-        let q4_mpp = self.gate_proj.bits == 4 && mpp_q4_enabled(tokens, warm_prefill);
+        let q4_mpp = self.gate_proj.bits == 4 && mpp_q4_enabled(tokens);
         let q4_offset_all = self.gate_proj.bits == 4
             && (matches!(tokens, 512 | 1024)
                 || (tokens == 2048 && (!warm_prefill || q4_mpp))
@@ -1286,8 +1291,7 @@ impl GroupedExperts {
         let q6_warm_rhs = self.gate_proj.bits == 6 && tokens == 128 && warm_prefill;
         let stock_rhs = sorted
             && gather_rhs
-            && (prefer_stock_rhs(tokens, warm_prefill)
-                || (self.gate_proj.bits == 4 && tokens == 128 && q4_mpp)
+            && (prefer_stock_rhs(self.gate_proj.bits, tokens, warm_prefill)
                 || q6_cold_rhs
                 || q6_warm_rhs
                 || (tokens == 2048 && (q4_offset_all || q6_offset_all)));
