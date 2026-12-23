@@ -302,14 +302,14 @@ impl GroupedLinear {
         let experts = self.weight.shape()[0];
         let outputs = self.weight.shape()[1];
         let inputs = x.shape().last().copied().unwrap_or(0);
-        if self.bits != 8
+        if !matches!(self.bits, 4 | 8)
             || x.ndim() != 3
             || x.shape()[0] != rows
             || x.shape()[1] != 1
             || x.dtype() != Dtype::Bfloat16
             || ids.ndim() != 1
             || ids.dtype() != Dtype::Uint32
-            || self.weight.shape() != [experts, outputs, inputs * 8 / 32]
+            || self.weight.shape() != [experts, outputs, inputs * i32::from(self.bits) / 32]
             || self.scales.shape() != [experts, outputs, inputs / 64]
             || self.biases.shape() != self.scales.shape()
             || self.scales.dtype() != Dtype::Bfloat16
@@ -319,7 +319,7 @@ impl GroupedLinear {
             || outputs % 32 != 0
         {
             return Err(Exception::custom(
-                "expert-offset MPP down requires sorted BF16 rows and aligned affine Q8 shapes",
+                "expert-offset MPP down requires sorted BF16 rows and aligned affine Q4/Q8 shapes",
             ));
         }
         let offsets = match shared_offsets {
@@ -327,22 +327,38 @@ impl GroupedLinear {
             None => expert_offsets(ids, experts)?,
         };
         thread_local! {
-            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+            static KERNEL: RefCell<Option<(u8, MetalKernel)>> = const { RefCell::new(None) };
         }
         KERNEL.with(|cached| {
             let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
-                    "giga_moe_mpp_q8",
-                    &["x", "w", "scales", "biases", "offsets"],
-                    &["out"],
-                    metal::MPP_Q8_OFFSET,
-                    MetalKernelOptions {
-                        header: metal::MPP_Q8_HEADER.to_string(),
-                        ensure_row_contiguous: true,
-                        ..Default::default()
-                    },
-                )?);
+            if cached.as_ref().map(|(bits, _)| *bits) != Some(self.bits) {
+                let (name, header, source) = if self.bits == 4 {
+                    (
+                        "giga_moe_mpp_q4",
+                        metal::MPP_Q4_HEADER,
+                        metal::MPP_Q4_OFFSET,
+                    )
+                } else {
+                    (
+                        "giga_moe_mpp_q8",
+                        metal::MPP_Q8_HEADER,
+                        metal::MPP_Q8_OFFSET,
+                    )
+                };
+                *cached = Some((
+                    self.bits,
+                    MetalKernel::new(
+                        name,
+                        &["x", "w", "scales", "biases", "offsets"],
+                        &["out"],
+                        source,
+                        MetalKernelOptions {
+                            header: header.to_string(),
+                            ensure_row_contiguous: true,
+                            ..Default::default()
+                        },
+                    )?,
+                ));
             }
             let tiles = std::cmp::min(rows, (rows + tile_rows - 1) / tile_rows + experts - 1);
             let column_groups = ((outputs / 32) + sgs - 1) / sgs;
@@ -350,7 +366,7 @@ impl GroupedLinear {
                 // SAFETY: scheduled tiles cover every sorted row exactly once; each simdgroup
                 // stages weights for its own 32-column tile and clamps its input window inside
                 // the gathered activation rows, discarding partial-tile rows past the expert.
-                cached.as_ref().unwrap().apply(
+                cached.as_ref().unwrap().1.apply(
                     &[x, &self.weight, &self.scales, &self.biases, &offsets],
                     &[MetalKernelOutput {
                         shape: vec![rows, 1, outputs],
@@ -1012,6 +1028,20 @@ fn mpp_q8_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool 
     forced.unwrap_or(warm_prefill && matches!(tokens, 128 | 512 | 1024))
 }
 
+fn mpp_q4_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool {
+    forced.unwrap_or(matches!(tokens, 512 | 1024) || (!warm_prefill && tokens == 2048))
+}
+
+fn mpp_q4_enabled(tokens: i32, warm_prefill: bool) -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q4_MPP").as_deref() {
+        Ok("1" | "on" | "all" | "true") => Some(true),
+        Ok("0" | "off" | "false" | "stock") => Some(false),
+        _ => None,
+    });
+    mpp_q4_policy(forced, tokens, warm_prefill)
+}
+
 fn mpp_q8_enabled(tokens: i32, warm_prefill: bool) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP").as_deref() {
@@ -1317,7 +1347,9 @@ impl GroupedExperts {
                         self.gate_proj.weight.shape()[0],
                     )?;
                     let mpp_rows = mpp_q8_tile_rows();
-                    if q8 && mpp_q8_enabled(tokens, warm_prefill) && slots >= mpp_rows {
+                    let use_mpp = (q8 && mpp_q8_enabled(tokens, warm_prefill))
+                        || (self.gate_proj.bits == 4 && mpp_q4_enabled(tokens, warm_prefill));
+                    if use_mpp && slots >= mpp_rows {
                         (
                             self.gate_proj.gather_mpp_offset_with_tile_rows(
                                 &gathered,
@@ -1383,7 +1415,9 @@ impl GroupedExperts {
                 shared_expert_offsets(&mut shared_offsets, &ids, self.gate_proj.weight.shape()[0])?;
             let tile_rows = stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
             let mpp_rows = mpp_q8_tile_rows();
-            if q8 && mpp_q8_enabled(tokens, warm_prefill) && slots >= mpp_rows {
+            let use_mpp = (q8 && mpp_q8_enabled(tokens, warm_prefill))
+                || (self.gate_proj.bits == 4 && mpp_q4_enabled(tokens, warm_prefill));
+            if use_mpp && slots >= mpp_rows {
                 self.down_proj.gather_mpp_offset_with_tile_rows(
                     &hidden,
                     &ids,

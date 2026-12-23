@@ -562,7 +562,7 @@ fn assert_offset_pair_q6_matches_mlx(
 
 fn assert_mpp_offset_matches_mlx(linear: &GroupedLinear, ids: &[u32], combos: &[(i32, i32, bool)]) {
     let rows = ids.len() as i32;
-    let inputs = linear.weight.shape()[2] * 32 / 8;
+    let inputs = linear.weight.shape()[2] * 32 / i32::from(linear.bits);
     let values = (0..rows as usize * inputs as usize)
         .map(|index| ((index * 11 + index / inputs as usize * 23) % 29) as f32 * 0.0625 - 0.875)
         .collect::<Vec<_>>();
@@ -611,6 +611,39 @@ fn expert_mpp_offset_matches_stock_bitwise() {
         let linear = grouped_affine_linear_with_seed(65, rows, inputs, 8, 0);
         assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)]);
     }
+}
+
+#[test]
+fn expert_mpp_q4_offset_matches_stock_bitwise() {
+    let linear = grouped_affine_linear_with_seed(7, 64, 128, 4, 0);
+    let all_combos = [8, 16, 24, 32]
+        .into_iter()
+        .flat_map(|tile_rows| {
+            [1, 2, 4]
+                .into_iter()
+                .map(move |sgs| (tile_rows, sgs, false))
+        })
+        .collect::<Vec<_>>();
+    for rows in [32, 33, 47, 48, 63, 64, 65, 127, 128, 130] {
+        let mut ids = (0..rows)
+            .map(|row| ((row * 37 + row / 3) % 7) as u32)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_mpp_offset_matches_mlx(&linear, &ids, &all_combos);
+    }
+    let mut ids = (0..65)
+        .map(|row| ((row * 37 + row / 3) % 7) as u32)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_mpp_offset_matches_mlx(&linear, &ids, &[(8, 1, true)]);
+    let sparse = vec![3_u32; 33];
+    assert_mpp_offset_matches_mlx(&linear, &sparse, &[(8, 4, false), (32, 4, true)]);
+    let linear = grouped_affine_linear_with_seed(65, 96, 192, 4, 0);
+    let mut ids = (0..130)
+        .map(|row| ((row * 37 + row / 5) % 65) as u32)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)]);
 }
 
 #[test]
@@ -1343,6 +1376,16 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(mpp_q8_policy(Some(true), 2048, true));
     assert!(mpp_q8_policy(Some(true), 512, false));
     assert!(!mpp_q8_policy(Some(false), 1024, true));
+    assert!(mpp_q4_policy(None, 512, true));
+    assert!(mpp_q4_policy(None, 512, false));
+    assert!(mpp_q4_policy(None, 1024, true));
+    assert!(mpp_q4_policy(None, 1024, false));
+    assert!(mpp_q4_policy(None, 2048, false));
+    assert!(!mpp_q4_policy(None, 2048, true));
+    assert!(!mpp_q4_policy(None, 128, true));
+    assert!(!mpp_q4_policy(None, 128, false));
+    assert!(!mpp_q4_policy(Some(false), 512, true));
+    assert!(mpp_q4_policy(Some(true), 2048, true));
 }
 
 #[test]
