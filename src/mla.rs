@@ -202,6 +202,20 @@ fn batched_dsa_topk_enabled() -> bool {
     })
 }
 
+fn history_capacity_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("late" | "off" | "0" | "false" | "legacy" | "2048")
+    )
+}
+
+fn early_history_capacity_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        history_capacity_policy(std::env::var("GIGA_MLA_HISTORY_CAPACITY").ok().as_deref())
+    })
+}
+
 /// Per-layer, per-sequence history with logical lengths independent of capacity.
 
 #[derive(Debug, Clone)]
@@ -252,10 +266,19 @@ impl MlaState {
         let previous_len = self.len();
         let appended = keys.shape()[0];
         let new_len = previous_len + appended;
-        if !self.capacity_enabled && new_len >= HISTORY_CAPACITY_THRESHOLD {
+        if !self.capacity_enabled
+            && (early_history_capacity_enabled() || new_len >= HISTORY_CAPACITY_THRESHOLD)
+        {
             self.capacity_enabled = true;
             let capacity = (new_len + HISTORY_CAPACITY_STEP - 1) / HISTORY_CAPACITY_STEP
                 * HISTORY_CAPACITY_STEP;
+            if previous_len == 0 {
+                self.keys = pad_history(&keys, capacity)?;
+                self.values = pad_history(&values, capacity)?;
+                self.index_keys = pad_history(&index_keys, capacity)?;
+                self.history_len = new_len;
+                return Ok(());
+            }
             self.keys = pad_history(&self.keys, capacity)?;
             self.values = pad_history(&self.values, capacity)?;
             self.index_keys = pad_history(&self.index_keys, capacity)?;
@@ -398,7 +421,7 @@ impl MlaState {
 fn pad_history(array: &Array, capacity: i32) -> Result<Array> {
     let missing = capacity - array.shape()[0];
     if missing == 0 {
-        return Ok(array.clone());
+        return array.contiguous();
     }
     let mut shape = array.shape().to_vec();
     shape[0] = missing;

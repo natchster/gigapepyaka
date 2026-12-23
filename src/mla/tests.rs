@@ -889,9 +889,10 @@ fn nonzero_token_decodes_match_cpu_reference_through_sparse_transition() {
             .unwrap();
 
         assert_close(&values(&actual), &expected, 0.0625);
-        assert_close(&values(&state.keys), &reference.keys, 0.03125);
-        assert_close(&values(&state.values), &reference.values, 0.0);
-        assert_close(&values(&state.index_keys), &reference.index_keys, 0.03125);
+        let (keys, values_array, index_keys) = state.history().unwrap();
+        assert_close(&values(&keys), &reference.keys, 0.03125);
+        assert_close(&values(&values_array), &reference.values, 0.0);
+        assert_close(&values(&index_keys), &reference.index_keys, 0.03125);
         match (&reference.selected, &state.last_selected_indices) {
             (None, None) => {}
             (Some(expected), Some(actual)) => {
@@ -958,6 +959,89 @@ fn dsa_selection_preserves_argpartition_top_k_semantics() {
 }
 
 #[test]
+fn history_capacity_policy_defaults_early_with_late_fallback() {
+    assert!(history_capacity_policy(None));
+    for value in ["early", "on", "1", "true"] {
+        assert!(history_capacity_policy(Some(value)), "value={value}");
+    }
+    for value in ["late", "off", "0", "false", "legacy", "2048"] {
+        assert!(!history_capacity_policy(Some(value)), "value={value}");
+    }
+}
+
+#[test]
+fn early_capacity_first_append_materializes_noncontiguous_values() {
+    let config = mini_config();
+    let mut state = MlaState::new(&config).unwrap();
+    let rows = HISTORY_CAPACITY_STEP as usize;
+    let values_base = bf16_array(
+        &(0..rows * 2 * 4)
+            .map(|index| (index % 23) as f32 * 0.125 - 1.0)
+            .collect::<Vec<_>>(),
+        &[rows as i32, 2, 4],
+    );
+    let values = values_base.try_index((.., .., 1..3)).unwrap();
+    assert!(values.try_as_slice::<bf16>().is_err());
+    let expected_values = values.contiguous().unwrap();
+    let keys = bf16_array(
+        &(0..rows * 2 * 6)
+            .map(|index| (index % 17) as f32 * 0.25 - 0.5)
+            .collect::<Vec<_>>(),
+        &[rows as i32, 2, 6],
+    );
+    let indices = bf16_array(
+        &(0..rows * 6)
+            .map(|index| (index % 13) as f32 * 0.5 - 0.25)
+            .collect::<Vec<_>>(),
+        &[rows as i32, 6],
+    );
+    state
+        .append_history(keys.clone(), values, indices.clone())
+        .unwrap();
+    assert_eq!(state.len(), rows as i32);
+    assert_eq!(state.keys.shape(), [rows as i32, 2, 6]);
+    assert_eq!(state.values.shape(), [rows as i32, 2, 2]);
+    assert_eq!(state.index_keys.shape(), [rows as i32, 6]);
+    assert_eq!(
+        state.keys.to_vec_exact::<bf16>().unwrap(),
+        keys.to_vec_exact::<bf16>().unwrap()
+    );
+    assert_eq!(
+        state.values.to_vec_exact::<bf16>().unwrap(),
+        expected_values.to_vec_exact::<bf16>().unwrap()
+    );
+    assert_eq!(
+        state.index_keys.to_vec_exact::<bf16>().unwrap(),
+        indices.to_vec_exact::<bf16>().unwrap()
+    );
+
+    let next_keys = bf16_array(&[1.0; 12], &[1, 2, 6]);
+    let next_values = bf16_array(&[2.0, 3.0, 4.0, 5.0], &[1, 2, 2]);
+    let next_indices = bf16_array(&[6.0; 6], &[1, 6]);
+    state
+        .append_history(next_keys, next_values.clone(), next_indices)
+        .unwrap();
+    assert_eq!(state.keys.shape(), [512, 2, 6]);
+    let (_, history_values, _) = state.history().unwrap();
+    assert_eq!(
+        history_values
+            .try_index((rows as i32 - 1)..)
+            .unwrap()
+            .to_vec_exact::<bf16>()
+            .unwrap(),
+        [
+            expected_values
+                .try_index(rows as i32 - 1)
+                .unwrap()
+                .to_vec_exact::<bf16>()
+                .unwrap(),
+            next_values.to_vec_exact::<bf16>().unwrap()
+        ]
+        .concat()
+    );
+}
+
+#[test]
 fn capacity_history_matches_concatenation_and_isolates_clones() {
     let config = mini_config();
     let mut state = MlaState::new(&config).unwrap();
@@ -991,9 +1075,12 @@ fn capacity_history_matches_concatenation_and_isolates_clones() {
         expected_values = ops::concatenate(&[&expected_values, &values], 0).unwrap();
         expected_indices = ops::concatenate(&[&expected_indices, &indices], 0).unwrap();
         state.append_history(keys, values, indices).unwrap();
-        if [255, 256, 2047, 2048, 2049, 2050].contains(&(position + 1)) {
+        if [1, 2, 255, 256, 257, 2047, 2048, 2049, 2050].contains(&(position + 1)) {
             assert_eq!(state.len(), position + 1);
             let (actual_keys, actual_values, actual_indices) = state.history().unwrap();
+            assert_eq!(actual_keys.shape(), [position + 1, 2, 6]);
+            assert_eq!(actual_values.shape(), [position + 1, 2, 2]);
+            assert_eq!(actual_indices.shape(), [position + 1, 6]);
             assert_eq!(
                 actual_keys.to_vec_exact::<bf16>().unwrap(),
                 expected_keys.to_vec_exact::<bf16>().unwrap()
@@ -1006,18 +1093,16 @@ fn capacity_history_matches_concatenation_and_isolates_clones() {
                 actual_indices.to_vec_exact::<bf16>().unwrap(),
                 expected_indices.to_vec_exact::<bf16>().unwrap()
             );
-            if position + 1 >= 2048 {
-                assert_eq!(state.keys.shape()[0] % 256, 0);
-                if state.keys.shape()[0] > position + 1 {
-                    let spare = state.keys.try_index((position + 1)..).unwrap();
-                    assert!(
-                        spare
-                            .to_vec_exact::<bf16>()
-                            .unwrap()
-                            .iter()
-                            .all(|&value| value == bf16::ZERO)
-                    );
-                }
+            assert_eq!(state.keys.shape()[0] % 256, 0);
+            if state.keys.shape()[0] > position + 1 {
+                let spare = state.keys.try_index((position + 1)..).unwrap();
+                assert!(
+                    spare
+                        .to_vec_exact::<bf16>()
+                        .unwrap()
+                        .iter()
+                        .all(|&value| value == bf16::ZERO)
+                );
             }
         }
     }
@@ -1152,9 +1237,13 @@ fn token_decode_grows_all_histories_and_switches_after_dense_limit() {
         assert_eq!(output.dtype(), Dtype::Bfloat16);
         assert_eq!(state.len(), step);
         assert_eq!(state.next_position(), step);
-        assert_eq!(state.keys.shape(), [step, 2, 6]);
-        assert_eq!(state.values.shape(), [step, 2, 2]);
-        assert_eq!(state.index_keys.shape(), [step, 6]);
+        assert_eq!(state.keys.shape(), [256, 2, 6]);
+        assert_eq!(state.values.shape(), [256, 2, 2]);
+        assert_eq!(state.index_keys.shape(), [256, 6]);
+        let (keys, values, index_keys) = state.history().unwrap();
+        assert_eq!(keys.shape(), [step, 2, 6]);
+        assert_eq!(values.shape(), [step, 2, 2]);
+        assert_eq!(index_keys.shape(), [step, 6]);
         if step <= 2 {
             assert_eq!(state.last_attention_mode, Some(AttentionMode::Dense));
             assert!(state.last_selected_indices.is_none());
