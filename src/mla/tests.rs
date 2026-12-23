@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use half::bf16;
 
 use super::*;
-use crate::test_support::{bf16_array, round_bf16};
+use crate::test_support::{bf16_array, dense as dense_bf16, round_bf16};
 
 fn pattern(length: usize, stride: usize, offset: usize) -> Vec<f32> {
     (0..length)
@@ -14,9 +14,7 @@ fn pattern(length: usize, stride: usize, offset: usize) -> Vec<f32> {
 
 fn dense(values: Vec<f32>, rows: i32, columns: i32) -> Linear {
     assert_eq!(values.len(), (rows * columns) as usize);
-    Linear::Dense {
-        weight: bf16_array(&values, &[rows, columns]),
-    }
+    dense_bf16(&values, &[rows, columns])
 }
 
 fn patterned_dense(rows: i32, columns: i32, offset: usize) -> Linear {

@@ -21,9 +21,10 @@ pub(crate) mod test_support {
     use std::path::PathBuf;
 
     use half::bf16;
-    use mlx_rs::Array;
+    use mlx_rs::{Array, Dtype};
 
     use crate::engine::GigaChat4;
+    use crate::ops::Linear;
 
     pub static REAL_MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -53,6 +54,29 @@ pub(crate) mod test_support {
             .map(bf16::from_f32)
             .collect::<Vec<_>>();
         Array::from_slice(&values, shape)
+    }
+
+    pub(crate) fn dense(weights: &[f32], shape: &[i32]) -> Linear {
+        Linear::Dense {
+            weight: bf16_array(weights, shape),
+        }
+    }
+
+    pub(crate) fn assert_bf16_close(actual: &Array, expected: &[f32], max_ulps: i32) {
+        assert_eq!(actual.dtype(), Dtype::Bfloat16);
+        let actual = actual.to_vec_cast::<f32>().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            if actual == 0.0 && expected == 0.0 {
+                continue;
+            }
+            let actual = bf16::from_f32(actual).to_bits();
+            let expected = bf16::from_f32(expected).to_bits();
+            assert!(
+                (i32::from(actual) - i32::from(expected)).abs() <= max_ulps,
+                "element {index}: got {actual:#06x}, expected {expected:#06x}"
+            );
+        }
     }
 
     pub(crate) const REAL_PROMPT: [u32; 19] = [

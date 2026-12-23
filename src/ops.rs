@@ -808,25 +808,7 @@ mod tests {
     use half::bf16;
 
     use super::*;
-
-    fn round_bf16(value: f32) -> f32 {
-        bf16::from_f32(value).to_f32()
-    }
-
-    fn bf16_array(values: &[f32], shape: &[i32]) -> Array {
-        let values = values
-            .iter()
-            .copied()
-            .map(bf16::from_f32)
-            .collect::<Vec<_>>();
-        Array::from_slice(&values, shape)
-    }
-
-    fn dense(weights: &[f32], shape: &[i32]) -> Linear {
-        Linear::Dense {
-            weight: bf16_array(weights, shape),
-        }
-    }
+    use crate::test_support::{assert_bf16_close, bf16_array, dense, round_bf16};
 
     fn reference_linear(x: &[f32], weights: &[f32], rows: usize, inputs: usize) -> Vec<f32> {
         weights
@@ -844,23 +826,6 @@ mod tests {
 
     fn reference_silu(value: f32) -> f32 {
         round_bf16(value / (1.0 + (-value).exp()))
-    }
-
-    fn assert_bf16_close(actual: &Array, expected: &[f32], max_ulps: i32) {
-        assert_eq!(actual.dtype(), Dtype::Bfloat16);
-        let actual = actual.to_vec_cast::<f32>().unwrap();
-        assert_eq!(actual.len(), expected.len());
-        for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-            if actual == 0.0 && expected == 0.0 {
-                continue;
-            }
-            let actual = bf16::from_f32(actual).to_bits();
-            let expected = bf16::from_f32(expected).to_bits();
-            assert!(
-                (i32::from(actual) - i32::from(expected)).abs() <= max_ulps,
-                "element {index}: got {actual:#06x}, expected {expected:#06x}"
-            );
-        }
     }
 
     #[test]

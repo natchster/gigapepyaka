@@ -4,13 +4,7 @@ use half::bf16;
 
 use super::*;
 use crate::ops::Linear;
-use crate::test_support::{bf16_array, round_bf16};
-
-fn dense(weights: &[f32], shape: &[i32]) -> Linear {
-    Linear::Dense {
-        weight: bf16_array(weights, shape),
-    }
-}
+use crate::test_support::{assert_bf16_close, bf16_array, dense, round_bf16};
 
 fn pack_q8(values: &[u8]) -> Vec<u32> {
     values
@@ -396,20 +390,6 @@ fn assert_f32_close(actual: &Array, expected: &[f32], tolerance: f32) {
     for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
         assert!(
             (actual - expected).abs() <= tolerance,
-            "element {index}: got {actual}, expected {expected}"
-        );
-    }
-}
-
-fn assert_bf16_close(actual: &Array, expected: &[f32], max_ulps: i32) {
-    assert_eq!(actual.dtype(), Dtype::Bfloat16);
-    let actual = actual.to_vec_cast::<f32>().unwrap();
-    assert_eq!(actual.len(), expected.len());
-    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-        let actual_bits = i32::from(bf16::from_f32(actual).to_bits());
-        let expected_bits = i32::from(bf16::from_f32(expected).to_bits());
-        assert!(
-            (actual_bits - expected_bits).abs() <= max_ulps,
             "element {index}: got {actual}, expected {expected}"
         );
     }

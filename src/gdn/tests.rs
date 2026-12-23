@@ -1,13 +1,7 @@
 use half::bf16;
 
 use super::*;
-use crate::test_support::{bf16_array, round_bf16};
-
-fn dense(weights: &[f32], shape: &[i32]) -> Linear {
-    Linear::Dense {
-        weight: bf16_array(weights, shape),
-    }
-}
+use crate::test_support::{bf16_array, dense, round_bf16};
 
 fn diverse_values(len: usize, mut state: u64) -> Vec<f32> {
     (0..len)
