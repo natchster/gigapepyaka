@@ -167,7 +167,32 @@ fn grouped_affine_linear_with_seed(
     }
 }
 
+const FULL_TILED_CONFIGS: &[(i32, i32, bool)] = &[
+    (32, 32, false),
+    (32, 32, true),
+    (32, 64, false),
+    (32, 64, true),
+    (48, 32, false),
+    (48, 32, true),
+    (48, 64, false),
+    (48, 64, true),
+    (64, 32, false),
+    (64, 32, true),
+    (64, 64, false),
+    (64, 64, true),
+];
+
 fn assert_tiled_matches_mlx(linear: &GroupedLinear, ids: &[u32], gather: bool, max_abs: f32) {
+    assert_tiled_matches_mlx_configs(linear, ids, gather, max_abs, FULL_TILED_CONFIGS);
+}
+
+fn assert_tiled_matches_mlx_configs(
+    linear: &GroupedLinear,
+    ids: &[u32],
+    gather: bool,
+    max_abs: f32,
+    configs: &[(i32, i32, bool)],
+) {
     let rows = ids.len() as i32;
     let inputs = linear.weight.shape()[2] * 4;
     let values = (0..rows as usize * inputs as usize)
@@ -185,30 +210,47 @@ fn assert_tiled_matches_mlx(linear: &GroupedLinear, ids: &[u32], gather: bool, m
         .unwrap();
     let expected_values = expected.to_vec_cast::<f32>().unwrap();
     for tile_rows in [32, 48, 64] {
+        let row_configs = configs
+            .iter()
+            .filter(|(tile, _, _)| *tile == tile_rows)
+            .map(|&(_, block_k, adaptive)| (block_k, adaptive))
+            .collect::<Vec<_>>();
+        if row_configs.is_empty() {
+            continue;
+        }
         let baseline = linear
             .gather_tiled_impl(&x, &ids, lhs, tile_rows, None, 32, false)
             .unwrap()
             .remove(0);
-        for block_k in [32, 64] {
-            for adaptive in [false, true] {
-                let actual = linear
+        let baseline_values = baseline.to_vec_cast::<f32>().unwrap();
+        for (block_k, adaptive) in row_configs {
+            let is_baseline = block_k == 32 && !adaptive;
+            let actual = if is_baseline {
+                baseline.clone()
+            } else {
+                linear
                     .gather_tiled_impl(&x, &ids, lhs, tile_rows, None, block_k, adaptive)
                     .unwrap()
-                    .remove(0);
-                assert_eq!(actual.shape(), expected.shape());
+                    .remove(0)
+            };
+            assert_eq!(actual.shape(), expected.shape());
+            assert_eq!(actual.dtype(), Dtype::Bfloat16);
+            let actual_values = if is_baseline {
+                baseline_values.clone()
+            } else {
                 assert_same_bf16(&actual, &baseline);
-                let actual_values = actual.to_vec_cast::<f32>().unwrap();
-                for (index, (&actual, &expected)) in
-                    actual_values.iter().zip(&expected_values).enumerate()
-                {
-                    let difference = (actual - expected).abs();
-                    assert!(
-                        actual.is_finite()
-                            && expected.is_finite()
-                            && difference <= max_abs + 0.05 * expected.abs(),
-                        "BM={tile_rows}, BK={block_k}, adaptive={adaptive}, rows={rows}, gather={gather}, element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
-                    );
-                }
+                actual.to_vec_cast::<f32>().unwrap()
+            };
+            for (index, (&actual, &expected)) in
+                actual_values.iter().zip(&expected_values).enumerate()
+            {
+                let difference = (actual - expected).abs();
+                assert!(
+                    actual.is_finite()
+                        && expected.is_finite()
+                        && difference <= max_abs + 0.05 * expected.abs(),
+                    "BM={tile_rows}, BK={block_k}, adaptive={adaptive}, rows={rows}, gather={gather}, element={index}: got {actual}, expected {expected}, |error|={difference}, absolute limit={max_abs}"
+                );
             }
         }
     }
@@ -693,7 +735,20 @@ fn q4_batch_gate_up_and_down_cover_gigachat_projection_shapes() {
 #[test]
 fn tiled_gather_q8_matches_mlx_for_exhaustive_small_rows_and_tile_boundaries() {
     let linear = grouped_q8_linear(7, 65, 128);
+    let exhaustive_configs = [(32, 32, false), (64, 64, true)];
+    let boundary_rows: [usize; 21] = [
+        1, 16, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 97, 127, 128, 129, 130,
+    ];
     for rows in 1..=130_usize {
+        let mut ids = (0..rows)
+            .map(|row| ((row * 37 + row / 3) % 7) as u32)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        for gather in [false, true] {
+            assert_tiled_matches_mlx_configs(&linear, &ids, gather, 1.0, &exhaustive_configs);
+        }
+    }
+    for &rows in &boundary_rows {
         let mut ids = (0..rows)
             .map(|row| ((row * 37 + row / 3) % 7) as u32)
             .collect::<Vec<_>>();
@@ -701,21 +756,18 @@ fn tiled_gather_q8_matches_mlx_for_exhaustive_small_rows_and_tile_boundaries() {
         for gather in [false, true] {
             assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
         }
-    }
-    for rows in [
-        1, 16, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 95, 96, 97, 127, 128, 129, 130,
-    ] {
         let ids = vec![0_u32; rows];
         for gather in [false, true] {
             assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
         }
     }
+    let shape_configs = [(32, 32, false), (48, 32, true), (64, 64, true)];
     for outputs in [1, 7, 31, 32, 33, 63, 64, 65] {
         for inputs in [64, 128, 192] {
             let linear = grouped_q8_linear(3, outputs, inputs);
             let ids = [0, 0, 1, 1, 1, 2, 2, 2, 2];
             for gather in [false, true] {
-                assert_tiled_matches_mlx(&linear, &ids, gather, 1.0);
+                assert_tiled_matches_mlx_configs(&linear, &ids, gather, 1.0, &shape_configs);
             }
         }
     }

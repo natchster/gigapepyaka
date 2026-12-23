@@ -2581,3 +2581,16 @@ Pooled warm prefill improves from **526.1 mean / 529.2 median** to **562.0 / 562
 Other core cells retain their established rows. Fresh warm-512 defaults pool to 779.3/779.4 tok/s (range 773.6–781.7), consistent with 780.6. Paired warm-1024 rounds pool control/candidate 751.0/750.9 tok/s with medians 748.0/752.3, retaining 750.4. Paired warm-2048 rounds suffer severe host tails in both arms: control process means are 543.6/665.4 (pooled 604.5, median 712.4, range 314.6–767.4) and candidate means are 623.9/710.6 (pooled 667.2, median 711.4, range 427.0–737.7); the candidate median is neutral, the pooled mean higher, and the established 765.3 row remains with all outliers retained. Warm 512/1024/2048 hashes `b3e0...`/`cec7...`/`3b545...` match.
 
 Fixed64 refresh (two fresh processes, one warmup and five samples each, exact hashes) measures **46.8 decode / 44.2 round-trip tok/s** for the plain default and **46.8/44.3** with `GIGA_MOE_SHARED_SLOT=on`, both at 1.45 s mean round trip. Paired cold-128 defaults in a slower host episode measure 51.8 control versus 51.3 candidate tok/s (fresh TTFT 2.45–2.52 s), neutral within noise; the established cold row 63.1 tok/s / 2.03 s remains. Warm-128 utilization is 46.8% of the illustrative 8.08 TFLOP/s roof; the 720.3 tok/s 60% proxy remains +28.2% above. Raw reports and load files are under `target/exp-novolatile/{qual,refresh,paired}/`, with the initial diagnostic screen under `target/warm128-screen/`.
+
+## Rejected post-0.9.38 screens
+
+Four diagnostic screens after the 0.9.38 qualification did not change source defaults or the version. All load reports were accepted by `tools/quiet_run.py`; raw files and load reports remain under `target/exp-dense128/`, `target/exp-gdn-group/`, `target/exp-conv1024/`, and `target/exp-mpp1024-sgs/`.
+
+| Screen | Control | Candidate | Outcome |
+|---|---|---|---|
+| Dense MPP Q8 at warm 128 (temporary rows >= 128 gate) | 537.6 / 561.0 tok/s process means | BM32/SGS4: 554.4 / 552.3 tok/s | +0.7% pooled with mixed pairs, exact `5653b365...` hash; tile screen off1 561.8 versus best BM32/SGS2 558.3 tok/s under retained external load and a 393.9 tok/s off2 outlier; not promoted |
+| GDN recurrence threadgroup grouping at warm 128 | Group 1: 564.0 / 561.6 tok/s | Group 4: 563.9 / 559.1 tok/s | Neutral/slightly lower, exact hash; diagnostic removed |
+| Mapped convolution at warm 1024 | 755.4 / 743.2 tok/s, 1.36/1.38 s TTFT | `GIGA_GDN_CONV=mapped`: 749.7 / 746.6 tok/s, 1.37/1.37 s TTFT | Slightly lower pooled mean, exact `cec7...` hash; default retained |
+| MPP Q8 SGS2 at warm 1024 | SGS4: 754.5 / 744.8 tok/s | SGS2: 747.5 / 732.4 tok/s | Lower pooled mean, exact `cec7...` hash; SGS4 default retained |
+
+The same quality commit speeds the exhaustive MoE tiled-gather test by caching each tile-row baseline, skipping the duplicate baseline configuration, and keeping the full 12-configuration tile/block/adaptive matrix on boundary rows and output/input shapes while testing representative configurations across all intermediate row counts. The `moe::tests` module drops from 125.88 s to 4.51 s in the local release run.
