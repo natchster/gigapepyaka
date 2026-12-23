@@ -102,6 +102,41 @@ if (lane < 8u) {
 }
 "#;
 
+pub(super) const ROUTER_GEMV: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Replicates MLX gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4 for [192, 2560],
+// reading the BF16 weight and input directly since BF16->FP32 is exact.
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const int out_row = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
+float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+int bn = int(lane) * 4;
+for (int i = 0; i < 20; ++i) {
+    const float v0 = float(vector[bn]);
+    const float v1 = float(vector[bn + 1]);
+    const float v2 = float(vector[bn + 2]);
+    const float v3 = float(vector[bn + 3]);
+    for (int tm = 0; tm < 4; ++tm) {
+        const device bfloat* row = weight + (out_row + tm) * 2560 + bn;
+        result[tm] += float(row[0]) * v0;
+        result[tm] += float(row[1]) * v1;
+        result[tm] += float(row[2]) * v2;
+        result[tm] += float(row[3]) * v3;
+    }
+    bn += 128;
+}
+for (int tm = 0; tm < 4; ++tm) {
+    for (int s = 16; s >= 1; s >>= 1) {
+        result[tm] += simd_shuffle_down(result[tm], ushort(s));
+    }
+}
+if (lane == 0u) {
+    for (int tm = 0; tm < 4; ++tm) {
+        logits[out_row + tm] = result[tm];
+    }
+}
+"#;
+
 pub(super) const OFFSET_DOWN_BM16: &str = r#"
 // Scheduling and affine tile structure adapted from MLX PR #4572 (MIT).
 // Copyright © 2026 Apple Inc.

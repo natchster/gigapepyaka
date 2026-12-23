@@ -1863,6 +1863,14 @@ fn router_fused_select_policy(bits: u8, forced: Option<&str>) -> bool {
     }
 }
 
+fn router_gemv_policy(bits: u8, forced: Option<&str>) -> bool {
+    match forced {
+        Some("on" | "force") => true,
+        Some("off" | "repeat") => false,
+        _ => bits == 4 || bits == 8,
+    }
+}
+
 fn configure_router_cast_cache(router: &mut Router, bits: u8) {
     let forced = std::env::var("GIGA_MOE_ROUTER_CAST").ok();
     let (weight_cache, decode_cache) = router_cast_cache_policy(bits, forced.as_deref());
@@ -1873,6 +1881,12 @@ fn configure_router_cast_cache(router: &mut Router, bits: u8) {
     router.set_fused_select(fused_select);
     if fused_select {
         router::prewarm_fused_route_select();
+    }
+    let gemv_forced = std::env::var("GIGA_MOE_ROUTER_GEMV").ok();
+    let fused_gemv = fused_select && router_gemv_policy(bits, gemv_forced.as_deref());
+    router.set_fused_gemv(fused_gemv);
+    if fused_gemv {
+        router::prewarm_fused_router_gemv(&router.weight);
     }
 }
 

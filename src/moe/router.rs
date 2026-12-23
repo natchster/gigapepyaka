@@ -35,6 +35,7 @@ pub struct Router {
     cache_fp32_weight: bool,
     cache_decode_fp32: bool,
     fused_select: bool,
+    fused_gemv: bool,
 }
 
 impl Router {
@@ -48,6 +49,7 @@ impl Router {
             cache_fp32_weight: true,
             cache_decode_fp32: true,
             fused_select: false,
+            fused_gemv: false,
         }
     }
 
@@ -65,6 +67,10 @@ impl Router {
 
     pub(super) fn set_fused_select(&mut self, enabled: bool) {
         self.fused_select = enabled;
+    }
+
+    pub(super) fn set_fused_gemv(&mut self, enabled: bool) {
+        self.fused_gemv = enabled;
     }
 
     pub fn with_epsilon(mut self, epsilon: RouterEpsilon) -> Self {
@@ -123,9 +129,16 @@ impl Router {
 
     fn route_impl(&self, x: &Array, fused_normalization: bool) -> Result<Routing> {
         let decode_cache = fused_normalization && self.cache_decode_fp32;
-        let logits = x
-            .as_dtype(Dtype::Float32)?
-            .matmul(self.fp32_weight(decode_cache)?.t())?;
+        let logits = if fused_normalization
+            && self.fused_select
+            && self.fused_gemv
+            && router_gemv_eligible(x, &self.weight)
+        {
+            router_gemv(x, &self.weight)?
+        } else {
+            x.as_dtype(Dtype::Float32)?
+                .matmul(self.fp32_weight(decode_cache)?.t())?
+        };
         let bias = self.fp32_bias(decode_cache)?;
         if fused_normalization && self.fused_select {
             return fused_route_select(&logits, &bias, self.epsilon);
@@ -316,6 +329,65 @@ pub struct Routing {
     pub ids: Array,
     /// FP32 selected sigmoid scores normalized to a total scale of 2.5.
     pub weights: Array,
+}
+
+fn router_gemv_eligible(vector: &Array, weight: &Array) -> bool {
+    vector.shape() == [2560]
+        && vector.dtype() == Dtype::Bfloat16
+        && weight.shape() == [192, 2560]
+        && weight.dtype() == Dtype::Bfloat16
+}
+
+pub(super) fn router_gemv(vector: &Array, weight: &Array) -> Result<Array> {
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_moe_router_gemv",
+                &["vector", "weight"],
+                &["logits"],
+                metal::ROUTER_GEMV,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: twelve 128-thread threadgroups each write sixteen distinct
+            // output rows; every read stays inside the 2560-element vector and
+            // the [192, 2560] weight matrix.
+            cached.as_ref().unwrap().apply(
+                &[vector, weight],
+                &[MetalKernelOutput {
+                    shape: vec![192],
+                    dtype: Dtype::Float32,
+                }],
+                (12 * 128, 1, 1),
+                (128, 1, 1),
+                Default::default(),
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
+
+pub(super) fn prewarm_fused_router_gemv(weight: &Array) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(vector) = ops::zeros_dtype(&[2560], Dtype::Bfloat16) else {
+            return;
+        };
+        if !router_gemv_eligible(&vector, weight) {
+            return;
+        }
+        if let Ok(logits) = router_gemv(&vector, weight) {
+            let _ = transforms::eval([&logits]);
+        }
+    });
 }
 
 pub(super) fn prewarm_fused_route_select() {

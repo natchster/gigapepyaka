@@ -1170,6 +1170,61 @@ fn fused_router_matches_eager_bits_for_192_experts_and_extreme_scores() {
 }
 
 #[test]
+fn fused_router_gemv_matches_reference_bits_for_192_experts_and_2560_hidden() {
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
+    };
+    let weight = bf16_array(
+        &(0..192 * 2560).map(|_| next()).collect::<Vec<_>>(),
+        &[192, 2560],
+    );
+    let bias = Array::from_slice(
+        &(0..192)
+            .map(|index| (index % 13) as f32 * 0.0625 - 0.375)
+            .collect::<Vec<_>>(),
+        &[192],
+    );
+    let fp32_weight = weight.as_dtype(Dtype::Float32).unwrap();
+    let inputs = vec![
+        (0..2560).map(|_| next()).collect::<Vec<_>>(),
+        vec![0.0; 2560],
+        vec![1000.0; 2560],
+        vec![-1000.0; 2560],
+        (0..2560)
+            .map(|index| if index % 2 == 0 { 1.0 } else { -1.0 })
+            .collect::<Vec<_>>(),
+    ];
+    for values in inputs {
+        let input = bf16_array(&values, &[2560]);
+        let actual = super::router::router_gemv(&input, &weight).unwrap();
+        transforms::eval([&actual]).unwrap();
+        let expected = input
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .matmul(fp32_weight.t())
+            .unwrap();
+        assert_same_f32_bits(&actual, &expected);
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            let mut router = Router::new(weight.clone(), bias.clone()).with_epsilon(epsilon);
+            router.set_fused_select(true);
+            router.set_fused_gemv(true);
+            let eager = router.route_eager(&input).unwrap();
+            let fused = router.route_fused(&input).unwrap();
+            assert_same_f32_bits(&fused.scores, &eager.scores);
+            assert_eq!(
+                fused.ids.to_vec_cast::<u32>().unwrap(),
+                eager.ids.to_vec_cast::<u32>().unwrap()
+            );
+            assert_same_f32_bits(&fused.weights, &eager.weights);
+        }
+    }
+}
+
+#[test]
 fn fused_select_matches_eager_bits_for_ten_experts() {
     let weight = bf16_array(
         &(0..10 * 4)
@@ -1211,6 +1266,17 @@ fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
     assert_eq!(router_cast_cache_policy(8, Some("repeat")), (false, false));
     assert_eq!(router_cast_cache_policy(4, Some("cache")), (true, true));
     assert_eq!(router_cast_cache_policy(6, Some("on")), (true, true));
+}
+
+#[test]
+fn router_gemv_policy_defaults_to_q8_q4_and_honors_override() {
+    assert!(router_gemv_policy(8, None));
+    assert!(router_gemv_policy(4, None));
+    assert!(!router_gemv_policy(6, None));
+    assert!(router_gemv_policy(6, Some("on")));
+    assert!(!router_gemv_policy(8, Some("off")));
+    assert!(!router_gemv_policy(4, Some("repeat")));
+    assert!(router_gemv_policy(4, Some("force")));
 }
 
 #[test]
