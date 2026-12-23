@@ -1365,9 +1365,10 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(mpp_q4_policy(None, 2048, false));
     assert!(mpp_q4_policy(None, 2048, true));
     assert!(mpp_q4_policy(None, 128, true));
-    assert!(!mpp_q4_policy(None, 128, false));
+    assert!(mpp_q4_policy(None, 128, false));
     assert!(!mpp_q4_policy(Some(false), 512, true));
     assert!(!mpp_q4_policy(Some(false), 128, true));
+    assert!(!mpp_q4_policy(Some(false), 128, false));
     assert!(mpp_q4_policy(Some(true), 2048, true));
 }
 

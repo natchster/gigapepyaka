@@ -1030,8 +1030,8 @@ fn mpp_q8_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool 
     forced.unwrap_or(warm_prefill && matches!(tokens, 128 | 512 | 1024))
 }
 
-fn mpp_q4_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool {
-    forced.unwrap_or(matches!(tokens, 512 | 1024 | 2048) || (warm_prefill && tokens == 128))
+fn mpp_q4_policy(forced: Option<bool>, tokens: i32, _warm_prefill: bool) -> bool {
+    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024 | 2048))
 }
 
 fn mpp_q4_enabled(tokens: i32, warm_prefill: bool) -> bool {
@@ -1287,6 +1287,7 @@ impl GroupedExperts {
         let stock_rhs = sorted
             && gather_rhs
             && (prefer_stock_rhs(tokens, warm_prefill)
+                || (self.gate_proj.bits == 4 && tokens == 128 && q4_mpp)
                 || q6_cold_rhs
                 || q6_warm_rhs
                 || (tokens == 2048 && (q4_offset_all || q6_offset_all)));

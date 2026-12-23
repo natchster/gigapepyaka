@@ -132,7 +132,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | GigaChat4-37B Q8 | applerum MLX-LM | 31.6 | 182.2 | 166.8 | 303.1 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **63.1** | **215.2** | **373.6** | **391.4** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 417.7 | 676.0 | 719.0 | 734.8 |
-| GigaChat4-37B Q4 | **Gigapepyaka** | **503.4** | **755.2** | **779.8** | **780.8** |
+| GigaChat4-37B Q4 | **Gigapepyaka** | **565.2** | **755.2** | **779.8** | **780.8** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 209.7 | 482.6 | 579.7 | 673.5 |
 | GigaChat4-37B Q6 | **Gigapepyaka** | **233.2** | **493.3** | **632.5** | **692.9** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 79.5 | 202.6 | 307.5 | 409.3 |
@@ -145,7 +145,7 @@ Fixed64 uses the same 19 explicit input IDs and 64 greedy output tokens. Round-t
 | GigaChat4-37B Q8 | applerum MLX-LM | 4.05 | 2.81 | 6.23 | 6.76 |
 | GigaChat4-37B Q8 | **Gigapepyaka** | **2.03** | **2.38** | **2.74** | **5.23** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.31 | 0.76 | 1.42 | 2.79 |
-| GigaChat4-37B Q4 | **Gigapepyaka** | **0.26** | **0.68** | **1.31** | **2.62** |
+| GigaChat4-37B Q4 | **Gigapepyaka** | **0.23** | **0.68** | **1.31** | **2.62** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 0.61 | 1.06 | 1.77 | 3.04 |
 | GigaChat4-37B Q6 | **Gigapepyaka** | **0.55** | **1.04** | **1.62** | **2.96** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM | 1.70 | 2.53 | 3.33 | 5.00 |
