@@ -539,6 +539,49 @@ fn output_fixture() -> Moe {
 }
 
 #[test]
+fn metal_moe_combine_matches_eager_bitwise() {
+    let mut seed = 0x51a7_3c29u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
+    };
+    let experts = bf16_array(
+        &(0..EXPERTS_PER_TOKEN * 2560)
+            .map(|_| next() * 12.0)
+            .collect::<Vec<_>>(),
+        &[EXPERTS_PER_TOKEN as i32, 2560],
+    );
+    let weights = Array::from_slice(
+        &(0..EXPERTS_PER_TOKEN)
+            .map(|_| next().abs() * 0.375)
+            .collect::<Vec<_>>(),
+        &[EXPERTS_PER_TOKEN as i32],
+    );
+    let shared = bf16_array(
+        &(0..2560).map(|_| next() * 8.0).collect::<Vec<_>>(),
+        &[2560],
+    );
+    let eager = combine_routed_shared_eager(&experts, &weights, &shared).unwrap();
+    let metal = combine_routed_shared_metal(&experts, &weights, &shared).unwrap();
+    assert_eq!(metal.shape(), eager.shape());
+    assert_eq!(
+        metal.to_vec_exact::<bf16>().unwrap(),
+        eager.to_vec_exact::<bf16>().unwrap()
+    );
+}
+
+#[test]
+fn moe_combine_policy_defaults_on_with_explicit_fallback() {
+    assert!(moe_combine_policy(None));
+    for enabled in ["metal", "on", "fused"] {
+        assert!(moe_combine_policy(Some(enabled)));
+    }
+    for disabled in ["off", "0", "false", "none", "eager", "legacy"] {
+        assert!(!moe_combine_policy(Some(disabled)));
+    }
+}
+
+#[test]
 fn moe_output_matches_cpu_reference_for_routed_and_shared_combine() {
     let moe = output_fixture();
     let x = bf16_array(&[1.0, 2.0], &[2]);

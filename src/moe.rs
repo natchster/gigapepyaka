@@ -1768,6 +1768,73 @@ fn router_moe_decode_enabled() -> bool {
     *ROUTER.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() != Ok("eager"))
 }
 
+fn moe_combine_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "eager" | "legacy")
+    )
+}
+
+fn moe_combine_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| moe_combine_policy(std::env::var("GIGA_MOE_COMBINE").ok().as_deref()))
+}
+
+fn combine_routed_shared_eligible(experts: &Array, weights: &Array, shared: &Array) -> bool {
+    experts.shape() == [EXPERTS_PER_TOKEN as i32, 2560]
+        && experts.dtype() == Dtype::Bfloat16
+        && weights.shape() == [EXPERTS_PER_TOKEN as i32]
+        && weights.dtype() == Dtype::Float32
+        && shared.shape() == [2560]
+        && shared.dtype() == Dtype::Bfloat16
+}
+
+fn combine_routed_shared_eager(experts: &Array, weights: &Array, shared: &Array) -> Result<Array> {
+    let weights = weights.try_index((.., NewAxis))?;
+    let reduced = experts
+        .as_dtype(Dtype::Float32)?
+        .multiply(weights)?
+        .sum_axis(0, false)?
+        .as_dtype(Dtype::Bfloat16)?;
+    reduced.add(shared)
+}
+
+fn combine_routed_shared_metal(experts: &Array, weights: &Array, shared: &Array) -> Result<Array> {
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(MetalKernel::new(
+                "giga_moe_routed_shared_combine",
+                &["experts", "weights", "shared"],
+                &["out"],
+                metal::ROUTED_SHARED_COMBINE,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let borrowed = slot.borrow();
+        let mut outputs = unsafe {
+            // SAFETY: 2560 threads read one column across all eight expert rows,
+            // one weight per row, and one shared value, then write one BF16 output.
+            borrowed.as_ref().unwrap().apply(
+                &[experts, weights, shared],
+                &[MetalKernelOutput {
+                    shape: vec![2560],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (2560, 1, 1),
+                (128, 1, 1),
+                Default::default(),
+            )?
+        };
+        Ok::<_, Exception>(outputs.remove(0))
+    })
+}
+
 /// Eight selected routed experts plus GigaChat4's always-active shared expert.
 #[derive(Debug, Clone)]
 pub struct Moe {
@@ -1884,8 +1951,19 @@ impl Moe {
                 }
             }
             MoeBackend::GatherQmm => self.experts.forward_gather(x, &routing.ids)?,
+        };
+        if profile_call.is_none() && self.backend == MoeBackend::GatherQmm && moe_combine_enabled()
+        {
+            let shared = match &shared_hidden {
+                Some(hidden) => self.shared_expert.down_proj.forward(hidden)?,
+                None => self.shared_expert.forward(x)?,
+            };
+            if combine_routed_shared_eligible(&experts, &routing.weights, &shared) {
+                return combine_routed_shared_metal(&experts, &routing.weights, &shared);
+            }
+            return combine_routed_shared_eager(&experts, &routing.weights, &shared);
         }
-        .as_dtype(Dtype::Float32)?;
+        let experts = experts.as_dtype(Dtype::Float32)?;
         phase_start = profile_moe_phase(profile_call, "grouped_experts", &[&experts], phase_start)?;
         let routed = experts
             .multiply(routing.weights.try_index((.., NewAxis))?)?

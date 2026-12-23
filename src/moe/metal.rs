@@ -1500,6 +1500,25 @@ if (rows <= 8) {
 }
 "#;
 
+pub(super) const ROUTED_SHARED_COMBINE: &str = r#"
+#pragma METAL fp math_mode(safe)
+// One thread per output column: exact sequential FP32 sum over the eight
+// routed expert rows (matching MLX's col_reduce_small order), BF16 cast, and
+// exact BF16 addition with the shared expert output.
+const uint col = thread_position_in_grid.x;
+if (col >= 2560u) return;
+float acc = 0.0f;
+#pragma unroll
+for (uint r = 0; r < 8u; ++r) {
+    const float x = float(experts[r * 2560u + col]);
+    const float w = weights[r];
+    const float product = x * w;
+    acc += product;
+}
+const bfloat routed = bfloat(acc);
+out[col] = routed + shared[col];
+"#;
+
 pub(super) const MPP_Q4_OFFSET: &str = r#"
 // Affine Q4 counterpart to MPP_Q8_OFFSET: each 32-bit word carries eight
 // nibbles staged with MLX's low-nibble scale and high-nibble scale/16 dequant.
