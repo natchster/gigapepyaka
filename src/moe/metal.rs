@@ -575,7 +575,7 @@ if (lane == 0) {
         bfloat up = bfloat(result[row + RPS]);
         gate = metal::min(gate, bfloat(10.0f));
         up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
-        const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+        const auto sy = 1 / (1 + metal::exp(metal::abs(gate)));
         const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
         const bfloat silu = gate * sigmoid;
         hidden[slot * N + out_row + row] = silu * up;
@@ -667,7 +667,7 @@ if (lane == 0) {
             bfloat up = bfloat(result[token][row + RPS]);
             gate = metal::min(gate, bfloat(10.0f));
             up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
-            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+            const auto sy = 1 / (1 + metal::exp(metal::abs(gate)));
             const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
             const bfloat silu = gate * sigmoid;
             hidden[(token * 8 + out_slots[token]) * N + out_row + row] = silu * up;
@@ -815,7 +815,7 @@ if (lane == 0) {
         bfloat up = bfloat(result[row + RPS]);
         gate = metal::min(gate, bfloat(10.0f));
         up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
-        const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+        const auto sy = 1 / (1 + metal::exp(metal::abs(gate)));
         const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
         const bfloat silu = gate * sigmoid;
         if (shared) shared_hidden[out_row + row] = silu * up;
@@ -940,7 +940,7 @@ inline float2 q4_batch_colsum(
 inline bfloat q4_batch_swiglu(float gate_value, float up_value) {
     bfloat gate = min(bfloat(gate_value), bfloat(10.0f));
     bfloat up = min(max(bfloat(up_value), bfloat(-10.0f)), bfloat(10.0f));
-    bfloat y = 1 / (1 + metal::precise::exp(metal::abs(gate)));
+    bfloat y = 1 / (1 + metal::exp(metal::abs(gate)));
     bfloat sigmoid = gate < 0 ? y : 1 - y;
     return gate * sigmoid * up;
 }

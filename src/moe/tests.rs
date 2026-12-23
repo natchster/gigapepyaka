@@ -1409,6 +1409,166 @@ fn m2_fused_gate_up_and_down_match_separate_stock_rows_bitwise() {
     );
 }
 
+fn zero_grouped_affine(
+    experts: usize,
+    rows: usize,
+    inputs: usize,
+    bits: u8,
+    bias: f32,
+) -> GroupedLinear {
+    let groups = inputs / 64;
+    let packed_inputs = inputs * usize::from(bits) / 32;
+    GroupedLinear {
+        weight: Array::from_slice(
+            &vec![0_u32; experts * rows * packed_inputs],
+            &[experts as i32, rows as i32, packed_inputs as i32],
+        ),
+        scales: bf16_array(
+            &vec![1.0; experts * rows * groups],
+            &[experts as i32, rows as i32, groups as i32],
+        ),
+        biases: bf16_array(
+            &vec![bias; experts * rows * groups],
+            &[experts as i32, rows as i32, groups as i32],
+        ),
+        bits,
+    }
+}
+
+fn zero_q8_linear(rows: usize, inputs: usize, bias: f32) -> Linear {
+    let groups = inputs / 64;
+    Linear::Affine {
+        weight: Array::from_slice(
+            &vec![0_u32; rows * inputs / 4],
+            &[rows as i32, (inputs / 4) as i32],
+        ),
+        scales: bf16_array(&vec![1.0; rows * groups], &[rows as i32, groups as i32]),
+        biases: bf16_array(&vec![bias; rows * groups], &[rows as i32, groups as i32]),
+        bits: 8,
+    }
+}
+
+#[test]
+fn fused_gate_up_clipped_swiglu_matches_mlx_at_bf16_exp_boundary() {
+    // At gate = -6.84375, MLX's BF16 sigmoid uses metal::exp, while
+    // metal::precise::exp changes the clipped-SwiGLU result by one BF16 ULP.
+    // Zero quantized weights and uniform BF16 biases make every projection
+    // produce gate = sum(x) = -6.84375 and up = sum(x) * 2 = -13.6875,
+    // clamped to -10, independently of the packed-weight arithmetic.
+    let gate_bias = 1.0;
+    let up_bias = 2.0;
+    let mut x_values = vec![0.0; 2560];
+    x_values[0] = -6.84375;
+    let x = bf16_array(&x_values, &[2560]);
+    let input = x.reshape(&[1, 1, 2560]).unwrap();
+    let zero = Array::from_slice(&[0_u32], &[1]);
+    let ids = Array::from_slice(&[0_u32, 1, 2, 3, 4, 5, 6, 7], &[8]);
+
+    for bits in [4_u8, 6, 8] {
+        let gate = zero_grouped_affine(8, 768, 2560, bits, gate_bias);
+        let up = zero_grouped_affine(8, 768, 2560, bits, up_bias);
+        let expected_gate = gate
+            .gather_mlx(&input, &ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        let expected_up = up
+            .gather_mlx(&input, &ids, Some(&zero), false)
+            .unwrap()
+            .reshape(&[8, 768])
+            .unwrap();
+        assert!(
+            expected_gate
+                .to_vec_cast::<f32>()
+                .unwrap()
+                .iter()
+                .all(|&value| value == -6.84375)
+        );
+        assert!(
+            expected_up
+                .to_vec_cast::<f32>()
+                .unwrap()
+                .iter()
+                .all(|&value| value == -13.6875)
+        );
+        let expected = clipped_swiglu(&expected_gate, &expected_up).unwrap();
+        let actual = GroupedLinear::m1_fused_gate_up(&gate, &up, &x, &ids).unwrap();
+        assert_same_bf16(&actual, &expected);
+
+        if bits == 8 {
+            let shared_gate = zero_q8_linear(768, 2560, gate_bias);
+            let shared_up = zero_q8_linear(768, 2560, up_bias);
+            let (routed, shared) = GroupedLinear::m1_fused_gate_up_with_shared(
+                &gate,
+                &up,
+                &x,
+                &ids,
+                &shared_gate,
+                &shared_up,
+            )
+            .unwrap();
+            assert_same_bf16(&routed, &expected);
+            let expected_shared = clipped_swiglu(
+                &shared_gate.forward(&x).unwrap(),
+                &shared_up.forward(&x).unwrap(),
+            )
+            .unwrap();
+            assert_same_bf16(&shared, &expected_shared);
+
+            let mut x2_values = vec![0.0; 2 * 2560];
+            x2_values[0] = -6.84375;
+            x2_values[2560] = -6.84375;
+            let x2 = bf16_array(&x2_values, &[2, 2560]);
+            let ids2 = Array::from_slice(
+                &[0_u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+                &[2, 8],
+            );
+            let gate2 = zero_grouped_affine(16, 768, 2560, 8, gate_bias);
+            let up2 = zero_grouped_affine(16, 768, 2560, 8, up_bias);
+            let mut expected_hidden = Vec::new();
+            for row in 0..2 {
+                let row_ids = ids2.try_index(row).unwrap();
+                let row_input = x2.try_index(row).unwrap().reshape(&[1, 1, 2560]).unwrap();
+                let expected_gate = gate2
+                    .gather_mlx(&row_input, &row_ids, Some(&zero), false)
+                    .unwrap()
+                    .reshape(&[8, 768])
+                    .unwrap();
+                let expected_up = up2
+                    .gather_mlx(&row_input, &row_ids, Some(&zero), false)
+                    .unwrap()
+                    .reshape(&[8, 768])
+                    .unwrap();
+                expected_hidden.push(clipped_swiglu(&expected_gate, &expected_up).unwrap());
+            }
+            let expected_hidden = ops::stack(&expected_hidden, 0).unwrap();
+            let actual_hidden =
+                GroupedLinear::m2_fused_gate_up_q8(&gate2, &up2, &x2, &ids2).unwrap();
+            assert_same_bf16(&actual_hidden, &expected_hidden);
+        }
+    }
+
+    let gate4 = zero_grouped_affine(4, 64, 128, 4, gate_bias);
+    let up4 = zero_grouped_affine(4, 64, 128, 4, up_bias);
+    for rows in [1_i32, 2] {
+        let ids4 = Array::from_slice(&vec![3_u32; rows as usize], &[rows]);
+        let mut values = vec![0.0; rows as usize * 128];
+        values[0] = -6.84375;
+        if rows == 2 {
+            values[128] = -6.84375;
+        }
+        let x4 = bf16_array(&values, &[rows, 1, 128]);
+        let expected_gate = gate4.gather_mlx(&x4, &ids4, None, true).unwrap();
+        let expected_up = up4.gather_mlx(&x4, &ids4, None, true).unwrap();
+        let expected = clipped_swiglu(&expected_gate, &expected_up)
+            .unwrap()
+            .reshape(&[rows, 1, 64])
+            .unwrap();
+        let actual = q4_batch::gate_up(&gate4, &up4, &x4, &ids4).unwrap();
+        assert_same_bf16(&actual, &expected);
+    }
+}
+
 #[test]
 fn inverse_permutation_scatter_preserves_route_order_and_expert_outputs() {
     let routes = [
