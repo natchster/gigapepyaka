@@ -77,6 +77,7 @@ For every numerical or scheduling change:
 - Use documented ULP or absolute/relative tolerances. Batched reduction order can change greedy outputs; report this rather than hiding it.
 - Compare final output token IDs against the reference on real model prompts.
 - Keep experimental kernels behind an explicit opt-in until they demonstrate correctness and a repeatable benefit.
+- Under `#pragma METAL fp math_mode(safe)`, do not add `volatile` temporaries to force separate rounding; the compiler preserves tested multiply/add boundaries without them, and `volatile` regressed warm-128 prefill by about 6% (see `docs/RESEARCH.md` section 80).
 
 ## Real-model acceptance check
 

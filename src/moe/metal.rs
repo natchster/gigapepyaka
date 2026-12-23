@@ -740,12 +740,12 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 int column = thread_position_in_grid.x;
 int slot = row * 8;
 int source = sources[slot];
-volatile float product = float(experts[source * H + column]) * route_weights[slot];
+float product = float(experts[source * H + column]) * route_weights[slot];
 float total = product;
 for (int i = 1; i < 8; ++i) {
     ++slot;
     source = sources[slot];
-    volatile float next = float(experts[source * H + column]) * route_weights[slot];
+    float next = float(experts[source * H + column]) * route_weights[slot];
     total = next + total;
 }
 out[token * H + column] = bfloat(total);
