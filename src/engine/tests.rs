@@ -14,6 +14,31 @@ fn bf16_array(values: &[f32], shape: &[i32]) -> Array {
 }
 
 #[test]
+fn speculation_validation_reports_missing_draft_weights() {
+    use super::generate::validate_speculation_weights;
+    for speculation in [
+        SpeculationMode::Off,
+        SpeculationMode::NextN,
+        SpeculationMode::DFlash,
+    ] {
+        assert!(validate_speculation_weights(speculation, true, true).is_ok());
+    }
+    assert!(validate_speculation_weights(SpeculationMode::Off, false, false).is_ok());
+    assert!(
+        validate_speculation_weights(SpeculationMode::NextN, false, true)
+            .unwrap_err()
+            .to_string()
+            .contains("NextN weights are not loaded")
+    );
+    assert!(
+        validate_speculation_weights(SpeculationMode::DFlash, true, false)
+            .unwrap_err()
+            .to_string()
+            .contains("DFlash weights are not loaded")
+    );
+}
+
+#[test]
 fn greedy_joint_evaluation_selects_argmax_and_rejects_nonfinite_logits() {
     let logits = Array::from_slice(&[0.5_f32, 3.0, -1.0, 2.0], &[4]);
     assert_eq!(greedy(&logits).unwrap(), 1);

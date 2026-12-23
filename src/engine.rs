@@ -547,6 +547,10 @@ impl NextN {
     }
 }
 
+fn load_dflash_draft(root: &Path) -> Result<DFlashDraft> {
+    DFlashDraft::load(root).context("could not load the matching local DFlash2 draft")
+}
+
 #[derive(Debug)]
 pub struct GigaChat4 {
     package: ModelPackage,
@@ -665,10 +669,7 @@ impl GigaChat4 {
             );
         }
         let dflash = if speculation == SpeculationMode::DFlash {
-            Some(
-                DFlashDraft::load(package.root())
-                    .context("could not load the matching local DFlash2 draft")?,
-            )
+            Some(load_dflash_draft(package.root())?)
         } else {
             None
         };
@@ -710,6 +711,14 @@ impl GigaChat4 {
 
     pub fn package(&self) -> &ModelPackage {
         &self.package
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_dflash(&mut self) -> Result<()> {
+        if self.dflash.is_none() {
+            self.dflash = Some(load_dflash_draft(self.package.root())?);
+        }
+        Ok(())
     }
 
     pub fn enable_prefix_cache(&self) {

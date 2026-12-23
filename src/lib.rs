@@ -39,12 +39,12 @@ pub(crate) mod test_support {
             })
     }
 
-    // Share one ~37 GiB model load across compatible ordinary-target scenarios.
+    // Share one ~37 GiB model load across compatible ordinary, NextN, and DFlash scenarios.
     #[test]
-    fn real_model_batch_and_engine_contract_fixtures() {
+    fn real_model_contract_fixtures() {
         let _guard = lock_real_model();
         let root = real_model_root();
-        let model = GigaChat4::load_with_speculation(
+        let mut model = GigaChat4::load_with_speculation(
             &root,
             crate::moe::MoeBackend::GatherQmm,
             crate::speculation::SpeculationMode::NextN,
@@ -60,5 +60,12 @@ pub(crate) mod test_support {
         crate::batch::tests::verify_batch_distinct_128(&model);
         crate::engine::tests::verify_final_moe_row_pruning(&model);
         crate::engine::tests::verify_nextn_pair_verification(&model);
+        model.attach_dflash().unwrap_or_else(|error| {
+            panic!(
+                "local DFlash fixture at {} is required: {error}",
+                root.display()
+            )
+        });
+        crate::dflash::tests::verify_real_greedy_dflash_and_async_prefill(&model);
     }
 }

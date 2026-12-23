@@ -1404,4 +1404,4 @@ fn validate_tensor_specs(repository: &WeightRepository) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

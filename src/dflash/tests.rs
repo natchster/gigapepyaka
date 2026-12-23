@@ -387,30 +387,11 @@ fn assert_prefill_state_matches(
     }
 }
 
-#[test]
-fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
-    let _guard = crate::test_support::lock_real_model();
-
+pub(crate) fn verify_real_greedy_dflash_and_async_prefill(model: &crate::engine::GigaChat4) {
     use crate::{
-        bench::deterministic_prompt, engine::GigaChat4, speculation::SpeculationMode,
-        tokenizer::LocalTokenizer,
+        bench::deterministic_prompt, speculation::SpeculationMode, tokenizer::LocalTokenizer,
     };
 
-    let root = crate::test_support::real_model_root();
-    // The real-model lock serializes this environment-controlled fixture.
-    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "absorbed") };
-    let model = GigaChat4::load_with_speculation(
-        &root,
-        crate::moe::MoeBackend::GatherQmm,
-        SpeculationMode::DFlash,
-    )
-    .unwrap_or_else(|error| {
-        panic!(
-            "local DFlash fixture at {} is required: {error}",
-            root.display()
-        )
-    });
-    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
     let prompt = [
         1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
         24039, 128000, 128014, 128015, 127825,
@@ -475,14 +456,6 @@ fn real_greedy_dflash_and_async_prefill_match_established_outputs_and_state() {
         metal_telemetry.accepted_tokens,
         dflash_telemetry.accepted_tokens
     );
-    assert!(
-        model
-            .generate_with_speculation(&prompt, 1, u32::MAX, 1024, SpeculationMode::NextN)
-            .unwrap_err()
-            .to_string()
-            .contains("NextN weights are not loaded")
-    );
-
     let prompt = deterministic_prompt(2048, 0);
     let mut reference_state = model.initial_state().unwrap();
     let reference_logits = model

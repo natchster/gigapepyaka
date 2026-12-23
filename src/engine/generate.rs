@@ -88,15 +88,7 @@ impl GigaChat4 {
         speculation: SpeculationMode,
         mut on_token: impl FnMut(u32) -> Result<()>,
     ) -> Result<GenerationResult> {
-        match speculation {
-            SpeculationMode::NextN if self.nextn.is_none() => {
-                bail!("NextN weights are not loaded; initialize with --speculation nextn")
-            }
-            SpeculationMode::DFlash if self.dflash.is_none() => {
-                bail!("DFlash weights are not loaded; initialize with --speculation dflash")
-            }
-            _ => {}
-        }
+        validate_speculation_weights(speculation, self.nextn.is_some(), self.dflash.is_some())?;
         let warm_prefill = self.prefill_warm.get();
         let mut state = self.initial_state()?;
         let mut draft_state = match speculation {
@@ -319,5 +311,21 @@ impl GigaChat4 {
             decode_tokens_per_second: output_len.saturating_sub(1) as f64 / seconds(decode_elapsed),
             speculation: telemetry,
         })
+    }
+}
+
+pub(super) fn validate_speculation_weights(
+    speculation: SpeculationMode,
+    nextn_loaded: bool,
+    dflash_loaded: bool,
+) -> Result<()> {
+    match speculation {
+        SpeculationMode::NextN if !nextn_loaded => {
+            bail!("NextN weights are not loaded; initialize with --speculation nextn")
+        }
+        SpeculationMode::DFlash if !dflash_loaded => {
+            bail!("DFlash weights are not loaded; initialize with --speculation dflash")
+        }
+        _ => Ok(()),
     }
 }
