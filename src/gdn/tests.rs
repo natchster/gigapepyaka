@@ -34,6 +34,19 @@ fn diverse_values(len: usize, mut state: u64) -> Vec<f32> {
         .collect()
 }
 
+fn diverse_fp32_values(len: usize, mut state: u64) -> Vec<f32> {
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_add(0x9e3779b97f4a7c15);
+            let mut value = state;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+            value ^= value >> 31;
+            (value >> 40) as f32 * (16.0 / 16_777_216.0) - 8.0
+        })
+        .collect()
+}
+
 fn values(len: usize, stride: usize, offset: usize, scale: f32) -> Vec<f32> {
     (0..len)
         .map(|index| round_bf16(((index * stride + offset) % 17) as f32 * scale - 8.0 * scale))
@@ -424,9 +437,11 @@ fn decode_prework_default_covers_q4_and_q8_with_explicit_override() {
 }
 
 #[test]
-fn decode_output_metal_default_covers_q8_with_explicit_override() {
-    assert!(decode_output_metal_enabled_for(8, None));
-    for bits in [3, 4, 5, 6, 16] {
+fn decode_output_metal_default_covers_q4_and_q8_with_explicit_override() {
+    for bits in [4, 8] {
+        assert!(decode_output_metal_enabled_for(bits, None));
+    }
+    for bits in [3, 5, 6, 16] {
         assert!(!decode_output_metal_enabled_for(bits, None));
     }
     for bits in [4, 6, 8, 16] {
@@ -883,15 +898,11 @@ fn direct_convolution_matches_fallback_across_outer_chunk_partitions() {
 fn metal_gated_output_norm_matches_original_bitwise() {
     let shape = GatedDeltaNetShape::GIGACHAT4;
     for tokens in [1, 2, 19, 128] {
-        let out = bf16_array(
-            &diverse_values(
-                tokens as usize * shape.value_size() as usize,
-                tokens as u64 + 1,
-            ),
+        let count = tokens as usize * shape.value_size() as usize;
+        let out = Array::from_slice(
+            &diverse_fp32_values(count, tokens as u64 + 1),
             &[tokens, shape.num_value_heads, shape.head_dim],
-        )
-        .as_dtype(Dtype::Float32)
-        .unwrap();
+        );
         let qkvz = bf16_array(
             &diverse_values(
                 tokens as usize * (shape.num_key_heads * 6 * shape.head_dim) as usize,

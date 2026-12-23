@@ -199,10 +199,7 @@ impl GatedDeltaNet {
 
     fn decode_output(&self, out: &Array, z: &Array) -> Result<Array> {
         if self.decode_output_metal {
-            let out = out
-                .as_dtype(Dtype::Bfloat16)?
-                .as_dtype(Dtype::Float32)?
-                .reshape(&[1, self.shape.num_value_heads, self.shape.head_dim])?;
+            let out = out.reshape(&[1, self.shape.num_value_heads, self.shape.head_dim])?;
             let z = z.reshape(&[
                 1,
                 self.shape.num_key_heads,
@@ -1118,7 +1115,7 @@ fn decode_output_metal_enabled(bits: u8) -> bool {
 }
 
 fn decode_output_metal_enabled_for(bits: u8, forced: Option<bool>) -> bool {
-    forced.unwrap_or(bits == 8)
+    forced.unwrap_or(matches!(bits, 4 | 8))
 }
 
 fn decode_prework_params_enabled(bits: u8) -> bool {
