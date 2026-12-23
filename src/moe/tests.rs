@@ -1238,6 +1238,75 @@ fn fused_select_matches_eager_bits_for_ten_experts() {
     }
 }
 
+fn route_select_reference(
+    logits: &Array,
+    bias: &Array,
+    epsilon: RouterEpsilon,
+) -> (Array, Array, Array) {
+    let scores = mlx_rs::nn::sigmoid(logits).unwrap();
+    let choice = scores.add(bias).unwrap();
+    let negated = ops::negative(&choice).unwrap();
+    let partitioned = ops::argpartition(&negated, (EXPERTS_PER_TOKEN - 1) as i32).unwrap();
+    let ids = partitioned.try_index(..EXPERTS_PER_TOKEN as i32).unwrap();
+    let selected = ops::indexing::take_along_axis(&scores, &ids, 0).unwrap();
+    let denominator = selected.sum_axis(-1, true).unwrap();
+    let weights = match epsilon {
+        RouterEpsilon::Legacy => (selected * ROUTED_SCALING_FACTOR) / denominator,
+        RouterEpsilon::Official => {
+            let guarded = denominator + OFFICIAL_ROUTER_EPSILON;
+            (selected / guarded) * ROUTED_SCALING_FACTOR
+        }
+    };
+    (scores, ids, weights)
+}
+
+#[test]
+fn fused_route_select_matches_reference_for_edge_logits_biases_and_counts() {
+    for experts in [8_usize, 33, 192] {
+        let logits = Array::from_slice(
+            &(0..experts)
+                .map(|index| match index % 11 {
+                    0 => 0.0_f32,
+                    1 => -0.0_f32,
+                    2 => 1000.0_f32,
+                    3 => -1000.0_f32,
+                    4 => f32::INFINITY,
+                    5 => f32::NEG_INFINITY,
+                    _ => (((index * 37) % 23) as f32 - 11.0) * 0.25,
+                })
+                .collect::<Vec<_>>(),
+            &[experts as i32],
+        );
+        let bias = Array::from_slice(
+            &(0..experts)
+                .map(|index| match index % 13 {
+                    0 => f32::INFINITY,
+                    1 => f32::NEG_INFINITY,
+                    2 => f32::NAN,
+                    3 => -f32::NAN,
+                    4 => -0.0_f32,
+                    5 => 0.0_f32,
+                    6 => -1.0_f32,
+                    7 => 1.0_f32,
+                    _ => ((index % 7) as f32 - 3.0) * 0.125,
+                })
+                .collect::<Vec<_>>(),
+            &[experts as i32],
+        );
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            let actual = super::router::fused_route_select(&logits, &bias, epsilon).unwrap();
+            let (scores, ids, weights) = route_select_reference(&logits, &bias, epsilon);
+            assert_eq!(
+                actual.ids.to_vec_cast::<u32>().unwrap(),
+                ids.to_vec_cast::<u32>().unwrap(),
+                "experts {experts}, {epsilon:?}"
+            );
+            assert_same_f32_bits(&actual.scores, &scores);
+            assert_same_f32_bits(&actual.weights, &weights);
+        }
+    }
+}
+
 #[test]
 fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
     assert_eq!(router_cast_cache_policy(6, None), (true, false));

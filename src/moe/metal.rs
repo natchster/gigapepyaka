@@ -19,121 +19,142 @@ if (lane < 8) {
 }
 "#;
 
-pub(super) const ROUTE_SELECT: &str = r#"
-#pragma METAL fp math_mode(safe)
-uint lane = thread_index_in_simdgroup;
-constexpr int PER_LANE = (E + 31) / 32;
-float choices[PER_LANE];
-float local_scores[PER_LANE];
-uint remaining = 0;
-for (int j = 0; j < PER_LANE; ++j) {
-    int expert = int(lane) + 32 * j;
-    if (expert < E) {
-        float x = logits[expert];
-        float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-        float score = (x < 0.0f) ? y : 1.0f - y;
-        scores[expert] = score;
-        local_scores[j] = score;
-        choices[j] = score + bias[expert];
-        remaining |= (1u << j);
-    } else {
-        local_scores[j] = 0.0f;
-        choices[j] = 0.0f;
-    }
-}
-float subtotal = 0.0f;
-uint my_id = 0;
-float my_score = 0.0f;
-for (int k = 0; k < 8; ++k) {
-    bool have = false;
-    float best_choice = 0.0f;
-    float best_score = 0.0f;
-    uint best_id = 0;
-    for (int j = 0; j < PER_LANE; ++j) {
-        if ((remaining & (1u << j)) != 0) {
-            uint expert = lane + 32u * j;
-            float c = choices[j];
-            bool an = metal::isnan(c);
-            bool bn = metal::isnan(best_choice);
-            bool better = !have || (an || bn ? (an != bn ? !an : expert < best_id)
-                                             : (c != best_choice ? c > best_choice : expert < best_id));
-            if (better) {
-                have = true;
-                best_choice = c;
-                best_score = local_scores[j];
-                best_id = expert;
-            }
+pub(super) fn route_select_source(experts: usize, official: bool) -> String {
+    use std::fmt::Write as _;
+
+    let per_lane = experts.div_ceil(32);
+    let mut source = String::new();
+    source.push_str("#pragma METAL fp math_mode(safe)\n");
+    source.push_str("uint lane = thread_index_in_simdgroup;\n");
+    let _ = writeln!(source, "constexpr int PER_LANE = {per_lane};");
+    source.push_str("uint keys[PER_LANE];\nuint local_ids[PER_LANE];\n");
+    for j in 0..per_lane {
+        let offset = 32 * j;
+        if experts >= offset + 32 {
+            let _ = writeln!(
+                source,
+                "int expert_{j} = int(lane) + {offset}; float x_{j} = logits[expert_{j}]; float b_{j} = bias[expert_{j}];"
+            );
+        } else {
+            let _ = writeln!(
+                source,
+                "int expert_{j} = int(lane) + {offset}; float x_{j} = 0.0f; float b_{j} = 0.0f; if (expert_{j} < {experts}) {{ x_{j} = logits[expert_{j}]; b_{j} = bias[expert_{j}]; }}"
+            );
         }
     }
-    if (!have) {
-        best_choice = metal::numeric_limits<float>::quiet_NaN();
-        best_id = 0xffffffffu;
+    for j in 0..per_lane {
+        let offset = 32 * j;
+        let full_lane = experts >= offset + 32;
+        source.push_str("{\n");
+        if !full_lane {
+            let _ = writeln!(source, "if (expert_{j} < {experts}) {{");
+        }
+        let _ = writeln!(source, "float x = x_{j};");
+        source.push_str("float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));\n");
+        source.push_str("float score = (x < 0.0f) ? y : 1.0f - y;\n");
+        let _ = writeln!(source, "scores[expert_{j}] = score;");
+        let _ = writeln!(source, "float c = score + b_{j};");
+        source.push_str("uint raw_bits = as_type<uint>(c);\n");
+        source.push_str("uint abs_bits = raw_bits & 0x7fffffffu;\n");
+        source.push_str("uint key = 0u;\n");
+        source.push_str("if (abs_bits <= 0x7f800000u) {\n");
+        source.push_str("if (abs_bits == 0u) raw_bits = 0u;\n");
+        source.push_str(
+            "key = (raw_bits & 0x80000000u) != 0u ? ~raw_bits : (raw_bits | 0x80000000u);\n",
+        );
+        source.push_str("}\n");
+        let _ = writeln!(source, "keys[{j}] = key;");
+        let _ = writeln!(source, "local_ids[{j}] = uint(expert_{j});");
+        if !full_lane {
+            let _ = writeln!(
+                source,
+                "}} else {{ keys[{j}] = 0u; local_ids[{j}] = 0xffffffffu; }}"
+            );
+        }
+        source.push_str("}\n");
     }
-    for (uint offset = 16; offset > 0; offset >>= 1) {
-        float oc = simd_shuffle_xor(best_choice, offset);
-        float os = simd_shuffle_xor(best_score, offset);
-        uint oi = simd_shuffle_xor(best_id, offset);
-        bool an = metal::isnan(oc);
-        bool bn = metal::isnan(best_choice);
-        bool better = an || bn ? (an != bn ? !an : oi < best_id)
-                               : (oc != best_choice ? oc > best_choice : oi < best_id);
-        if (better) {
-            best_choice = oc;
-            best_score = os;
-            best_id = oi;
+    for phase in 0..per_lane {
+        for j in (phase % 2..per_lane - 1).step_by(2) {
+            let n = j + 1;
+            let _ = writeln!(
+                source,
+                "{{ uint k0 = keys[{j}], k1 = keys[{n}], i0 = local_ids[{j}], i1 = local_ids[{n}]; bool better = k1 > k0 || (k1 == k0 && i1 < i0); keys[{j}] = better ? k1 : k0; keys[{n}] = better ? k0 : k1; local_ids[{j}] = better ? i1 : i0; local_ids[{n}] = better ? i0 : i1; }}"
+            );
         }
     }
-    if ((best_id & 31u) == lane) remaining &= ~(1u << (best_id >> 5));
-    if (lane == uint(k)) {
-        my_id = best_id;
-        my_score = best_score;
+    source.push_str("uint my_id = 0;\n");
+    for k in 0..8 {
+        source.push_str("{\n");
+        source.push_str("uint head_key = keys[0];\nuint head_id = local_ids[0];\n");
+        source.push_str("uint max_key = simd_max(head_key);\nuint candidate = head_key == max_key ? head_id : 0xffffffffu;\nuint best_id = simd_min(candidate);\n");
+        source.push_str("bool won = best_id != 0xffffffffu && head_id == best_id;\n");
+        for j in 0..per_lane - 1 {
+            let n = j + 1;
+            let _ = writeln!(
+                source,
+                "keys[{j}] = won ? keys[{n}] : keys[{j}]; local_ids[{j}] = won ? local_ids[{n}] : local_ids[{j}];"
+            );
+        }
+        let last = per_lane - 1;
+        let _ = writeln!(source, "keys[{last}] = won ? 0u : keys[{last}];");
+        let _ = writeln!(
+            source,
+            "local_ids[{last}] = won ? 0xffffffffu : local_ids[{last}];"
+        );
+        let _ = writeln!(source, "if (lane == {k}u) my_id = best_id;");
+        source.push_str("}\n");
     }
-    if (lane == 0u && k < 4) subtotal = best_score + subtotal;
-    if (lane == 1u && k >= 4) subtotal = best_score + subtotal;
-}
-float denominator = simd_broadcast(simd_sum(subtotal), 0);
-if (lane < 8u) {
-    ids[lane] = my_id;
-    if (OFFICIAL) {
-        weights[lane] = (my_score / (denominator + 1e-20f)) * 2.5f;
+    source.push_str("threadgroup_barrier(mem_flags::mem_device);\n");
+    source.push_str("float my_score = lane < 8u ? scores[my_id] : 0.0f;\n");
+    for k in 0..8 {
+        let _ = writeln!(source, "float s{k} = simd_broadcast(my_score, {k});");
+    }
+    source.push_str("float subtotal = 0.0f;\n");
+    source.push_str("if (lane == 0u) {\n");
+    for k in 0..4 {
+        let _ = writeln!(source, "subtotal = s{k} + subtotal;");
+    }
+    source.push_str("} else if (lane == 1u) {\n");
+    for k in 4..8 {
+        let _ = writeln!(source, "subtotal = s{k} + subtotal;");
+    }
+    source.push_str("}\n");
+    source.push_str("float denominator = simd_broadcast(simd_sum(subtotal), 0);\n");
+    source.push_str("if (lane < 8u) {\nids[lane] = my_id;\n");
+    if official {
+        source.push_str("weights[lane] = (my_score / (denominator + 1e-20f)) * 2.5f;\n");
     } else {
-        weights[lane] = (my_score * 2.5f) / denominator;
+        source.push_str("weights[lane] = (my_score * 2.5f) / denominator;\n");
     }
+    source.push_str("}\n");
+    source
 }
-"#;
 
 pub(super) const ROUTER_GEMV: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Replicates MLX gemv_float32_bm4_bn1_sm1_sn32_tm4_tn4 for [192, 2560],
 // reading the BF16 weight and input directly since BF16->FP32 is exact.
 const uint lane = thread_index_in_simdgroup;
-const uint sg = simdgroup_index_in_threadgroup;
-const int out_row = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 4;
-float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+const int out_row = int(threadgroup_position_in_grid.x);
+float result = 0.0f;
 int bn = int(lane) * 4;
 for (int i = 0; i < 20; ++i) {
     const float v0 = float(vector[bn]);
     const float v1 = float(vector[bn + 1]);
     const float v2 = float(vector[bn + 2]);
     const float v3 = float(vector[bn + 3]);
-    for (int tm = 0; tm < 4; ++tm) {
-        const device bfloat* row = weight + (out_row + tm) * 2560 + bn;
-        result[tm] += float(row[0]) * v0;
-        result[tm] += float(row[1]) * v1;
-        result[tm] += float(row[2]) * v2;
-        result[tm] += float(row[3]) * v3;
-    }
+    const device bfloat* row = weight + out_row * 2560 + bn;
+    result += float(row[0]) * v0;
+    result += float(row[1]) * v1;
+    result += float(row[2]) * v2;
+    result += float(row[3]) * v3;
     bn += 128;
 }
-for (int tm = 0; tm < 4; ++tm) {
-    for (int s = 16; s >= 1; s >>= 1) {
-        result[tm] += simd_shuffle_down(result[tm], ushort(s));
-    }
+for (int s = 16; s >= 1; s >>= 1) {
+    result += simd_shuffle_down(result, ushort(s));
 }
 if (lane == 0u) {
-    for (int tm = 0; tm < 4; ++tm) {
-        logits[out_row + tm] = result[tm];
-    }
+    logits[out_row] = result;
 }
 "#;
 

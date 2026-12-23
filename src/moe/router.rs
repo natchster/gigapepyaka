@@ -357,17 +357,17 @@ pub(super) fn router_gemv(vector: &Array, weight: &Array) -> Result<Array> {
             )?);
         }
         let mut outputs = unsafe {
-            // SAFETY: twelve 128-thread threadgroups each write sixteen distinct
-            // output rows; every read stays inside the 2560-element vector and
-            // the [192, 2560] weight matrix.
+            // SAFETY: 192 32-thread threadgroups each write one distinct output row;
+            // every read stays inside the 2560-element vector and the
+            // [192, 2560] weight matrix.
             cached.as_ref().unwrap().apply(
                 &[vector, weight],
                 &[MetalKernelOutput {
                     shape: vec![192],
                     dtype: Dtype::Float32,
                 }],
-                (12 * 128, 1, 1),
-                (128, 1, 1),
+                (192 * 32, 1, 1),
+                (32, 1, 1),
                 Default::default(),
             )?
         };
@@ -418,27 +418,35 @@ pub(super) fn fused_route_select(
         ));
     }
     let experts = shape[0];
+    let official = epsilon == RouterEpsilon::Official;
     thread_local! {
-        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        static KERNELS: RefCell<Vec<((i32, bool), MetalKernel)>> = const { RefCell::new(Vec::new()) };
     }
-    KERNEL.with(|cached| {
+    KERNELS.with(|cached| {
         let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
-                "giga_moe_m1_route_select",
-                &["logits", "bias"],
-                &["scores", "ids", "weights"],
-                metal::ROUTE_SELECT,
-                MetalKernelOptions {
-                    ensure_row_contiguous: true,
-                    ..Default::default()
-                },
-            )?);
-        }
+        let key = (experts, official);
+        let position = match cached.iter().position(|(entry, _)| *entry == key) {
+            Some(position) => position,
+            None => {
+                let source = metal::route_select_source(experts as usize, official);
+                let kernel = MetalKernel::new(
+                    "giga_moe_m1_route_select",
+                    &["logits", "bias"],
+                    &["scores", "ids", "weights"],
+                    &source,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?;
+                cached.push((key, kernel));
+                cached.len() - 1
+            }
+        };
         let mut outputs = unsafe {
             // SAFETY: each lane covers its strided experts within [0, experts), the single
             // simdgroup writes each score once, and lanes 0–7 write only the eight outputs.
-            cached.as_ref().unwrap().apply(
+            cached[position].1.apply(
                 &[logits, bias],
                 &[
                     MetalKernelOutput {
@@ -456,16 +464,7 @@ pub(super) fn fused_route_select(
                 ],
                 (32, 1, 1),
                 (32, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("E".into(), TemplateArg::Int(experts)),
-                        (
-                            "OFFICIAL".into(),
-                            TemplateArg::Bool(epsilon == RouterEpsilon::Official),
-                        ),
-                    ],
-                    ..Default::default()
-                },
+                fast::MetalKernelApplyOptions::default(),
             )?
         };
         Ok(Routing {
