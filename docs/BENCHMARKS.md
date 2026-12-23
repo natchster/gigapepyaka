@@ -1830,14 +1830,14 @@ The exact 8K graph was also rechecked after these experiments. Two unforced runs
 
 The lesa80 Q4 checkpoint at revision `219bd7a1fa06750b9234f081a4e730d57bb62629` is downloaded once under `$HOME/.lmstudio/models/lesa80/GigaChat4-37B-A4B-MLX-Q4`. All five model shards and the DFlash draft match their published SHA-256 values. `giga inspect` validates 54,898 tensors as affine 4-bit with 64-element groups, and the Russian seven-token output IDs match applerum exactly. Custom Q8-only expert branches are gated off; lower-bit stock GatherQMM works in sorted and unsorted chunk paths. Raw reports are `target/q4-baseline/`.
 
-The current rows combine the established Q4 128 baseline with the 0.9.39 MPP qualification at 512/1024/2048. Values are arithmetic means on the reference M4 Pro/64 GB; campaign-specific warmups, samples, and fresh-process counts are documented in the sections below.
+The current rows combine the established Q4 128 baseline with the 0.9.39/0.9.40 MPP qualification at 512/1024/2048. Values are arithmetic means on the reference M4 Pro/64 GB; campaign-specific warmups, samples, and fresh-process counts are documented in the sections below.
 
 | Regime | Implementation | Metric | 128 | 512 | 1024 | 2048 |
 |---|---|---|---:|---:|---:|---:|
 | Warm | applerum | Prefill tok/s | 474.8 | 715.3 | 750.9 | 748.3 |
-| Warm | Gigapepyaka | Prefill tok/s | **569.4** | **781.9** | **771.4** | **762.5** |
+| Warm | Gigapepyaka | Prefill tok/s | **569.4** | **781.9** | **771.4** | **788.1** |
 | Warm | applerum | TTFT s | 0.27 | 0.72 | 1.36 | 2.74 |
-| Warm | Gigapepyaka | TTFT s | **0.22** | **0.66** | **1.33** | **2.69** |
+| Warm | Gigapepyaka | TTFT s | **0.22** | **0.66** | **1.33** | **2.60** |
 | Cold | applerum | Prefill tok/s | 417.7 | 676.0 | 719.0 | 734.8 |
 | Cold | Gigapepyaka | Prefill tok/s | **503.4** | **755.2** | **779.8** | **780.8** |
 | Cold | applerum | TTFT s | 0.31 | 0.76 | 1.42 | 2.79 |
@@ -2599,7 +2599,7 @@ The same quality commit speeds the exhaustive MoE tiled-gather test by caching e
 
 The MetalPerformancePrimitives affine-Q4 MoE path now handles gate/up/down offset projections at 512/1024-token chunks in both warm and cold execution, plus cold single-chunk 2048-token execution. Its scheduling and adaptive 8/16/24/32-row inner `matmul2d` pipeline follow the promoted Q8 MPP offset kernel, with 32-row outer tiles, four simdgroups per threadgroup at 512/1024, double-buffered BF16 weight staging, register prefetch, clamped input windows for partial expert rows, shared chunk expert offsets, and a thread-local kernel cache keyed by quantization width. Each Q4 weight word contains eight nibbles; staging uses MLX's exact low-nibble `scale * (byte & 0x0f) + bias` and high-nibble `(scale / 16.0f) * (byte & 0xf0) + bias` expressions in BF16 before MPP matmul accumulation. Focused `expert_mpp_q4_offset_matches_stock_bitwise` coverage tests all 12 tile/SGS combinations at row boundaries from 32 through 130, standalone/shared offsets, sparse experts, and a multi-chunk 65-expert shape against stock MLX bitwise. The existing Q8 MPP test remains bitwise-exact.
 
-The unset default enables MPP Q4 only for 512/1024-token chunks and cold 2048 tokens; Q4 128 keeps the promoted small-batch GEMV/MMA path, warm 2048 keeps its stock sorted-RHS path, and decode/fixed64 are unchanged. `GIGA_MOE_Q4_MPP=off|stock|0|false` restores the previous BM16 custom offset path, while `on|all|1|true` forces the MPP path for diagnostics. `GIGA_MOE_Q8_MPP_BM=8|16|24|32` and `GIGA_MOE_Q8_MPP_SGS=1|2|4` remain calibration overrides for both MPP bit widths. The Q4 dequant helper and header remain separate from Q8 so the Q8 shader and policy are unchanged.
+The unset default enables MPP Q4 only for 512/1024-token chunks and cold 2048 tokens; Q4 128 keeps the promoted small-batch GEMV/MMA path, warm 2048 keeps its stock sorted-RHS path in 0.9.39 (superseded by 0.9.40 below), and decode/fixed64 are unchanged. `GIGA_MOE_Q4_MPP=off|stock|0|false` restores the previous BM16 custom offset path, while `on|all|1|true` forces the MPP path for diagnostics. `GIGA_MOE_Q8_MPP_BM=8|16|24|32` and `GIGA_MOE_Q8_MPP_SGS=1|2|4` remain calibration overrides for both MPP bit widths. The Q4 dequant helper and header remain separate from Q8 so the Q8 shader and policy are unchanged.
 
 Initial accepted quiet screens (five warmups/five samples warm; fresh single-sample processes cold) already showed exact-hash gains at warm 512 (745.8→800.5 tok/s), warm 1024 (727.5→810.5), cold 512 (714.1→761.8), cold 1024 (740.1→770.7), and cold 2048 clean runs (747.4→783.5 with one accepted MPP sample 628.9 under 16.1% mean/23.8% max external CPU retained). The final qualification uses the rebuilt default binary against the `GIGA_MOE_Q4_MPP=off` control in fresh-process ABBA order, with two rounds at warm 512/1024, cold 1024, and cold 2048, and three rounds at cold 512 after one accepted tail sample. All 44 qualification load reports passed on their first attempt with 3.7–11.1% mean and 4.7–12.4% maximum external CPU. Every sample retains its prompt's established SHA-256, and all process means and pooled values retain all outliers:
 
@@ -2612,3 +2612,18 @@ Initial accepted quiet screens (five warmups/five samples warm; fresh single-sam
 | Cold 2048 | 747.3 / 748.3 / 743.7 / 748.6 | 777.3 / 783.6 / 779.7 / 782.4 | 747.0 / 747.8 | **780.8 / 781.1** | **+4.5%** | 2.742 → 2.623 | `835fffb4` |
 
 Warm 512 ranges are 682.4–750.0 versus 750.0–804.8 tok/s; warm 1024 ranges are 686.0–755.4 versus 719.6–819.0; warm TTFT ranges are 0.683–0.750 versus 0.636–0.683 s and 1.356–1.493 versus 1.250–1.423 s. Every warm pair improves in both rounds. Cold 1024 and cold 2048 improve every pair across both rounds and have tight candidate ranges (770.4–787.2 and 777.3–783.6 tok/s). Cold 512 improves every pair in rounds 1 and 3 and reverses one pair in round 2 only because the accepted candidate process remains in the record at 703.4 tok/s; pooled mean and median still improve, and the third round confirms recurrence (721.1→769.2 tok/s). Raw qualification reports and load files are `target/q4-mpp-qual/{warm512,warm1024,cold512,cold1024,cold2048}-r*`, with exploratory screens under `target/q4-mpp-screen/`.
+
+## 0.9.40 Q4 MPP warm-2048 promotion
+
+Q4 warm 2048 previously kept stock sorted-RHS projections while the 0.9.39 MPP default covered 512/1024 and cold 2048. Forcing the existing Q4 MPP path with `GIGA_MOE_Q4_OFFSETS=all GIGA_MOE_Q4_MPP=on` produced a paired screen of 686.9 control versus 763.4 MPP tok/s with exact hash `835fffb4...`, followed by an ABBA screen of 722.1/737.5 control versus 772.7/789.6 MPP tok/s with all ten MPP samples in 766.0–795.6 tok/s. The policy now includes 2048 tokens regardless of warm/cold execution, and `q4_offset_all` enables the 2048 sorted-RHS offset path when cold or when Q4 MPP is active. `GIGA_MOE_Q4_MPP=off` therefore restores the prior stock sorted-RHS warm-2048 path rather than the rejected BM16 offset path; Q4 128 and decode/fixed64 remain unchanged.
+
+Two independent fresh-process ABBA rounds (four fresh processes per round, five warmups and five warm samples per process, 20 samples per arm) all pass load acceptance on first attempt at 4.3–5.3% mean and 5.4–14.4% max external CPU:
+
+| Round | Control process means, tok/s | Default process means, tok/s |
+|---|---:|---:|
+| 1 | 754.6 / 722.0 | 761.5 / 768.0 |
+| 2 | 738.1 / 747.9 | 810.4 / 812.4 |
+
+Pooled warm prefill improves from **740.6 mean / 740.8 median** to **788.1 / 788.4 tok/s** (+6.4%), with ranges 710.8–761.7 versus 753.1–816.7 tok/s, mean TTFT 2.766 to 2.601 s, and every default process mean above every control. Every sample retains SHA-256 `835fffb424ecd8ce58b25232dd5a9957ba754c6ed92ad0e48261ba95466cd059`. Q4 warm 2048 therefore enters the core row at **788.1 tok/s / 2.60 s**, superseding 762.5/2.69; Q8 warm 2048 remains on its prior path because its MPP tails remain unresolved. Raw reports and load files are `target/q4-mpp-2048-qual/warm2048-r{0,1}-*`.
+
+Follow-up MPP schedule screens after 0.9.39 keep the default BM32/SGS4 schedule. At warm 1024, one accepted process each measures 822.3 tok/s default, 823.7 SGS2 (+0.2%, neutral), 808.2 BM24, and 760.8 BM16; at warm 512, default measures 800.8 versus 797.8 SGS2 and 770.6 BM24. Every screen retains its exact hash. Raw reports are `target/q4-mpp-screen-schedule/{warm512,warm1024,warm2048}*/`.

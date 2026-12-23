@@ -1028,8 +1028,8 @@ fn mpp_q8_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool 
     forced.unwrap_or(warm_prefill && matches!(tokens, 128 | 512 | 1024))
 }
 
-fn mpp_q4_policy(forced: Option<bool>, tokens: i32, warm_prefill: bool) -> bool {
-    forced.unwrap_or(matches!(tokens, 512 | 1024) || (!warm_prefill && tokens == 2048))
+fn mpp_q4_policy(forced: Option<bool>, tokens: i32, _warm_prefill: bool) -> bool {
+    forced.unwrap_or(matches!(tokens, 512 | 1024 | 2048))
 }
 
 fn mpp_q4_enabled(tokens: i32, warm_prefill: bool) -> bool {
@@ -1272,9 +1272,10 @@ impl GroupedExperts {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
+        let q4_mpp = self.gate_proj.bits == 4 && mpp_q4_enabled(tokens, warm_prefill);
         let q4_offset_all = self.gate_proj.bits == 4
             && (matches!(tokens, 512 | 1024)
-                || (tokens == 2048 && !warm_prefill)
+                || (tokens == 2048 && (!warm_prefill || q4_mpp))
                 || q4_offset_all_enabled());
         let q6_offset_all = self.gate_proj.bits == 6
             && (q6_offset_all_for_shape(tokens, warm_prefill) || q6_offset_all_enabled());
@@ -1347,8 +1348,7 @@ impl GroupedExperts {
                         self.gate_proj.weight.shape()[0],
                     )?;
                     let mpp_rows = mpp_q8_tile_rows();
-                    let use_mpp = (q8 && mpp_q8_enabled(tokens, warm_prefill))
-                        || (self.gate_proj.bits == 4 && mpp_q4_enabled(tokens, warm_prefill));
+                    let use_mpp = (q8 && mpp_q8_enabled(tokens, warm_prefill)) || q4_mpp;
                     if use_mpp && slots >= mpp_rows {
                         (
                             self.gate_proj.gather_mpp_offset_with_tile_rows(
@@ -1415,8 +1415,7 @@ impl GroupedExperts {
                 shared_expert_offsets(&mut shared_offsets, &ids, self.gate_proj.weight.shape()[0])?;
             let tile_rows = stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
             let mpp_rows = mpp_q8_tile_rows();
-            let use_mpp = (q8 && mpp_q8_enabled(tokens, warm_prefill))
-                || (self.gate_proj.bits == 4 && mpp_q4_enabled(tokens, warm_prefill));
+            let use_mpp = (q8 && mpp_q8_enabled(tokens, warm_prefill)) || q4_mpp;
             if use_mpp && slots >= mpp_rows {
                 self.down_proj.gather_mpp_offset_with_tile_rows(
                     &hidden,
