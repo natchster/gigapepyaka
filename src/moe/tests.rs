@@ -105,29 +105,56 @@ fn packed_grouped_affine_weights(
     seed: usize,
 ) -> Vec<u32> {
     assert!(matches!(bits, 4 | 6 | 8));
+    assert_eq!(inputs % 64, 0);
     let mask = (1usize << bits) - 1;
     let mut packed = Vec::with_capacity(experts * rows * inputs * bits / 32);
-    let mut word = 0_u64;
-    let mut used = 0_u32;
     for expert in 0..experts {
         for row in 0..rows {
             let global_row = expert * rows + row;
             let base =
                 (global_row * inputs * 37 + global_row * 29 + expert * 61 + seed * 43) & mask;
             let mut value = base;
-            for _ in 0..inputs {
-                word |= (value as u64) << used;
-                used += bits as u32;
-                if used >= 32 {
-                    packed.push(word as u32);
-                    word >>= 32;
-                    used -= 32;
+            match bits {
+                4 => {
+                    for _ in 0..inputs / 8 {
+                        let mut word = 0_u32;
+                        for shift in (0..32).step_by(4) {
+                            word |= (value as u32) << shift;
+                            value = (value + 37) & mask;
+                        }
+                        packed.push(word);
+                    }
                 }
-                value = (value + 37) & mask;
+                6 => {
+                    for _ in 0..inputs / 16 {
+                        let mut word = 0_u128;
+                        for shift in (0..96).step_by(6) {
+                            word |= (value as u128) << shift;
+                            value = (value + 37) & mask;
+                        }
+                        packed.push(word as u32);
+                        packed.push((word >> 32) as u32);
+                        packed.push((word >> 64) as u32);
+                    }
+                }
+                8 => {
+                    for _ in 0..inputs / 4 {
+                        let b0 = value as u32;
+                        value = (value + 37) & mask;
+                        let b1 = value as u32;
+                        value = (value + 37) & mask;
+                        let b2 = value as u32;
+                        value = (value + 37) & mask;
+                        let b3 = value as u32;
+                        value = (value + 37) & mask;
+                        packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                    }
+                }
+                _ => unreachable!(),
             }
         }
     }
-    assert_eq!(used, 0);
+    assert_eq!(packed.len(), experts * rows * inputs * bits / 32);
     packed
 }
 
@@ -1066,6 +1093,20 @@ fn q4_gate_up_metal_policy_defaults_on_with_explicit_fallbacks() {
     for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
         assert!(!q4_gate_up_metal_policy(Some(disabled)));
     }
+    let gate = grouped_affine_linear_with_seed(1, 768, 2560, 4, 0);
+    let up = grouped_affine_linear_with_seed(1, 768, 2560, 4, 1);
+    let x = bf16_array(&[0.0_f32; 2560], &[2560]);
+    let ids = Array::from_slice(&[0_u32; 8], &[8]);
+    assert!(q4_gate_up_metal_eligible(&gate, &up, &x, &ids));
+    let up_two_experts = grouped_affine_linear_with_seed(2, 768, 2560, 4, 1);
+    assert!(!q4_gate_up_metal_eligible(&gate, &up_two_experts, &x, &ids));
+    let x_float32 = Array::from_slice(&[0.0_f32; 2560], &[2560]);
+    assert!(!q4_gate_up_metal_eligible(&gate, &up, &x_float32, &ids));
+    let ids_int32 = Array::from_slice(&[0_i32; 8], &[8]);
+    assert!(!q4_gate_up_metal_eligible(&gate, &up, &x, &ids_int32));
+    let mut gate_q8 = gate.clone();
+    gate_q8.bits = 8;
+    assert!(!q4_gate_up_metal_eligible(&gate_q8, &up, &x, &ids));
 }
 
 #[test]
@@ -1420,6 +1461,19 @@ fn q4_down_metal_policy_defaults_on_with_explicit_fallbacks() {
     for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
         assert!(!q4_down_metal_policy(Some(disabled)));
     }
+    let down = grouped_affine_linear_with_seed(1, 2560, 768, 4, 2);
+    let hidden = bf16_array(&[0.0_f32; 8 * 768], &[8, 1, 768]);
+    let ids = Array::from_slice(&[0_u32; 8], &[8]);
+    assert!(q4_down_metal_eligible(&down, &hidden, &ids));
+    let hidden_wrong_rank = bf16_array(&[0.0_f32; 8 * 768], &[8, 768]);
+    assert!(!q4_down_metal_eligible(&down, &hidden_wrong_rank, &ids));
+    let hidden_float32 = Array::from_slice(&[0.0_f32; 8 * 768], &[8, 1, 768]);
+    assert!(!q4_down_metal_eligible(&down, &hidden_float32, &ids));
+    let ids_short = Array::from_slice(&[0_u32; 7], &[7]);
+    assert!(!q4_down_metal_eligible(&down, &hidden, &ids_short));
+    let mut down_q8 = down.clone();
+    down_q8.bits = 8;
+    assert!(!q4_down_metal_eligible(&down_q8, &hidden, &ids));
 }
 
 #[test]
