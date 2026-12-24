@@ -658,6 +658,72 @@ impl GroupedLinear {
         })
     }
 
+    fn m1_fused_gate_up_q4_fast(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
+        assert_eq!(gate.bits, 4);
+        assert_eq!(up.bits, 4);
+        let experts = gate.weight.shape()[0];
+        for projection in [gate, up] {
+            assert_eq!(projection.weight.shape(), [experts, 768, 320]);
+            assert_eq!(projection.scales.shape(), [experts, 768, 40]);
+            assert_eq!(projection.biases.shape(), projection.scales.shape());
+            assert_eq!(projection.weight.dtype(), Dtype::Uint32);
+            assert_eq!(projection.scales.dtype(), Dtype::Bfloat16);
+            assert_eq!(projection.biases.dtype(), Dtype::Bfloat16);
+        }
+        assert_eq!(x.shape(), [2560]);
+        assert_eq!(x.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        const RPS: i32 = 1;
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_m1_gate_up_q4_fast",
+                    &[
+                        "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
+                    ],
+                    &["hidden"],
+                    metal::M1_GATE_UP_Q4_FAST,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let mut outputs = unsafe {
+                // SAFETY: every threadgroup covers RPS gate/up rows per simdgroup for one slot
+                // and writes only its selected expert rows.
+                cached.as_ref().unwrap().apply(
+                    &[
+                        x,
+                        &gate.weight,
+                        &gate.scales,
+                        &gate.biases,
+                        &up.weight,
+                        &up.scales,
+                        &up.biases,
+                        ids,
+                    ],
+                    &[MetalKernelOutput {
+                        shape: vec![8, 768],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32, 8 * 768 / RPS, 1),
+                    (32, 2, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        })
+    }
+
     fn m2_fused_gate_up_q8(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
         assert_eq!(gate.bits, 8);
         assert_eq!(up.bits, 8);
@@ -1282,6 +1348,18 @@ impl GroupedExperts {
     }
 
     fn gather_m1_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
+        if self.gate_proj.bits == 4
+            && q4_gate_up_metal_enabled()
+            && q4_gate_up_metal_eligible(&self.gate_proj, &self.up_proj, x, ids)
+        {
+            return GroupedLinear::m1_fused_gate_up_q4_fast(
+                &self.gate_proj,
+                &self.up_proj,
+                x,
+                ids,
+            )?
+            .reshape(&[EXPERTS_PER_TOKEN as i32, 1, -1]);
+        }
         if !matches!(self.gate_proj.bits, 6 | 8) {
             return self.gather_hidden(x, ids);
         }
@@ -1848,6 +1926,47 @@ fn q4_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> boo
         && linear.biases.shape() == linear.scales.shape()
         && linear.scales.dtype() == Dtype::Bfloat16
         && linear.biases.dtype() == Dtype::Bfloat16
+}
+
+fn q4_gate_up_metal_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "stock" | "legacy" | "mlx")
+    )
+}
+
+fn q4_gate_up_metal_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        q4_gate_up_metal_policy(std::env::var("GIGA_MOE_Q4_GATE_UP").ok().as_deref())
+    })
+}
+
+fn q4_gate_up_metal_eligible(
+    gate: &GroupedLinear,
+    up: &GroupedLinear,
+    x: &Array,
+    ids: &Array,
+) -> bool {
+    gate.bits == 4
+        && up.bits == 4
+        && x.shape() == [2560]
+        && x.dtype() == Dtype::Bfloat16
+        && ids.shape() == [8]
+        && ids.dtype() == Dtype::Uint32
+        && gate.weight.ndim() == 3
+        && gate.weight.shape()[1..] == [768, 320]
+        && gate.weight.dtype() == Dtype::Uint32
+        && gate.scales.shape() == [gate.weight.shape()[0], 768, 40]
+        && gate.biases.shape() == gate.scales.shape()
+        && gate.scales.dtype() == Dtype::Bfloat16
+        && gate.biases.dtype() == Dtype::Bfloat16
+        && up.weight.shape() == gate.weight.shape()
+        && up.weight.dtype() == Dtype::Uint32
+        && up.scales.shape() == gate.scales.shape()
+        && up.biases.shape() == gate.biases.shape()
+        && up.scales.dtype() == Dtype::Bfloat16
+        && up.biases.dtype() == Dtype::Bfloat16
 }
 
 fn shared_m1_slot_enabled() -> bool {

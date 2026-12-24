@@ -503,6 +503,99 @@ else if (ADAPTIVE && end - begin <= 48) compute_rows(metal::integral_constant<in
 else compute_rows(metal::integral_constant<int, BM>{});
 "#;
 
+pub(super) const M1_GATE_UP_Q4_FAST: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Static fused Q4 M=1 gate/up/SwiGLU replicating MLX affine_gather_qmv_fast arithmetic.
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 2560;
+constexpr int N = 768;
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int block = int(threadgroup_position_in_grid.y);
+const int blocks_per_slot = N / (2 * RPS);
+const int slot = block / blocks_per_slot;
+const int out_row = (block % blocks_per_slot) * (2 * RPS) + int(simd) * RPS;
+const size_t expert = ids[slot];
+const device uint8_t* gate_w = (const device uint8_t*)w_gate +
+    (expert * N + out_row) * (K / 2) + int(lane) * 8;
+const device uint8_t* up_w = (const device uint8_t*)w_up +
+    (expert * N + out_row) * (K / 2) + int(lane) * 8;
+const device bfloat* gate_s = s_gate +
+    (expert * N + out_row) * (K / GS) + int(lane) / 4;
+const device bfloat* gate_b = b_gate +
+    (expert * N + out_row) * (K / GS) + int(lane) / 4;
+const device bfloat* up_s = s_up +
+    (expert * N + out_row) * (K / GS) + int(lane) / 4;
+const device bfloat* up_b = b_up +
+    (expert * N + out_row) * (K / GS) + int(lane) / 4;
+const device bfloat* xthread = x + int(lane) * 16;
+float gate_result[RPS];
+float up_result[RPS];
+for (int row = 0; row < RPS; ++row) {
+    gate_result[row] = 0.0f;
+    up_result[row] = 0.0f;
+}
+for (int k = 0; k < K; k += 512) {
+    float xv[16];
+    float sum = 0.0f;
+    for (int i = 0; i < 16; i += 4) {
+        sum += xthread[i] + xthread[i + 1] + xthread[i + 2] + xthread[i + 3];
+        xv[i] = xthread[i];
+        xv[i + 1] = xthread[i + 1] / 16.0f;
+        xv[i + 2] = xthread[i + 2] / 256.0f;
+        xv[i + 3] = xthread[i + 3] / 4096.0f;
+    }
+    for (int row = 0; row < RPS; ++row) {
+        const device uint16_t* gw =
+            (const device uint16_t*)(gate_w + row * (K / 2));
+        const device uint16_t* uw =
+            (const device uint16_t*)(up_w + row * (K / 2));
+        float ga = 0.0f;
+        float ua = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            ga += (xv[4 * i] * (gw[i] & 0x000f) +
+                xv[4 * i + 1] * (gw[i] & 0x00f0) +
+                xv[4 * i + 2] * (gw[i] & 0x0f00) +
+                xv[4 * i + 3] * (gw[i] & 0xf000));
+            ua += (xv[4 * i] * (uw[i] & 0x000f) +
+                xv[4 * i + 1] * (uw[i] & 0x00f0) +
+                xv[4 * i + 2] * (uw[i] & 0x0f00) +
+                xv[4 * i + 3] * (uw[i] & 0xf000));
+        }
+        const float gs = float(gate_s[row * (K / GS)]);
+        const float gb = float(gate_b[row * (K / GS)]);
+        const float us = float(up_s[row * (K / GS)]);
+        const float ub = float(up_b[row * (K / GS)]);
+        gate_result[row] += gs * ga + sum * gb;
+        up_result[row] += us * ua + sum * ub;
+    }
+    gate_w += 256;
+    up_w += 256;
+    gate_s += 8;
+    gate_b += 8;
+    up_s += 8;
+    up_b += 8;
+    xthread += 512;
+}
+for (int row = 0; row < RPS; ++row) {
+    gate_result[row] = simd_sum(gate_result[row]);
+    up_result[row] = simd_sum(up_result[row]);
+}
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        bfloat gate = bfloat(gate_result[row]);
+        bfloat up = bfloat(up_result[row]);
+        gate = metal::min(gate, bfloat(10.0f));
+        up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
+        const auto sy = 1 / (1 + metal::exp(metal::abs(gate)));
+        const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
+        const bfloat silu = gate * sigmoid;
+        hidden[slot * N + out_row + row] = silu * up;
+    }
+}
+"#;
+
 pub(super) const M1_GATE_UP_AFFINE: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).

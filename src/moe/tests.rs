@@ -1027,6 +1027,48 @@ fn m1_affine_gate_up_matches_stock_q4_q6_and_q8() {
 }
 
 #[test]
+fn m1_q4_fast_gate_up_matches_stock_bitwise() {
+    let ids_values = [0_u32, 1, 17, 63, 64, 127, 128, 191];
+    let ids = Array::from_slice(&ids_values, &[8]);
+    let zero = Array::from_slice(&[0_u32], &[1]);
+    let values = (0..2560)
+        .map(|index| ((index * 11) % 37) as f32 * 0.0625 - 1.0)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[2560]);
+    let input = x.reshape(&[1, 1, 2560]).unwrap();
+    let gate = grouped_affine_linear_with_seed(192, 768, 2560, 4, 0);
+    let up = grouped_affine_linear_with_seed(192, 768, 2560, 4, 1);
+    let expected_gate = gate
+        .gather_mlx(&input, &ids, Some(&zero), false)
+        .unwrap()
+        .reshape(&[8, 768])
+        .unwrap();
+    let expected_up = up
+        .gather_mlx(&input, &ids, Some(&zero), false)
+        .unwrap()
+        .reshape(&[8, 768])
+        .unwrap();
+    let expected = clipped_swiglu(&expected_gate, &expected_up).unwrap();
+    let actual = GroupedLinear::m1_fused_gate_up_q4_fast(&gate, &up, &x, &ids).unwrap();
+    assert_eq!(actual.shape(), &[8, 768]);
+    assert_eq!(
+        actual.to_vec_exact::<bf16>().unwrap(),
+        expected.to_vec_exact::<bf16>().unwrap()
+    );
+}
+
+#[test]
+fn q4_gate_up_metal_policy_defaults_on_with_explicit_fallbacks() {
+    assert!(q4_gate_up_metal_policy(None));
+    for enabled in ["on", "metal", "fused", "1", "true"] {
+        assert!(q4_gate_up_metal_policy(Some(enabled)));
+    }
+    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
+        assert!(!q4_gate_up_metal_policy(Some(disabled)));
+    }
+}
+
+#[test]
 fn gather_qmm_q8_output_matches_legacy_selected_experts() {
     let router_weight = (0..10 * 64)
         .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
