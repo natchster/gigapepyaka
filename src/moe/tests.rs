@@ -21,15 +21,25 @@ fn pack_q8(values: &[u8]) -> Vec<u32> {
 }
 
 fn q8_linear(seed: usize, rows: usize, inputs: usize) -> Linear {
+    q8_linear_with_scale(seed, rows, inputs, 0.03125, 0.0625)
+}
+
+fn q8_linear_with_scale(
+    seed: usize,
+    rows: usize,
+    inputs: usize,
+    scale_factor: f32,
+    bias_factor: f32,
+) -> Linear {
     let quantized = (0..rows * inputs)
         .map(|index| ((index * 37 + seed * 61 + index / inputs * 29) % 256) as u8)
         .collect::<Vec<_>>();
     let groups = inputs / 64;
     let scales = (0..rows * groups)
-        .map(|index| 0.03125 * (1 + (index + seed) % 5) as f32)
+        .map(|index| scale_factor * (1 + (index + seed) % 5) as f32)
         .collect::<Vec<_>>();
     let biases = (0..rows * groups)
-        .map(|index| ((index + seed) % 7) as f32 * 0.0625 - 0.1875)
+        .map(|index| bias_factor * ((index + seed) % 7) as f32 - 3.0 * bias_factor)
         .collect::<Vec<_>>();
     Linear::Affine {
         weight: Array::from_slice(&pack_q8(&quantized), &[rows as i32, (inputs / 4) as i32]),
@@ -284,6 +294,36 @@ fn assert_tiled_matches_mlx_configs(
             assert_same_bf16(&actual, &baseline);
         }
     }
+}
+
+fn assert_default_on_metal_policy(policy: fn(Option<&str>) -> bool) {
+    assert!(policy(None));
+    for enabled in ["on", "metal", "fused", "1", "true"] {
+        assert!(policy(Some(enabled)), "enabled={enabled}");
+    }
+    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
+        assert!(!policy(Some(disabled)), "disabled={disabled}");
+    }
+}
+
+fn assert_grouped_down_eligibility(
+    eligible: fn(&GroupedLinear, &Array, &Array) -> bool,
+    bits: usize,
+    wrong_bits: u8,
+) {
+    let down = grouped_affine_linear_with_seed(1, 2560, 768, bits, 2);
+    let hidden = bf16_array(&[0.0_f32; 8 * 768], &[8, 1, 768]);
+    let ids = Array::from_slice(&[0_u32; 8], &[8]);
+    assert!(eligible(&down, &hidden, &ids));
+    let hidden_wrong_rank = bf16_array(&[0.0_f32; 8 * 768], &[8, 768]);
+    assert!(!eligible(&down, &hidden_wrong_rank, &ids));
+    let hidden_float32 = Array::from_slice(&[0.0_f32; 8 * 768], &[8, 1, 768]);
+    assert!(!eligible(&down, &hidden_float32, &ids));
+    let ids_short = Array::from_slice(&[0_u32; 7], &[7]);
+    assert!(!eligible(&down, &hidden, &ids_short));
+    let mut mismatched = down.clone();
+    mismatched.bits = wrong_bits;
+    assert!(!eligible(&mismatched, &hidden, &ids));
 }
 
 fn assert_same_bf16(actual: &Array, expected: &Array) {
@@ -1086,13 +1126,7 @@ fn m1_q4_fast_gate_up_matches_stock_bitwise() {
 
 #[test]
 fn q4_gate_up_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert!(q4_gate_up_metal_policy(None));
-    for enabled in ["on", "metal", "fused", "1", "true"] {
-        assert!(q4_gate_up_metal_policy(Some(enabled)));
-    }
-    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
-        assert!(!q4_gate_up_metal_policy(Some(disabled)));
-    }
+    assert_default_on_metal_policy(q4_gate_up_metal_policy);
     let gate = grouped_affine_linear_with_seed(1, 768, 2560, 4, 0);
     let up = grouped_affine_linear_with_seed(1, 768, 2560, 4, 1);
     let x = bf16_array(&[0.0_f32; 2560], &[2560]);
@@ -1454,26 +1488,8 @@ fn q4_down_k768_static_matches_stock_bitwise() {
 
 #[test]
 fn q4_down_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert!(q4_down_metal_policy(None));
-    for enabled in ["on", "metal", "fused", "1", "true"] {
-        assert!(q4_down_metal_policy(Some(enabled)));
-    }
-    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
-        assert!(!q4_down_metal_policy(Some(disabled)));
-    }
-    let down = grouped_affine_linear_with_seed(1, 2560, 768, 4, 2);
-    let hidden = bf16_array(&[0.0_f32; 8 * 768], &[8, 1, 768]);
-    let ids = Array::from_slice(&[0_u32; 8], &[8]);
-    assert!(q4_down_metal_eligible(&down, &hidden, &ids));
-    let hidden_wrong_rank = bf16_array(&[0.0_f32; 8 * 768], &[8, 768]);
-    assert!(!q4_down_metal_eligible(&down, &hidden_wrong_rank, &ids));
-    let hidden_float32 = Array::from_slice(&[0.0_f32; 8 * 768], &[8, 1, 768]);
-    assert!(!q4_down_metal_eligible(&down, &hidden_float32, &ids));
-    let ids_short = Array::from_slice(&[0_u32; 7], &[7]);
-    assert!(!q4_down_metal_eligible(&down, &hidden, &ids_short));
-    let mut down_q8 = down.clone();
-    down_q8.bits = 8;
-    assert!(!q4_down_metal_eligible(&down_q8, &hidden, &ids));
+    assert_default_on_metal_policy(q4_down_metal_policy);
+    assert_grouped_down_eligibility(q4_down_metal_eligible, 4, 8);
 }
 
 #[test]
@@ -1501,51 +1517,8 @@ fn q8_down_k768_static_matches_stock_bitwise() {
 
 #[test]
 fn q8_down_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert!(q8_down_metal_policy(None));
-    for enabled in ["on", "metal", "fused", "1", "true"] {
-        assert!(q8_down_metal_policy(Some(enabled)));
-    }
-    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
-        assert!(!q8_down_metal_policy(Some(disabled)));
-    }
-    let down = grouped_affine_linear_with_seed(1, 2560, 768, 8, 2);
-    let hidden = bf16_array(&[0.0_f32; 8 * 768], &[8, 1, 768]);
-    let ids = Array::from_slice(&[0_u32; 8], &[8]);
-    assert!(q8_down_metal_eligible(&down, &hidden, &ids));
-    let hidden_wrong_rank = bf16_array(&[0.0_f32; 8 * 768], &[8, 768]);
-    assert!(!q8_down_metal_eligible(&down, &hidden_wrong_rank, &ids));
-    let hidden_float32 = Array::from_slice(&[0.0_f32; 8 * 768], &[8, 1, 768]);
-    assert!(!q8_down_metal_eligible(&down, &hidden_float32, &ids));
-    let ids_short = Array::from_slice(&[0_u32; 7], &[7]);
-    assert!(!q8_down_metal_eligible(&down, &hidden, &ids_short));
-    let mut down_q4 = down.clone();
-    down_q4.bits = 4;
-    assert!(!q8_down_metal_eligible(&down_q4, &hidden, &ids));
-}
-
-fn shared_q8_linear(
-    seed: usize,
-    rows: usize,
-    inputs: usize,
-    scale_factor: f32,
-    bias_factor: f32,
-) -> Linear {
-    let quantized = (0..rows * inputs)
-        .map(|index| ((index * 37 + seed * 61 + index / inputs * 29) % 256) as u8)
-        .collect::<Vec<_>>();
-    let groups = inputs / 64;
-    let scales = (0..rows * groups)
-        .map(|index| scale_factor * (1 + (index + seed) % 5) as f32)
-        .collect::<Vec<_>>();
-    let biases = (0..rows * groups)
-        .map(|index| bias_factor * ((index + seed) % 7) as f32 - 3.0 * bias_factor)
-        .collect::<Vec<_>>();
-    Linear::Affine {
-        weight: Array::from_slice(&pack_q8(&quantized), &[rows as i32, (inputs / 4) as i32]),
-        scales: bf16_array(&scales, &[rows as i32, groups as i32]),
-        biases: bf16_array(&biases, &[rows as i32, groups as i32]),
-        bits: 8,
-    }
+    assert_default_on_metal_policy(q8_down_metal_policy);
+    assert_grouped_down_eligibility(q8_down_metal_eligible, 8, 4);
 }
 
 #[test]
@@ -1555,8 +1528,8 @@ fn shared_q8_gate_up_matches_stock_bitwise() {
         .collect::<Vec<_>>();
     let x = bf16_array(&values, &[2560]);
     for (scale, bias) in [(0.00003_f32, 0.0005_f32), (0.0001, 0.001)] {
-        let gate = shared_q8_linear(3, 768, 2560, scale, bias);
-        let up = shared_q8_linear(4, 768, 2560, scale, bias);
+        let gate = q8_linear_with_scale(3, 768, 2560, scale, bias);
+        let up = q8_linear_with_scale(4, 768, 2560, scale, bias);
         let expected =
             clipped_swiglu(&gate.forward(&x).unwrap(), &up.forward(&x).unwrap()).unwrap();
         assert_eq!(expected.shape(), &[768]);
@@ -1575,7 +1548,7 @@ fn shared_q8_gate_up_matches_stock_bitwise() {
 
 #[test]
 fn shared_q8_down_combine_matches_stock_bitwise() {
-    let down = shared_q8_linear(5, 2560, 768, 0.0001, 0.001);
+    let down = q8_linear_with_scale(5, 2560, 768, 0.0001, 0.001);
     let hidden_values = (0..768)
         .map(|index| ((index * 13 + 5) % 23) as f32 * 0.125 - 1.375)
         .collect::<Vec<_>>();
@@ -1599,13 +1572,7 @@ fn shared_q8_down_combine_matches_stock_bitwise() {
 
 #[test]
 fn shared_q8_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert!(q8_shared_metal_policy(None));
-    for enabled in ["on", "metal", "fused", "1", "true"] {
-        assert!(q8_shared_metal_policy(Some(enabled)));
-    }
-    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
-        assert!(!q8_shared_metal_policy(Some(disabled)));
-    }
+    assert_default_on_metal_policy(q8_shared_metal_policy);
     let gate = q8_linear(3, 768, 2560);
     let up = q8_linear(4, 768, 2560);
     let down = q8_linear(5, 2560, 768);

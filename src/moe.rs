@@ -210,115 +210,102 @@ impl GroupedLinear {
         }
     }
 
-    fn gather_q4_down_k768(&self, x: &Array, ids: &Array) -> Result<Array> {
-        const RPS: i32 = 4;
-        const NSG: i32 = 2;
-        assert_eq!(self.bits, 4);
+    #[allow(clippy::too_many_arguments)]
+    fn gather_static_m1_down(
+        &self,
+        cached: &RefCell<Option<MetalKernel>>,
+        name: &str,
+        source: &str,
+        bits: u8,
+        rps: i32,
+        nsg: i32,
+        x: &Array,
+        ids: &Array,
+    ) -> Result<Array> {
+        assert_eq!(self.bits, bits);
         assert_eq!(x.shape(), [8, 1, 768]);
         assert_eq!(x.dtype(), Dtype::Bfloat16);
         assert_eq!(ids.shape(), [8]);
         assert_eq!(ids.dtype(), Dtype::Uint32);
         let experts = self.weight.shape()[0];
-        assert_eq!(self.weight.shape(), [experts, 2560, 96]);
+        assert_eq!(
+            self.weight.shape(),
+            [experts, 2560, 768 * i32::from(bits) / 32]
+        );
         assert_eq!(self.weight.dtype(), Dtype::Uint32);
         assert_eq!(self.scales.shape(), [experts, 2560, 12]);
         assert_eq!(self.biases.shape(), [experts, 2560, 12]);
         assert_eq!(self.scales.dtype(), Dtype::Bfloat16);
         assert_eq!(self.biases.dtype(), Dtype::Bfloat16);
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                name,
+                &["x", "w", "scales", "biases", "ids"],
+                &["out"],
+                source,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let outputs = unsafe {
+            // SAFETY: each threadgroup writes disjoint output rows of one selected
+            // expert using the static lane mapping replicated from stock QMV.
+            cached.as_ref().unwrap().apply(
+                &[x, &self.weight, &self.scales, &self.biases, ids],
+                &[MetalKernelOutput {
+                    shape: vec![8, 1, 2560],
+                    dtype: Dtype::Bfloat16,
+                }],
+                ((2560 / (rps * nsg)) * 32 * nsg, 8, 1),
+                (32 * nsg, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("RPS".into(), TemplateArg::Int(rps)),
+                        ("NSG".into(), TemplateArg::Int(nsg)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.into_iter().next().expect("static down output"))
+    }
+
+    fn gather_q4_down_k768(&self, x: &Array, ids: &Array) -> Result<Array> {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
         KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
-                    "giga_moe_q4_down_k768",
-                    &["x", "w", "scales", "biases", "ids"],
-                    &["out"],
-                    metal::Q4_DOWN_K768,
-                    MetalKernelOptions {
-                        ensure_row_contiguous: true,
-                        ..Default::default()
-                    },
-                )?);
-            }
-            let outputs = unsafe {
-                // SAFETY: each threadgroup writes disjoint output rows of one selected
-                // expert using the same 8-value lane mapping as stock generic QMV.
-                cached.as_ref().unwrap().apply(
-                    &[x, &self.weight, &self.scales, &self.biases, ids],
-                    &[MetalKernelOutput {
-                        shape: vec![8, 1, 2560],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    ((2560 / (RPS * NSG)) * 32 * NSG, 8, 1),
-                    (32 * NSG, 1, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![
-                            ("RPS".into(), TemplateArg::Int(RPS)),
-                            ("NSG".into(), TemplateArg::Int(NSG)),
-                        ],
-                        ..Default::default()
-                    },
-                )?
-            };
-            Ok::<_, Exception>(outputs.into_iter().next().expect("q4 down output"))
+            self.gather_static_m1_down(
+                cached,
+                "giga_moe_q4_down_k768",
+                metal::Q4_DOWN_K768,
+                4,
+                4,
+                2,
+                x,
+                ids,
+            )
         })
     }
 
     fn gather_q8_down_k768(&self, x: &Array, ids: &Array) -> Result<Array> {
-        const RPS: i32 = 2;
-        const NSG: i32 = 2;
-        assert_eq!(self.bits, 8);
-        assert_eq!(x.shape(), [8, 1, 768]);
-        assert_eq!(x.dtype(), Dtype::Bfloat16);
-        assert_eq!(ids.shape(), [8]);
-        assert_eq!(ids.dtype(), Dtype::Uint32);
-        let experts = self.weight.shape()[0];
-        assert_eq!(self.weight.shape(), [experts, 2560, 192]);
-        assert_eq!(self.weight.dtype(), Dtype::Uint32);
-        assert_eq!(self.scales.shape(), [experts, 2560, 12]);
-        assert_eq!(self.biases.shape(), [experts, 2560, 12]);
-        assert_eq!(self.scales.dtype(), Dtype::Bfloat16);
-        assert_eq!(self.biases.dtype(), Dtype::Bfloat16);
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
         KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
-                    "giga_moe_q8_down_k768",
-                    &["x", "w", "scales", "biases", "ids"],
-                    &["out"],
-                    metal::Q8_DOWN_K768,
-                    MetalKernelOptions {
-                        ensure_row_contiguous: true,
-                        ..Default::default()
-                    },
-                )?);
-            }
-            let outputs = unsafe {
-                // SAFETY: each threadgroup writes disjoint output rows of one selected
-                // expert using the same 8-value lane mapping as stock fast QMV.
-                cached.as_ref().unwrap().apply(
-                    &[x, &self.weight, &self.scales, &self.biases, ids],
-                    &[MetalKernelOutput {
-                        shape: vec![8, 1, 2560],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    ((2560 / (RPS * NSG)) * 32 * NSG, 8, 1),
-                    (32 * NSG, 1, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![
-                            ("RPS".into(), TemplateArg::Int(RPS)),
-                            ("NSG".into(), TemplateArg::Int(NSG)),
-                        ],
-                        ..Default::default()
-                    },
-                )?
-            };
-            Ok::<_, Exception>(outputs.into_iter().next().expect("q8 down output"))
+            self.gather_static_m1_down(
+                cached,
+                "giga_moe_q8_down_k768",
+                metal::Q8_DOWN_K768,
+                8,
+                2,
+                2,
+                x,
+                ids,
+            )
         })
     }
 
