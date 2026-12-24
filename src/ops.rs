@@ -637,21 +637,82 @@ fn gated_norm_metal_eligible(
         && down_weight.shape() == [width, 16]
 }
 
-fn gated_norm_metal(
+fn gated_norm_norm_up_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "split" | "legacy" | "compiled" | "stock")
+    )
+}
+
+fn gated_norm_norm_up_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        gated_norm_norm_up_policy(std::env::var("GIGA_GATED_NORM_NORM_UP").ok().as_deref())
+    })
+}
+
+fn gated_norm_norm_up_fused_metal(
     x: &Array,
     norm_weight: &Array,
     up_weight: &Array,
-    down_weight: &Array,
-    residual: Option<&Array>,
-) -> Result<Array> {
-    let width = gated_norm_metal_width(x.shape())
-        .ok_or_else(|| Exception::custom("unsupported GatedNorm Metal width"))?;
-    let normalized = fast::rms_norm(x, Some(norm_weight), RMS_EPSILON)?;
+    width: i32,
+    normalized_shape: &[i32],
+) -> Result<(Array, Array)> {
+    let group_threads = ((width / 4 + 31) / 32).max(8) * 32;
+    thread_local! {
+        static FUSED_KERNEL: RefCell<Option<fast::MetalKernel>> =
+            const { RefCell::new(None) };
+    }
+    FUSED_KERNEL.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(fast::MetalKernel::new(
+                "giga_gated_norm_norm_up_silu",
+                &["x", "norm_weight", "up_weight"],
+                &["normalized", "hidden"],
+                metal::GATED_NORM_NORM_UP_SILU,
+                fast::MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let borrowed = slot.borrow();
+        let outputs = unsafe {
+            // SAFETY: sixteen threadgroups each compute the exact norm and one
+            // hidden row; threadgroup 0 writes the shared normalized vector.
+            borrowed.as_ref().unwrap().apply(
+                &[x, norm_weight, up_weight],
+                &[
+                    fast::MetalKernelOutput {
+                        shape: normalized_shape.to_vec(),
+                        dtype: Dtype::Bfloat16,
+                    },
+                    fast::MetalKernelOutput {
+                        shape: vec![16],
+                        dtype: Dtype::Bfloat16,
+                    },
+                ],
+                (16 * group_threads, 1, 1),
+                (group_threads, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![("K".into(), fast::TemplateArg::Int(width))],
+                    ..Default::default()
+                },
+            )?
+        };
+        let mut outputs = outputs.into_iter();
+        Ok::<_, Exception>((
+            outputs.next().expect("fused normalized output"),
+            outputs.next().expect("fused hidden output"),
+        ))
+    })
+}
+
+fn gated_norm_metal_up(normalized: &Array, up_weight: &Array, width: i32) -> Result<Array> {
     thread_local! {
         static UP_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
-        static DOWN_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
-    let hidden = UP_KERNEL.with(|slot| {
+    UP_KERNEL.with(|slot| {
         if slot.borrow().is_none() {
             *slot.borrow_mut() = Some(fast::MetalKernel::new(
                 "giga_gated_norm_up_silu",
@@ -669,7 +730,7 @@ fn gated_norm_metal(
             // SAFETY: sixteen threadgroups each write one disjoint BF16 hidden value;
             // reads stay within the width-element normalized vector and [16, width] weight.
             borrowed.as_ref().unwrap().apply(
-                &[&normalized, up_weight],
+                &[normalized, up_weight],
                 &[fast::MetalKernelOutput {
                     shape: vec![16],
                     dtype: Dtype::Bfloat16,
@@ -683,9 +744,21 @@ fn gated_norm_metal(
             )?
         };
         Ok::<_, Exception>(outputs.remove(0))
-    })?;
-    let residual_input = residual.unwrap_or(x);
-    let output_shape = x.shape().to_vec();
+    })
+}
+
+fn gated_norm_metal_down(
+    normalized: &Array,
+    hidden: &Array,
+    down_weight: &Array,
+    residual: &Array,
+    width: i32,
+    add_residual: bool,
+    output_shape: &[i32],
+) -> Result<Array> {
+    thread_local! {
+        static DOWN_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+    }
     DOWN_KERNEL.with(|slot| {
         if slot.borrow().is_none() {
             *slot.borrow_mut() = Some(fast::MetalKernel::new(
@@ -704,9 +777,9 @@ fn gated_norm_metal(
             // SAFETY: width / 32 threadgroups each cover 32 disjoint output rows; each
             // row reads 16 hidden values and its matching normalized/residual entries.
             borrowed.as_ref().unwrap().apply(
-                &[&normalized, &hidden, down_weight, residual_input],
+                &[normalized, hidden, down_weight, residual],
                 &[fast::MetalKernelOutput {
-                    shape: output_shape,
+                    shape: output_shape.to_vec(),
                     dtype: Dtype::Bfloat16,
                 }],
                 (width, 1, 1),
@@ -714,7 +787,7 @@ fn gated_norm_metal(
                 fast::MetalKernelApplyOptions {
                     template_args: vec![(
                         "ADD_RESIDUAL".into(),
-                        fast::TemplateArg::Bool(residual.is_some()),
+                        fast::TemplateArg::Bool(add_residual),
                     )],
                     ..Default::default()
                 },
@@ -722,6 +795,35 @@ fn gated_norm_metal(
         };
         Ok::<_, Exception>(outputs.remove(0))
     })
+}
+
+fn gated_norm_metal(
+    x: &Array,
+    norm_weight: &Array,
+    up_weight: &Array,
+    down_weight: &Array,
+    residual: Option<&Array>,
+) -> Result<Array> {
+    let width = gated_norm_metal_width(x.shape())
+        .ok_or_else(|| Exception::custom("unsupported GatedNorm Metal width"))?;
+    let (normalized, hidden) = if gated_norm_norm_up_enabled() {
+        gated_norm_norm_up_fused_metal(x, norm_weight, up_weight, width, x.shape())?
+    } else {
+        let normalized = fast::rms_norm(x, Some(norm_weight), RMS_EPSILON)?;
+        let hidden = gated_norm_metal_up(&normalized, up_weight, width)?;
+        (normalized, hidden)
+    };
+    let residual_input = residual.unwrap_or(x);
+    let output_shape = x.shape().to_vec();
+    gated_norm_metal_down(
+        &normalized,
+        &hidden,
+        down_weight,
+        residual_input,
+        width,
+        residual.is_some(),
+        &output_shape,
+    )
 }
 
 fn residual_norm_default(ndim: usize, tokens: i32) -> bool {
@@ -1493,6 +1595,82 @@ mod tests {
                     compiled_res.to_vec_exact::<bf16>().unwrap()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gated_norm_norm_up_fused_matches_compiled_bitwise() {
+        const RANK: usize = 16;
+        let mut seed = 0x2468_ace1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
+        };
+        for hidden in [512usize, 1536, 2560] {
+            let norm_weight: Vec<f32> = (0..hidden).map(|_| 0.5 + next()).collect();
+            let up: Vec<f32> = (0..RANK * hidden).map(|_| next() * 0.05).collect();
+            let down: Vec<f32> = (0..hidden * RANK).map(|_| next() * 0.25).collect();
+            let nw = bf16_array(&norm_weight, &[hidden as i32]);
+            let up_w = bf16_array(&up, &[RANK as i32, hidden as i32]);
+            let down_w = bf16_array(&down, &[hidden as i32, RANK as i32]);
+            let x_values: Vec<f32> = (0..hidden).map(|_| next() * 3.0).collect();
+            let residual_values: Vec<f32> = (0..hidden).map(|_| next() * 2.0).collect();
+            for shape in [vec![hidden as i32], vec![1, hidden as i32]] {
+                let x = bf16_array(&x_values, &shape);
+                let residual = bf16_array(&residual_values, &shape);
+                let (normalized, hidden_values) =
+                    gated_norm_norm_up_fused_metal(&x, &nw, &up_w, hidden as i32, x.shape())
+                        .unwrap();
+                let expected_normalized = fast::rms_norm(&x, Some(&nw), RMS_EPSILON).unwrap();
+                assert_eq!(
+                    normalized.to_vec_exact::<bf16>().unwrap(),
+                    expected_normalized.to_vec_exact::<bf16>().unwrap()
+                );
+                let expected = compiled_gated_norm(&x, &nw, &up_w, &down_w).unwrap();
+                let actual = gated_norm_metal_down(
+                    &normalized,
+                    &hidden_values,
+                    &down_w,
+                    &x,
+                    hidden as i32,
+                    false,
+                    x.shape(),
+                )
+                .unwrap();
+                assert_eq!(
+                    actual.to_vec_exact::<bf16>().unwrap(),
+                    expected.to_vec_exact::<bf16>().unwrap()
+                );
+                let expected_res =
+                    compiled_gated_norm_residual(&x, &nw, &up_w, &down_w, &residual).unwrap();
+                let actual_res = gated_norm_metal_down(
+                    &normalized,
+                    &hidden_values,
+                    &down_w,
+                    &residual,
+                    hidden as i32,
+                    true,
+                    x.shape(),
+                )
+                .unwrap();
+                assert_eq!(
+                    actual_res.to_vec_exact::<bf16>().unwrap(),
+                    expected_res.to_vec_exact::<bf16>().unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gated_norm_norm_up_policy_defaults_on_with_explicit_fallbacks() {
+        assert!(gated_norm_norm_up_policy(None));
+        for enabled in ["on", "1", "true", "fused", "metal", "force", ""] {
+            assert!(gated_norm_norm_up_policy(Some(enabled)));
+        }
+        for disabled in [
+            "off", "0", "false", "none", "split", "legacy", "compiled", "stock",
+        ] {
+            assert!(!gated_norm_norm_up_policy(Some(disabled)));
         }
     }
 

@@ -202,6 +202,118 @@ if (thrN == 0) {
 }
 "#;
 
+pub(super) const GATED_NORM_NORM_UP_SILU: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Fuses the exact stock MLX RMSNorm layout into each of the 16 up/SiLU
+// threadgroups, leaving only the down epilogue as a second launch.
+const uint tid = thread_position_in_threadgroup.x;
+const uint lane = tid & 31u;
+const uint sg = tid >> 5;
+const int block = int(threadgroup_position_in_grid.x);
+threadgroup float local_sums[32];
+threadgroup float local_inv_mean[1];
+threadgroup bfloat norm_shared[K];
+threadgroup float up_partials[8];
+
+float thread_x[4];
+float acc = 0.0f;
+const uint base = tid * 4u;
+if (base + 4u <= uint(K)) {
+    for (int i = 0; i < 4; ++i) {
+        thread_x[i] = float(x[base + uint(i)]);
+        acc += thread_x[i] * thread_x[i];
+    }
+} else {
+    for (int i = 0; i < 4; ++i) {
+        const uint k = base + uint(i);
+        thread_x[i] = k < uint(K) ? float(x[k]) : 0.0f;
+        acc += thread_x[i] * thread_x[i];
+    }
+}
+acc = simd_sum(acc);
+if (sg == 0u) {
+    local_sums[lane] = 0.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (lane == 0u) {
+    local_sums[int(sg)] = acc;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u) {
+    const float total = simd_sum(local_sums[lane]);
+    if (lane == 0u) {
+        local_inv_mean[0] = metal::precise::rsqrt(total / float(K) + 1e-6f);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float inv_mean = local_inv_mean[0];
+if (base + 4u <= uint(K)) {
+    for (int i = 0; i < 4; ++i) {
+        const int k = int(base) + i;
+        const bfloat value =
+            norm_weight[k] * static_cast<bfloat>(thread_x[i] * inv_mean);
+        norm_shared[k] = value;
+        if (block == 0) normalized[k] = value;
+    }
+} else {
+    for (int i = 0; i < 4; ++i) {
+        const int k = int(base) + i;
+        if (k < K) {
+            const bfloat value =
+                norm_weight[k] * static_cast<bfloat>(thread_x[i] * inv_mean);
+            norm_shared[k] = value;
+            if (block == 0) normalized[k] = value;
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid < 256u) {
+    int bn = int(tid) * 4;
+    float result = 0.0f;
+    for (int iter = 0; iter < K / 1024; ++iter) {
+        float v_coeff[4];
+        for (int tn = 0; tn < 4; ++tn) {
+            v_coeff[tn] = float(norm_shared[bn + tn]);
+        }
+        const device bfloat* row = up_weight + block * K + bn;
+        for (int tn = 0; tn < 4; ++tn) {
+            result += float(row[tn]) * v_coeff[tn];
+        }
+        bn += 1024;
+    }
+    {
+        float v_coeff[4];
+        for (int tn = 0; tn < 4; ++tn) {
+            const int k = bn + tn;
+            v_coeff[tn] = k < K ? float(norm_shared[k]) : 0.0f;
+        }
+        const int row_base = block * K;
+        for (int tn = 0; tn < 4; ++tn) {
+            const int k = bn + tn;
+            const bfloat w = k < K ? up_weight[row_base + k] : bfloat(0.0f);
+            result += float(w) * v_coeff[tn];
+        }
+    }
+    for (int s = 16; s >= 1; s >>= 1) {
+        result += simd_shuffle_down(result, ushort(s));
+    }
+    if (lane == 0u) {
+        up_partials[int(sg)] = result;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid == 0u) {
+    float result = up_partials[0];
+    for (int sgn = 1; sgn < 8; ++sgn) {
+        result += up_partials[sgn];
+    }
+    const bfloat h = bfloat(result);
+    auto sy = 1 / (1 + metal::exp(metal::abs(h)));
+    const bfloat sig = h < 0 ? sy : 1 - sy;
+    hidden[block] = h * sig;
+}
+"#;
+
 pub(super) const DENSE_QMV: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Exact affine M=1 dense QMV replicating MLX qmv_fast arithmetic.
