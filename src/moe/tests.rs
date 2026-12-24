@@ -2425,12 +2425,12 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
             "tokens={tokens}"
         );
         assert_eq!(
-            gather_rhs_enabled(tokens, false),
+            gather_rhs_enabled(tokens),
             tokens == 128 || tokens == 512,
             "tokens={tokens}"
         );
         assert_eq!(
-            prefer_stock_rhs(8, tokens, false),
+            prefer_stock_rhs(8, tokens),
             matches!(tokens, 128 | 512),
             "tokens={tokens}"
         );
@@ -2447,13 +2447,13 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     }
     for tokens in [128, 511, 512, 513, 1023, 1024, 1025, 2048] {
         assert_eq!(
-            gather_rhs_enabled(tokens, false),
-            matches!(tokens, 128 | 512 | 1024),
+            gather_rhs_enabled(tokens),
+            matches!(tokens, 128 | 512 | 1024 | 2048),
             "tokens={tokens}"
         );
         assert_eq!(
-            prefer_stock_rhs(8, tokens, false),
-            matches!(tokens, 128 | 512 | 1024),
+            prefer_stock_rhs(8, tokens),
+            matches!(tokens, 128 | 512 | 1024 | 2048),
             "tokens={tokens}"
         );
     }
@@ -2463,9 +2463,11 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(!q6_offset_all_for_shape(512, false));
     assert!(q6_offset_all_for_shape(2048, false));
     assert_eq!(stock_offset_tile_rows(8, 2048, true), 24);
+    assert_eq!(stock_offset_tile_rows(8, 2048, false), 24);
     assert_eq!(stock_offset_tile_rows(6, 512, true), 24);
     assert_eq!(stock_offset_tile_rows(6, 512, false), 16);
-    for (tokens, warm_prefill) in [(2048, false), (1024, true), (2047, true)] {
+    assert_eq!(stock_offset_tile_rows(6, 2048, false), 16);
+    for (tokens, warm_prefill) in [(1024, true), (2047, true), (512, false)] {
         assert_eq!(stock_offset_tile_rows(8, tokens, warm_prefill), 16);
     }
     for rows in [768, 1024, 1535] {
@@ -2489,22 +2491,14 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(stock_offset_down_enabled(4096, true));
     assert!(!stock_offset_down_enabled(4095, true));
     assert!(!stock_offset_down_enabled(8192, true));
-    assert!(stock_offset_all_enabled(512, false));
-    assert!(stock_offset_all_enabled(512, true));
-    assert!(stock_offset_all_enabled(1024, true));
-    assert!(stock_offset_all_enabled(1024, false));
-    assert!(!stock_offset_all_enabled(2048, false));
-    assert!(stock_offset_all_enabled(2048, true));
-    assert!(!gather_rhs_enabled(2048, false));
-    assert!(gather_rhs_enabled(2048, true));
-    assert!(!prefer_stock_rhs(8, 2048, false));
-    assert!(prefer_stock_rhs(8, 2048, true));
-    assert!(prefer_stock_rhs(8, 128, false));
-    assert!(prefer_stock_rhs(8, 128, true));
-    assert!(prefer_stock_rhs(4, 128, false));
-    assert!(prefer_stock_rhs(4, 128, true));
-    assert!(stock_offset_all_enabled(128, false));
-    assert!(stock_offset_all_enabled(128, true));
+    assert!(stock_offset_all_enabled(512));
+    assert!(stock_offset_all_enabled(1024));
+    assert!(stock_offset_all_enabled(2048));
+    assert!(gather_rhs_enabled(2048));
+    assert!(prefer_stock_rhs(8, 2048));
+    assert!(prefer_stock_rhs(8, 128));
+    assert!(prefer_stock_rhs(4, 128));
+    assert!(stock_offset_all_enabled(128));
     assert_eq!(mpp_q8_sgs(128), 2);
     assert_eq!(mpp_q8_sgs(512), 4);
     assert_eq!(mpp_q8_sgs(1024), 4);

@@ -369,7 +369,7 @@ fn chunked_prefill_default_starts_above_the_text_fixture_range() {
 }
 
 #[test]
-fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
+fn fused_prepare_default_covers_only_the_validated_prompt_ranges() {
     for tokens in 1..=512 {
         assert_eq!(
             fused_prefill_prologue_enabled(tokens, tokens, false, 8),
@@ -377,15 +377,11 @@ fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
             "tokens={tokens}"
         );
     }
-    for tokens in [1024, 2048] {
-        assert!(
-            !fused_prefill_prologue_enabled(tokens, tokens, false, 8),
-            "tokens={tokens}"
-        );
-    }
+    assert!(!fused_prefill_prologue_enabled(1024, 1024, false, 8));
     assert!(!fused_prefill_prologue_enabled(512, 2048, false, 8));
     assert!(!fused_prefill_prologue_enabled(1024, 2048, false, 8));
-    assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 8));
+    assert!(!fused_prefill_prologue_enabled(2048, 1024, false, 8));
+    assert!(fused_prefill_prologue_enabled(2048, 2048, false, 8));
     assert!(fused_prefill_prologue_enabled(2048, 2048, false, 6));
     assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 4));
     assert!(fused_prefill_prologue_enabled(2048, 2048, true, 8));
@@ -394,12 +390,13 @@ fn fused_prepare_default_covers_only_the_validated_small_prompt_range() {
 }
 
 #[test]
-fn shifted_convolution_default_is_warm_or_qualified_cold_lower_bit() {
+fn shifted_convolution_default_is_warm_or_qualified_cold_bits() {
     assert!(shifted_convolution_enabled(2048, true, 8));
     assert!(shifted_convolution_enabled(1024, false, 4));
     assert!(shifted_convolution_enabled(2048, false, 4));
     assert!(shifted_convolution_enabled(2048, false, 6));
-    for (tokens, warm_prefill, bits) in [(2048, false, 8), (1024, true, 4), (19, false, 4)] {
+    assert!(shifted_convolution_enabled(2048, false, 8));
+    for (tokens, warm_prefill, bits) in [(1024, true, 4), (19, false, 4), (1024, false, 8)] {
         assert!(!shifted_convolution_enabled(tokens, warm_prefill, bits));
     }
 }
@@ -534,16 +531,17 @@ fn mapped_convolution_default_is_cold_single_chunk_19_or_512_only() {
 }
 
 #[test]
-fn metal_output_norm_default_covers_cold_19_and_warm_single_chunk_2048() {
+fn metal_output_norm_default_covers_cold_19_and_single_chunk_2048() {
     assert!(metal_output_norm_default(19, 19, false, 8));
     assert!(metal_output_norm_default(2048, 2048, true, 8));
+    assert!(metal_output_norm_default(2048, 2048, false, 8));
     for (tokens, prompt_tokens, warm_prefill) in [
         (19, 19, true),
         (18, 18, false),
         (20, 20, false),
         (19, 38, false),
         (512, 512, false),
-        (2048, 2048, false),
+        (2048, 1024, false),
         (1024, 2048, true),
         (1024, 1024, true),
     ] {

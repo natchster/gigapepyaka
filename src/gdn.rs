@@ -748,7 +748,8 @@ fn metal_output_norm_default(
         || (!warm_prefill
             && tokens == prompt_tokens
             && ((quantization_bits == 4 && matches!(tokens, 128 | 512 | 1024 | 2048))
-                || (quantization_bits == 6 && matches!(tokens, 128 | 2048))))
+                || (quantization_bits == 6 && matches!(tokens, 128 | 2048))
+                || (quantization_bits == 8 && tokens == 2048)))
 }
 
 fn legacy_convolution_enabled() -> bool {
@@ -766,7 +767,7 @@ fn shifted_convolution_enabled(tokens: usize, warm_prefill: bool, quantization_b
             && ((warm_prefill && tokens == 2048)
                 || (!warm_prefill
                     && ((quantization_bits == 4 && matches!(tokens, 1024 | 2048))
-                        || (quantization_bits == 6 && tokens == 2048)))))
+                        || (matches!(quantization_bits, 6 | 8) && tokens == 2048)))))
 }
 
 fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
@@ -1033,7 +1034,10 @@ fn fused_prefill_prologue_enabled(
             || (tokens == 512 && prompt_tokens == 512)
             || (warm_prefill && tokens == 2048 && prompt_tokens == 2048)
             || (warm_prefill && quantization_bits == 4 && tokens == 1024 && prompt_tokens == 1024)
-            || (!warm_prefill && quantization_bits == 6 && tokens == 2048 && prompt_tokens == 2048),
+            || (!warm_prefill
+                && matches!(quantization_bits, 6 | 8)
+                && tokens == 2048
+                && prompt_tokens == 2048),
     )
 }
 

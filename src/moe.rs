@@ -1469,19 +1469,18 @@ impl GroupedLinear {
     }
 }
 
-fn gather_rhs_enabled(tokens: i32, warm_prefill: bool) -> bool {
+fn gather_rhs_enabled(tokens: i32) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let forced = *FORCED.get_or_init(|| match std::env::var("GIGA_MOE_Q8_GATHER").as_deref() {
         Ok("rhs") => Some(true),
         Ok("stock") => Some(false),
         _ => None,
     });
-    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024) || (warm_prefill && tokens == 2048))
+    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024 | 2048))
 }
 
-fn prefer_stock_rhs(bits: u8, tokens: i32, warm_prefill: bool) -> bool {
-    matches!(tokens, 512 | 1024)
-        || (warm_prefill && tokens == 2048)
+fn prefer_stock_rhs(bits: u8, tokens: i32) -> bool {
+    matches!(tokens, 512 | 1024 | 2048)
         || (tokens == 128
             && ((bits == 8 && mpp_q8_enabled(tokens)) || (bits == 4 && mpp_q4_enabled(tokens))))
 }
@@ -1525,7 +1524,9 @@ fn stock_offset_tile_rows(bits: u8, tokens: i32, warm_prefill: bool) -> i32 {
             _ => None,
         });
     override_rows.unwrap_or(
-        if warm_prefill && (tokens == 2048 || (bits == 6 && tokens == 512)) {
+        if (bits == 8 && tokens == 2048)
+            || (warm_prefill && (tokens == 2048 || (bits == 6 && tokens == 512)))
+        {
             24
         } else {
             16
@@ -1613,10 +1614,9 @@ fn offset_all_enabled() -> bool {
     crate::cached_env!(bool, "GIGA_MOE_Q8_OFFSETS", |value| value == Some("all"))
 }
 
-fn stock_offset_all_enabled(tokens: i32, warm_prefill: bool) -> bool {
+fn stock_offset_all_enabled(tokens: i32) -> bool {
     offset_all_enabled()
-        || matches!(tokens, 512 | 1024)
-        || (warm_prefill && tokens == 2048)
+        || matches!(tokens, 512 | 1024 | 2048)
         || (tokens == 128 && mpp_q8_enabled(tokens))
 }
 
@@ -1821,7 +1821,7 @@ impl GroupedExperts {
             x,
             ids,
             sorted,
-            gather_rhs_enabled(x.shape()[0], warm_prefill)
+            gather_rhs_enabled(x.shape()[0])
                 || (self.gate_proj.bits == 4
                     && matches!(x.shape()[0], 1024 | 2048)
                     && !warm_prefill)
@@ -1853,7 +1853,7 @@ impl GroupedExperts {
         let q6_warm_rhs = self.gate_proj.bits == 6 && tokens == 128 && warm_prefill;
         let stock_rhs = sorted
             && gather_rhs
-            && (prefer_stock_rhs(self.gate_proj.bits, tokens, warm_prefill)
+            && (prefer_stock_rhs(self.gate_proj.bits, tokens)
                 || q6_cold_rhs
                 || q6_warm_rhs
                 || (tokens == 2048 && (q4_offset_all || q6_offset_all)));
@@ -1906,9 +1906,7 @@ impl GroupedExperts {
                         Some(&offsets),
                     )?
                 } else if stock_rhs
-                    && ((q8 && stock_offset_all_enabled(tokens, warm_prefill))
-                        || q4_offset_all
-                        || q6_offset_all)
+                    && ((q8 && stock_offset_all_enabled(tokens)) || q4_offset_all || q6_offset_all)
                 {
                     let tile_rows =
                         stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
@@ -1977,7 +1975,7 @@ impl GroupedExperts {
         let output = if stock_rhs
             && ((q8
                 && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
-                    || stock_offset_all_enabled(tokens, warm_prefill)))
+                    || stock_offset_all_enabled(tokens)))
                 || q4_offset_all
                 || q6_offset_all)
         {
