@@ -18,6 +18,25 @@ pub const YARN_FREQUENCY_COUNT: i32 = 32;
 pub(crate) type CompiledArrayGraph = Box<dyn FnMut(&[Array]) -> Result<Vec<Array>>>;
 type CompiledArrayUnary = Box<dyn FnMut(&Array) -> Result<Array>>;
 
+pub(crate) fn with_cached_metal_kernel<T>(
+    slot: &'static std::thread::LocalKey<RefCell<Option<fast::MetalKernel>>>,
+    create: impl FnOnce() -> Result<fast::MetalKernel>,
+    apply: impl FnOnce(&fast::MetalKernel) -> Result<T>,
+) -> Result<T> {
+    slot.with(|cell| {
+        if cell.borrow().is_none() {
+            let kernel = create()?;
+            *cell.borrow_mut() = Some(kernel);
+        }
+        let cached = cell.borrow();
+        apply(cached.as_ref().expect("initialized Metal kernel"))
+    })
+}
+
+fn default_on_policy(value: Option<&str>, disabled: &[&str]) -> bool {
+    !matches!(value, Some(value) if disabled.contains(&value))
+}
+
 pub fn clipped_swiglu(gate: &Array, up: &Array) -> Result<Array> {
     thread_local! {
         static COMPILED: RefCell<Option<CompiledArrayGraph>> =
@@ -141,9 +160,9 @@ impl Linear {
 }
 
 fn dense_qmv_policy(value: Option<&str>) -> bool {
-    !matches!(
+    default_on_policy(
         value,
-        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+        &["off", "0", "false", "none", "stock", "legacy", "mlx"],
     )
 }
 
@@ -227,10 +246,10 @@ fn dense_qmv_forward(linear: &Linear, x: &Array) -> Result<Array> {
     thread_local! {
         static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(fast::MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            fast::MetalKernel::new(
                 "giga_dense_qmv",
                 &["w", "scales", "biases", "x"],
                 &["y"],
@@ -239,30 +258,32 @@ fn dense_qmv_forward(linear: &Linear, x: &Array) -> Result<Array> {
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut outputs = unsafe {
-            // SAFETY: every threadgroup writes two disjoint output rows; each lane
-            // reads only its fixed input window and weight/scale/bias rows.
-            slot.as_ref().unwrap().apply(
-                &[weight, scales, biases, x],
-                &[fast::MetalKernelOutput {
-                    shape: out_shape,
-                    dtype: Dtype::Bfloat16,
-                }],
-                (threadgroups * 64, 1, 1),
-                (64, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("BITS".into(), fast::TemplateArg::Int(bits)),
-                        ("K".into(), fast::TemplateArg::Int(inputs)),
-                    ],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: every threadgroup writes two disjoint output rows; each lane
+                // reads only its fixed input window and weight/scale/bias rows.
+                kernel.apply(
+                    &[weight, scales, biases, x],
+                    &[fast::MetalKernelOutput {
+                        shape: out_shape,
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (threadgroups * 64, 1, 1),
+                    (64, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("BITS".into(), fast::TemplateArg::Int(bits)),
+                            ("K".into(), fast::TemplateArg::Int(inputs)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -328,10 +349,10 @@ fn dense_qmv_affine_ba_forward(affine: &Linear, ba: &Linear, x: &Array) -> Resul
     thread_local! {
         static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(fast::MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            fast::MetalKernel::new(
                 "giga_dense_qmv_ba",
                 &["w", "scales", "biases", "x", "ba_weight"],
                 &["y", "ba"],
@@ -340,40 +361,42 @@ fn dense_qmv_affine_ba_forward(affine: &Linear, ba: &Linear, x: &Array) -> Resul
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let results = unsafe {
-            // SAFETY: affine and BA simdgroups write disjoint output rows; each lane
-            // reads only its fixed input window, affine rows, and dense BA row.
-            slot.as_ref().unwrap().apply(
-                &[weight, scales, biases, x, ba_weight],
-                &[
-                    fast::MetalKernelOutput {
-                        shape: qkvz_shape,
-                        dtype: Dtype::Bfloat16,
-                    },
-                    fast::MetalKernelOutput {
-                        shape: ba_shape,
-                        dtype: Dtype::Bfloat16,
-                    },
-                ],
-                (threadgroups * 64, 1, 1),
-                (64, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("K".into(), fast::TemplateArg::Int(inputs)),
-                        ("NA".into(), fast::TemplateArg::Int(outputs)),
+            )
+        },
+        |kernel| {
+            let results = unsafe {
+                // SAFETY: affine and BA simdgroups write disjoint output rows; each lane
+                // reads only its fixed input window, affine rows, and dense BA row.
+                kernel.apply(
+                    &[weight, scales, biases, x, ba_weight],
+                    &[
+                        fast::MetalKernelOutput {
+                            shape: qkvz_shape,
+                            dtype: Dtype::Bfloat16,
+                        },
+                        fast::MetalKernelOutput {
+                            shape: ba_shape,
+                            dtype: Dtype::Bfloat16,
+                        },
                     ],
-                    ..Default::default()
-                },
-            )?
-        };
-        let mut results = results.into_iter();
-        Ok((
-            results.next().expect("fused qkvz output"),
-            results.next().expect("fused ba output"),
-        ))
-    })
+                    (threadgroups * 64, 1, 1),
+                    (64, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("K".into(), fast::TemplateArg::Int(inputs)),
+                            ("NA".into(), fast::TemplateArg::Int(outputs)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            let mut results = results.into_iter();
+            Ok((
+                results.next().expect("fused qkvz output"),
+                results.next().expect("fused ba output"),
+            ))
+        },
+    )
 }
 
 pub(crate) fn dense_qmv_affine_ba(
@@ -465,9 +488,10 @@ pub(crate) fn mpp_q8_dense_matmul(
     thread_local! {
         static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = Some(fast::MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            fast::MetalKernel::new(
                 "giga_qmm_mpp",
                 &["x", "w", "scales", "biases"],
                 &["out"],
@@ -477,35 +501,35 @@ pub(crate) fn mpp_q8_dense_matmul(
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let borrowed = slot.borrow();
-        let kernel = borrowed.as_ref().unwrap();
-        let mut outputs_array = unsafe {
-            // SAFETY: dense tiles cover [0, rows) and [0, outputs) exactly;
-            // tail tiles clamp to rows - tile_rows and store only their live rows.
-            kernel.apply(
-                &[x, weight, scales, biases],
-                &[fast::MetalKernelOutput {
-                    shape,
-                    dtype: Dtype::Bfloat16,
-                }],
-                (column_groups * 32 * sgs, tiles, 1),
-                (32 * sgs, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("RowTile".into(), fast::TemplateArg::Int(tile_rows)),
-                        ("SGS".into(), fast::TemplateArg::Int(sgs)),
-                        ("K".into(), fast::TemplateArg::Int(inputs)),
-                        ("N".into(), fast::TemplateArg::Int(outputs)),
-                        ("M".into(), fast::TemplateArg::Int(rows)),
-                    ],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(outputs_array.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs_array = unsafe {
+                // SAFETY: dense tiles cover [0, rows) and [0, outputs) exactly;
+                // tail tiles clamp to rows - tile_rows and store only their live rows.
+                kernel.apply(
+                    &[x, weight, scales, biases],
+                    &[fast::MetalKernelOutput {
+                        shape,
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (column_groups * 32 * sgs, tiles, 1),
+                    (32 * sgs, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("RowTile".into(), fast::TemplateArg::Int(tile_rows)),
+                            ("SGS".into(), fast::TemplateArg::Int(sgs)),
+                            ("K".into(), fast::TemplateArg::Int(inputs)),
+                            ("N".into(), fast::TemplateArg::Int(outputs)),
+                            ("M".into(), fast::TemplateArg::Int(rows)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs_array.remove(0))
+        },
+    )
 }
 
 /// RMS normalization followed by GigaChat's low-rank multiplicative gate.
@@ -638,9 +662,11 @@ fn gated_norm_metal_eligible(
 }
 
 fn gated_norm_norm_up_policy(value: Option<&str>) -> bool {
-    !matches!(
+    default_on_policy(
         value,
-        Some("off" | "0" | "false" | "none" | "split" | "legacy" | "compiled" | "stock")
+        &[
+            "off", "0", "false", "none", "split", "legacy", "compiled", "stock",
+        ],
     )
 }
 
@@ -663,9 +689,10 @@ fn gated_norm_norm_up_fused_metal(
         static FUSED_KERNEL: RefCell<Option<fast::MetalKernel>> =
             const { RefCell::new(None) };
     }
-    FUSED_KERNEL.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = Some(fast::MetalKernel::new(
+    with_cached_metal_kernel(
+        &FUSED_KERNEL,
+        || {
+            fast::MetalKernel::new(
                 "giga_gated_norm_norm_up_silu",
                 &["x", "norm_weight", "up_weight"],
                 &["normalized", "hidden"],
@@ -674,47 +701,49 @@ fn gated_norm_norm_up_fused_metal(
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let borrowed = slot.borrow();
-        let outputs = unsafe {
-            // SAFETY: sixteen threadgroups each compute the exact norm and one
-            // hidden row; threadgroup 0 writes the shared normalized vector.
-            borrowed.as_ref().unwrap().apply(
-                &[x, norm_weight, up_weight],
-                &[
-                    fast::MetalKernelOutput {
-                        shape: normalized_shape.to_vec(),
-                        dtype: Dtype::Bfloat16,
+            )
+        },
+        |kernel| {
+            let outputs = unsafe {
+                // SAFETY: sixteen threadgroups each compute the exact norm and one
+                // hidden row; threadgroup 0 writes the shared normalized vector.
+                kernel.apply(
+                    &[x, norm_weight, up_weight],
+                    &[
+                        fast::MetalKernelOutput {
+                            shape: normalized_shape.to_vec(),
+                            dtype: Dtype::Bfloat16,
+                        },
+                        fast::MetalKernelOutput {
+                            shape: vec![16],
+                            dtype: Dtype::Bfloat16,
+                        },
+                    ],
+                    (16 * group_threads, 1, 1),
+                    (group_threads, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("K".into(), fast::TemplateArg::Int(width))],
+                        ..Default::default()
                     },
-                    fast::MetalKernelOutput {
-                        shape: vec![16],
-                        dtype: Dtype::Bfloat16,
-                    },
-                ],
-                (16 * group_threads, 1, 1),
-                (group_threads, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![("K".into(), fast::TemplateArg::Int(width))],
-                    ..Default::default()
-                },
-            )?
-        };
-        let mut outputs = outputs.into_iter();
-        Ok::<_, Exception>((
-            outputs.next().expect("fused normalized output"),
-            outputs.next().expect("fused hidden output"),
-        ))
-    })
+                )?
+            };
+            let mut outputs = outputs.into_iter();
+            Ok((
+                outputs.next().expect("fused normalized output"),
+                outputs.next().expect("fused hidden output"),
+            ))
+        },
+    )
 }
 
 fn gated_norm_metal_up(normalized: &Array, up_weight: &Array, width: i32) -> Result<Array> {
     thread_local! {
         static UP_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
-    UP_KERNEL.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = Some(fast::MetalKernel::new(
+    with_cached_metal_kernel(
+        &UP_KERNEL,
+        || {
+            fast::MetalKernel::new(
                 "giga_gated_norm_up_silu",
                 &["normalized", "up_weight"],
                 &["hidden"],
@@ -723,28 +752,29 @@ fn gated_norm_metal_up(normalized: &Array, up_weight: &Array, width: i32) -> Res
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let borrowed = slot.borrow();
-        let mut outputs = unsafe {
-            // SAFETY: sixteen threadgroups each write one disjoint BF16 hidden value;
-            // reads stay within the width-element normalized vector and [16, width] weight.
-            borrowed.as_ref().unwrap().apply(
-                &[normalized, up_weight],
-                &[fast::MetalKernelOutput {
-                    shape: vec![16],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (16 * 256, 1, 1),
-                (256, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![("K".into(), fast::TemplateArg::Int(width))],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok::<_, Exception>(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: sixteen threadgroups each write one disjoint BF16 hidden value;
+                // reads stay within the width-element normalized vector and [16, width] weight.
+                kernel.apply(
+                    &[normalized, up_weight],
+                    &[fast::MetalKernelOutput {
+                        shape: vec![16],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (16 * 256, 1, 1),
+                    (256, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("K".into(), fast::TemplateArg::Int(width))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 fn gated_norm_metal_down(
@@ -759,9 +789,10 @@ fn gated_norm_metal_down(
     thread_local! {
         static DOWN_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
-    DOWN_KERNEL.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = Some(fast::MetalKernel::new(
+    with_cached_metal_kernel(
+        &DOWN_KERNEL,
+        || {
+            fast::MetalKernel::new(
                 "giga_gated_norm_down_epilogue",
                 &["normalized", "hidden", "down_weight", "residual"],
                 &["out"],
@@ -770,31 +801,32 @@ fn gated_norm_metal_down(
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let borrowed = slot.borrow();
-        let mut outputs = unsafe {
-            // SAFETY: width / 32 threadgroups each cover 32 disjoint output rows; each
-            // row reads 16 hidden values and its matching normalized/residual entries.
-            borrowed.as_ref().unwrap().apply(
-                &[normalized, hidden, down_weight, residual],
-                &[fast::MetalKernelOutput {
-                    shape: output_shape.to_vec(),
-                    dtype: Dtype::Bfloat16,
-                }],
-                (width, 1, 1),
-                (32, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![(
-                        "ADD_RESIDUAL".into(),
-                        fast::TemplateArg::Bool(add_residual),
-                    )],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok::<_, Exception>(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: width / 32 threadgroups each cover 32 disjoint output rows; each
+                // row reads 16 hidden values and its matching normalized/residual entries.
+                kernel.apply(
+                    &[normalized, hidden, down_weight, residual],
+                    &[fast::MetalKernelOutput {
+                        shape: output_shape.to_vec(),
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (width, 1, 1),
+                    (32, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![(
+                            "ADD_RESIDUAL".into(),
+                            fast::TemplateArg::Bool(add_residual),
+                        )],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 fn gated_norm_metal(
@@ -987,9 +1019,9 @@ fn compiled_affine_eligible_shape(x: &Array) -> bool {
 }
 
 fn mlp_compile_affine_policy(value: Option<&str>) -> bool {
-    !matches!(
+    default_on_policy(
         value,
-        Some("off" | "0" | "false" | "none" | "uncompiled" | "legacy")
+        &["off", "0", "false", "none", "uncompiled", "legacy"],
     )
 }
 
