@@ -99,7 +99,7 @@ inline float giga_mla_col_max_shared(
 }
 "#;
 
-pub(super) const DECODE_ATTENTION: &str = r#"
+pub(super) const DECODE_ATTENTION_SHORT: &str = r#"
 const int head = int(threadgroup_position_in_grid.x);
 const int tid = int(thread_index_in_threadgroup);
 const int simd_group = int(simdgroup_index_in_threadgroup);
@@ -260,6 +260,163 @@ if (history == 1) {
                 out[output_base + dim_base + j] = result;
             }
         }
+    }
+}
+"#;
+
+pub(super) const DECODE_ATTENTION_LONG_HEADER: &str = r#"#pragma METAL fp math_mode(safe)
+inline float giga_mla_max_op(float value, float total) {
+    if (metal::isnan(value) || metal::isnan(total)) {
+        return float(NAN);
+    }
+    return value > total ? value : total;
+}
+inline float giga_mla_simd_max(float value) {
+    if (simd_any(value != value)) {
+        return float(NAN);
+    }
+    return simd_max(value);
+}
+"#;
+
+pub(super) const DECODE_ATTENTION_LONG: &str = r#"
+const int head = int(threadgroup_position_in_grid.x);
+const int tid = int(thread_index_in_threadgroup);
+const int simd_group = int(simdgroup_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int history = keys_shape[0];
+const int raw_blocks = (history + 31) / 32;
+const int active_blocks = raw_blocks < 32 ? raw_blocks : 32;
+threadgroup float probs[2048];
+threadgroup float block_partials[32];
+
+const int query_base = head * 192;
+float query_low[4];
+for (int i = 0; i < 4; ++i) {
+    query_low[i] = float(query[query_base + lane * 4 + i]);
+}
+float query_high[4];
+if (lane < 16) {
+    for (int i = 0; i < 4; ++i) {
+        query_high[i] = float(query[query_base + 128 + lane * 4 + i]);
+    }
+}
+for (int s = simd_group; s < history; s += 8) {
+    const int key_base = (s * 32 + head) * 192;
+    float partial = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float product =
+            float(keys[key_base + lane * 4 + i]) * query_low[i];
+        partial = product + partial;
+    }
+    if (lane < 16) {
+        for (int i = 0; i < 4; ++i) {
+            const float product =
+                float(keys[key_base + 128 + lane * 4 + i]) * query_high[i];
+            partial = product + partial;
+        }
+    }
+    const float dot = simd_sum(partial);
+    if (lane == 0) {
+        probs[s] = dot * scale;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const float negative_infinity = -metal::numeric_limits<float>::infinity();
+for (int block = simd_group; block < active_blocks; block += 8) {
+    float total = negative_infinity;
+    for (int s = block * 32 + lane; s < history; s += 1024) {
+        total = giga_mla_max_op(probs[s], total);
+    }
+    const float intermediate = giga_mla_simd_max(total);
+    if (lane == 0) {
+        block_partials[block] =
+            giga_mla_max_op(intermediate, negative_infinity);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float keep_max =
+    lane < active_blocks ? block_partials[lane] : negative_infinity;
+const float maximum = giga_mla_simd_max(keep_max);
+for (int s = tid; s < history; s += 256) {
+    const float shifted = probs[s] - maximum;
+    probs[s] = metal::precise::exp(shifted);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+for (int block = simd_group; block < active_blocks; block += 8) {
+    float total = 0.0f;
+    for (int s = block * 32 + lane; s < history; s += 1024) {
+        total = probs[s] + total;
+    }
+    const float intermediate = simd_sum(total);
+    if (lane == 0) {
+        block_partials[block] = intermediate + 0.0f;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float keep_sum = lane < active_blocks ? block_partials[lane] : 0.0f;
+const float total = simd_sum(keep_sum);
+for (int s = tid; s < history; s += 256) {
+    probs[s] = probs[s] / total;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const int output_base = head * 128;
+float keep[16];
+for (int j = 0; j < 16; ++j) {
+    keep[j] = 0.0f;
+}
+for (int block = 0; block < active_blocks; ++block) {
+    for (int group = 0; group < 2; ++group) {
+        const int dim_base = simd_group * 16 + group * 8;
+        float accumulators[8];
+        for (int j = 0; j < 8; ++j) {
+            accumulators[j] = 0.0f;
+        }
+        const int s0 = block * 32 + lane;
+        if (history <= 1024) {
+            if (s0 < history) {
+                const float probability = probs[s0];
+                const int value_base = (s0 * 32 + head) * 128 + dim_base;
+                for (int j = 0; j < 8; ++j) {
+                    const float product =
+                        probability * float(values[value_base + j]);
+                    accumulators[j] = product + accumulators[j];
+                }
+            }
+        } else {
+            const float probability0 = probs[s0];
+            const int value_base0 = (s0 * 32 + head) * 128 + dim_base;
+            for (int j = 0; j < 8; ++j) {
+                const float product =
+                    probability0 * float(values[value_base0 + j]);
+                accumulators[j] = product + accumulators[j];
+            }
+            const int s1 = s0 + 1024;
+            if (s1 < history) {
+                const float probability1 = probs[s1];
+                const int value_base1 = (s1 * 32 + head) * 128 + dim_base;
+                for (int j = 0; j < 8; ++j) {
+                    const float product =
+                        probability1 * float(values[value_base1 + j]);
+                    accumulators[j] = product + accumulators[j];
+                }
+            }
+        }
+        for (int j = 0; j < 8; ++j) {
+            const float intermediate = simd_sum(accumulators[j]);
+            if (lane == block) {
+                keep[group * 8 + j] = intermediate + 0.0f;
+            }
+        }
+    }
+}
+for (int j = 0; j < 16; ++j) {
+    const float result = simd_sum(keep[j]);
+    if (lane == 0) {
+        out[output_base + simd_group * 16 + j] = result;
     }
 }
 "#;
