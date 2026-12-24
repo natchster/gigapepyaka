@@ -1414,17 +1414,24 @@ pub(crate) mod tests {
         use crate::bench::deterministic_prompt;
 
         let prompts = [deterministic_prompt(128, 0), deterministic_prompt(128, 1)];
-        let ordinary_outputs = prompts
-            .iter()
-            .map(|prompt| model.generate(prompt, 64, u32::MAX).unwrap().output_ids)
-            .collect::<Vec<_>>();
-
         let mut ordinary_states = prompts
             .iter()
             .map(|prompt| {
                 let mut state = model.initial_state().unwrap();
                 let logits = model.prefill(prompt, &mut state).unwrap();
                 (state, logits)
+            })
+            .collect::<Vec<_>>();
+        let ordinary_outputs = ordinary_states
+            .iter()
+            .map(|(state, logits)| {
+                let mut decode_state = state.clone();
+                crate::test_support::greedy_decode_from_prefill(
+                    model,
+                    logits,
+                    &mut decode_state,
+                    64,
+                )
             })
             .collect::<Vec<_>>();
         let mut packed_states = [

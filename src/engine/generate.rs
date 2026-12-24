@@ -233,69 +233,15 @@ impl GigaChat4 {
                 let Some(DraftState::DFlash(draft_state)) = draft_state.as_mut() else {
                     unreachable!()
                 };
-                let adaptive = dflash_adaptive_enabled();
-                let outcome = generate_speculative_dflash(
+                let (output_ids, stopped_on_eos, telemetry) = self.decode_dflash(
                     initial_token,
-                    DFlashHidden {
-                        features: Vec::new(),
-                    },
                     &mut state,
                     draft_state,
                     max_tokens,
                     eos_token_id,
-                    dflash_chunked_verify_enabled(),
-                    |draft_state| {
-                        if adaptive {
-                            draft_state.schedule()
-                        } else {
-                            DFlashSchedule::Draft
-                        }
-                    },
-                    |token, _, draft_state| {
-                        let proposals = self
-                            .dflash
-                            .as_ref()
-                            .expect("loaded DFlash draft")
-                            .propose(token, &self.embeddings, &self.lm_head, draft_state)?;
-                        if adaptive {
-                            draft_state.record_adaptive(proposals.len());
-                        }
-                        Ok(proposals)
-                    },
-                    |token, state| {
-                        let (hidden, features) = self.forward_hidden_token_array_internal(
-                            &Array::from_slice(&[token], &[1]),
-                            state,
-                            true,
-                        )?;
-                        let logits = self.uncapped_output_logits(&hidden)?;
-                        let prediction = greedy_candidate(&logits, true)?.read()?;
-                        Ok((prediction, DFlashHidden { features }))
-                    },
-                    |tokens, state| self.forward_dflash_block_for_greedy(tokens, state),
-                    |hidden, draft_state| {
-                        draft_state.observe(hidden.features.clone());
-                        Ok(())
-                    },
-                    |_, previous_hidden, draft_state| {
-                        draft_state.observe(previous_hidden.features.clone());
-                        Ok(())
-                    },
                     &mut on_token,
                 )?;
-                let mut output_ids = outcome.output_ids;
-                let mut stopped_on_eos = outcome.stopped_on_eos;
-                if let Some(anchor) = outcome.fallback_token {
-                    stopped_on_eos = self.continue_ordinary_after_dflash(
-                        anchor,
-                        &mut state,
-                        &mut output_ids,
-                        max_tokens,
-                        eos_token_id,
-                        &mut on_token,
-                    )?;
-                }
-                (output_ids, stopped_on_eos, Some(outcome.telemetry))
+                (output_ids, stopped_on_eos, Some(telemetry))
             }
         };
         let prefill_elapsed = prefill_elapsed.unwrap_or_else(|| prefill_start.elapsed());
@@ -310,6 +256,144 @@ impl GigaChat4 {
             prefill_tokens_per_second: prompt_ids.len() as f64 / seconds(prefill_elapsed),
             decode_tokens_per_second: output_len.saturating_sub(1) as f64 / seconds(decode_elapsed),
             speculation: telemetry,
+        })
+    }
+
+    fn decode_dflash(
+        &self,
+        initial_token: u32,
+        state: &mut GenerationState,
+        draft_state: &mut DFlashState,
+        max_tokens: usize,
+        eos_token_id: u32,
+        on_token: &mut impl FnMut(u32) -> Result<()>,
+    ) -> Result<(Vec<u32>, bool, SpeculationTelemetry)> {
+        let adaptive = dflash_adaptive_enabled();
+        let outcome = generate_speculative_dflash(
+            initial_token,
+            DFlashHidden {
+                features: Vec::new(),
+            },
+            state,
+            draft_state,
+            max_tokens,
+            eos_token_id,
+            dflash_chunked_verify_enabled(),
+            |draft_state| {
+                if adaptive {
+                    draft_state.schedule()
+                } else {
+                    DFlashSchedule::Draft
+                }
+            },
+            |token, _, draft_state| {
+                let proposals = self.dflash.as_ref().expect("loaded DFlash draft").propose(
+                    token,
+                    &self.embeddings,
+                    &self.lm_head,
+                    draft_state,
+                )?;
+                if adaptive {
+                    draft_state.record_adaptive(proposals.len());
+                }
+                Ok(proposals)
+            },
+            |token, state| {
+                let (hidden, features) = self.forward_hidden_token_array_internal(
+                    &Array::from_slice(&[token], &[1]),
+                    state,
+                    true,
+                )?;
+                let logits = self.uncapped_output_logits(&hidden)?;
+                let prediction = greedy_candidate(&logits, true)?.read()?;
+                Ok((prediction, DFlashHidden { features }))
+            },
+            |tokens, state| self.forward_dflash_block_for_greedy(tokens, state),
+            |hidden, draft_state| {
+                draft_state.observe(hidden.features.clone());
+                Ok(())
+            },
+            |_, previous_hidden, draft_state| {
+                draft_state.observe(previous_hidden.features.clone());
+                Ok(())
+            },
+            &mut *on_token,
+        )?;
+        let mut output_ids = outcome.output_ids;
+        let mut stopped_on_eos = outcome.stopped_on_eos;
+        if let Some(anchor) = outcome.fallback_token {
+            stopped_on_eos = self.continue_ordinary_after_dflash(
+                anchor,
+                state,
+                &mut output_ids,
+                max_tokens,
+                eos_token_id,
+                &mut *on_token,
+            )?;
+        }
+        Ok((output_ids, stopped_on_eos, outcome.telemetry))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefill_dflash_for_generation(
+        &self,
+        prompt_ids: &[u32],
+        prefill_chunk_size: usize,
+    ) -> Result<(GenerationState, DFlashState, Array)> {
+        validate_speculation_weights(
+            SpeculationMode::DFlash,
+            self.nextn.is_some(),
+            self.dflash.is_some(),
+        )?;
+        let mut state = self.initial_state()?;
+        let mut draft_state = DraftState::DFlash(DFlashState::default());
+        let (logits, _) = self.prefill_internal(
+            prompt_ids,
+            &mut state,
+            prefill_chunk_size,
+            Some(&mut draft_state),
+        )?;
+        let DraftState::DFlash(draft_state) = draft_state else {
+            unreachable!()
+        };
+        Ok((state, draft_state, logits))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generate_dflash_from_prefill(
+        &self,
+        mut state: GenerationState,
+        mut draft_state: DFlashState,
+        logits: &Array,
+        max_tokens: usize,
+        eos_token_id: u32,
+    ) -> Result<GenerationResult> {
+        validate_speculation_weights(
+            SpeculationMode::DFlash,
+            self.nextn.is_some(),
+            self.dflash.is_some(),
+        )?;
+        let candidate = greedy_candidate(logits, false)?;
+        let decode_start = Instant::now();
+        let (output_ids, stopped_on_eos, telemetry) = self.decode_dflash(
+            candidate.read()?,
+            &mut state,
+            &mut draft_state,
+            max_tokens,
+            eos_token_id,
+            &mut |_| Ok(()),
+        )?;
+        let decode_elapsed = decode_start.elapsed();
+        let output_len = output_ids.len();
+        Ok(GenerationResult {
+            output_ids,
+            output_text: None,
+            stopped_on_eos,
+            prefill_seconds: 0.0,
+            decode_seconds: seconds(decode_elapsed),
+            prefill_tokens_per_second: 0.0,
+            decode_tokens_per_second: output_len.saturating_sub(1) as f64 / seconds(decode_elapsed),
+            speculation: Some(telemetry),
         })
     }
 }

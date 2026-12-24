@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::test_support::bf16_array;
+use crate::test_support::{bf16_array, greedy_decode_from_prefill};
 
 fn valid_config() -> Value {
     json!({
@@ -379,30 +379,6 @@ fn assert_prefill_state_matches(
     }
 }
 
-fn greedy_decode_existing_state(
-    model: &crate::engine::GigaChat4,
-    first_logits: &Array,
-    state: &mut crate::engine::GenerationState,
-    max_tokens: usize,
-) -> Vec<u32> {
-    let mut output_ids = Vec::with_capacity(max_tokens);
-    let mut token = ops::indexing::argmax(first_logits, None)
-        .unwrap()
-        .item_exact::<u32>();
-    for step in 0..max_tokens {
-        output_ids.push(token);
-        if step + 1 < max_tokens {
-            let logits = model
-                .forward_token_for_greedy(&Array::from_slice(&[token], &[1]), state)
-                .unwrap();
-            token = ops::indexing::argmax(&logits, None)
-                .unwrap()
-                .item_exact::<u32>();
-        }
-    }
-    output_ids
-}
-
 pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     model: &crate::engine::GigaChat4,
     ordinary: &crate::engine::GenerationResult,
@@ -416,18 +392,18 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
         .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
     // The real-model lock serializes this environment-controlled fixture.
-    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "on") };
-    let cached_dflash = model
-        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
-        .unwrap();
-    unsafe {
-        std::env::remove_var("GIGA_DFLASH_KV_CACHE");
-        std::env::set_var("GIGA_DFLASH_CONV", "metal");
-    }
-    let metal_dflash = model
-        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
-        .unwrap();
-    unsafe { std::env::remove_var("GIGA_DFLASH_CONV") };
+    let cached_dflash = {
+        let _guard = crate::test_support::EnvVarGuard::set("GIGA_DFLASH_KV_CACHE", "on");
+        model
+            .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
+            .unwrap()
+    };
+    let metal_dflash = {
+        let _guard = crate::test_support::EnvVarGuard::set("GIGA_DFLASH_CONV", "metal");
+        model
+            .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
+            .unwrap()
+    };
     let expected_prefix = crate::test_support::REAL_OUTPUT_PREFIX;
     let tokenizer = LocalTokenizer::load(model.package()).unwrap();
     for result in [ordinary, &dflash, &cached_dflash, &metal_dflash] {
@@ -499,14 +475,10 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     }
 
     let sparse_prompt = deterministic_prompt(2049, 0);
-    let mut sparse_synchronous_state = model.initial_state().unwrap();
-    let sparse_synchronous_logits = model
-        .prefill_with_chunk_size_and_async(
-            &sparse_prompt,
-            &mut sparse_synchronous_state,
-            1024,
-            false,
-        )
+    // Capture DFlash target features once and reuse the prefilled target state across the
+    // 2049-token cache-layout modes; every mode still runs its own decode-only path.
+    let (sparse_state, sparse_draft, sparse_sync_logits) = model
+        .prefill_dflash_for_generation(&sparse_prompt, 1024)
         .unwrap();
     let mut sparse_async_state = model.initial_state().unwrap();
     let sparse_async_logits = model
@@ -516,31 +488,28 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
         "asynchronous 2049-token sparse output/state",
         Some(&sparse_async_logits),
         &sparse_async_state,
-        Some(&sparse_synchronous_logits),
-        &sparse_synchronous_state,
+        Some(&sparse_sync_logits),
+        &sparse_state,
     );
 
-    let ordinary_sparse = greedy_decode_existing_state(
-        model,
-        &sparse_synchronous_logits,
-        &mut sparse_synchronous_state,
-        8,
-    );
-    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "window") };
-    let window_sparse = model
-        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
-        .unwrap();
-    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
+    let ordinary_sparse =
+        greedy_decode_from_prefill(model, &sparse_sync_logits, &mut sparse_state.clone(), 8);
+    let run_sparse_mode = |mode: &str| {
+        let _guard = crate::test_support::EnvVarGuard::set("GIGA_DFLASH_KV_CACHE", mode);
+        model
+            .generate_dflash_from_prefill(
+                sparse_state.clone(),
+                sparse_draft.clone(),
+                &sparse_sync_logits,
+                8,
+                u32::MAX,
+            )
+            .unwrap()
+    };
+    let window_sparse = run_sparse_mode("window");
     assert_eq!(window_sparse.output_ids, ordinary_sparse);
-    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "latent") };
-    let latent_sparse = model
-        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
-        .unwrap();
-    unsafe { std::env::set_var("GIGA_DFLASH_KV_CACHE", "absorbed") };
-    let absorbed_sparse = model
-        .generate_with_speculation(&sparse_prompt, 8, u32::MAX, 1024, SpeculationMode::DFlash)
-        .unwrap();
-    unsafe { std::env::remove_var("GIGA_DFLASH_KV_CACHE") };
+    let latent_sparse = run_sparse_mode("latent");
+    let absorbed_sparse = run_sparse_mode("absorbed");
     assert_eq!(latent_sparse.output_ids, ordinary_sparse);
     assert_eq!(absorbed_sparse.output_ids, ordinary_sparse);
     let actual = latent_sparse.speculation.as_ref().unwrap();

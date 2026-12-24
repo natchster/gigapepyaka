@@ -88,6 +88,30 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        pub(crate) fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe { std::env::set_var(key, value) };
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
     pub(crate) fn assert_default_on_metal_policy(policy: fn(Option<&str>) -> bool) {
         assert!(policy(None));
         for enabled in ["on", "metal", "fused", "1", "true"] {
@@ -114,6 +138,30 @@ pub(crate) mod test_support {
             .flat_map(|token| token.to_le_bytes())
             .collect::<Vec<_>>();
         format!("{:x}", Sha256::digest(&bytes))
+    }
+
+    pub(crate) fn greedy_decode_from_prefill(
+        model: &GigaChat4,
+        first_logits: &Array,
+        state: &mut crate::engine::GenerationState,
+        max_tokens: usize,
+    ) -> Vec<u32> {
+        let mut output_ids = Vec::with_capacity(max_tokens);
+        let mut token = mlx_rs::ops::indexing::argmax(first_logits, None)
+            .unwrap()
+            .item_exact::<u32>();
+        for step in 0..max_tokens {
+            output_ids.push(token);
+            if step + 1 < max_tokens {
+                let logits = model
+                    .forward_token_for_greedy(&Array::from_slice(&[token], &[1]), state)
+                    .unwrap();
+                token = mlx_rs::ops::indexing::argmax(&logits, None)
+                    .unwrap()
+                    .item_exact::<u32>();
+            }
+        }
+        output_ids
     }
 
     // Share one ~37 GiB model load across compatible ordinary, NextN, and DFlash scenarios.

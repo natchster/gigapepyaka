@@ -157,7 +157,7 @@ pub enum DFlashSchedule {
     Fallback,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DFlashAdaptivePolicy {
     last_context: Option<usize>,
     last_proposals: usize,
@@ -248,7 +248,7 @@ fn dflash_window_start(mode: DFlashKvCacheMode, context_len: usize) -> usize {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct DFlashAttentionCache {
     keys: Option<Array>,
     values: Option<Array>,
@@ -258,7 +258,7 @@ struct DFlashAttentionCache {
     len: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DFlashState {
     context_chunks: Vec<Array>,
     context_len: usize,
