@@ -1542,7 +1542,7 @@ fn forced_env_flag(name: &str) -> Option<bool> {
 }
 
 fn mpp_q8_policy(forced: Option<bool>, tokens: i32) -> bool {
-    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024))
+    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024 | 2048))
 }
 
 fn mpp_q4_policy(forced: Option<bool>, tokens: i32) -> bool {
