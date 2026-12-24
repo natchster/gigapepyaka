@@ -178,7 +178,7 @@ struct DenseQmvShape {
     outputs: i32,
 }
 
-fn dense_qmv_shape(linear: &Linear, x: &Array) -> Option<DenseQmvShape> {
+fn dense_qmv_static_shape(linear: &Linear) -> Option<DenseQmvShape> {
     let Linear::Affine {
         weight,
         scales,
@@ -188,26 +188,25 @@ fn dense_qmv_shape(linear: &Linear, x: &Array) -> Option<DenseQmvShape> {
     else {
         return None;
     };
-    if !matches!(*bits, 4 | 8) || x.dtype() != Dtype::Bfloat16 || weight.ndim() != 2 {
+    if !matches!(*bits, 4 | 8) || weight.ndim() != 2 {
         return None;
     }
-    let shape = x.shape();
-    let &inputs = shape.last()?;
-    let align = if *bits == 8 { 256 } else { 512 };
-    if x.size() != inputs as usize || inputs < align || inputs % align != 0 {
-        return None;
-    }
-    let outputs = weight.shape()[0];
     let bits = i32::from(*bits);
-    let groups = inputs / 64;
-    if weight.shape()[1] != inputs * bits / 32
+    let outputs = weight.shape()[0];
+    let packed_inputs = weight.shape()[1];
+    let inputs = packed_inputs.checked_mul(32)? / bits;
+    let align = if bits == 8 { 256 } else { 512 };
+    if packed_inputs <= 0
+        || inputs <= 0
+        || packed_inputs.checked_mul(32)? != inputs.checked_mul(bits)?
+        || inputs < align
+        || inputs % align != 0
         || weight.dtype() != Dtype::Uint32
-        || scales.shape() != [outputs, groups]
-        || biases.shape() != [outputs, groups]
+        || outputs <= 0
+        || scales.shape() != [outputs, inputs / 64]
+        || biases.shape() != [outputs, inputs / 64]
         || scales.dtype() != Dtype::Bfloat16
         || biases.dtype() != Dtype::Bfloat16
-        || outputs <= 0
-        || outputs % 2 != 0
     {
         return None;
     }
@@ -216,6 +215,19 @@ fn dense_qmv_shape(linear: &Linear, x: &Array) -> Option<DenseQmvShape> {
         inputs,
         outputs,
     })
+}
+
+fn dense_qmv_shape(linear: &Linear, x: &Array) -> Option<DenseQmvShape> {
+    let shape = dense_qmv_static_shape(linear)?;
+    if x.dtype() != Dtype::Bfloat16 {
+        return None;
+    }
+    let x_shape = x.shape();
+    let &inputs = x_shape.last()?;
+    if inputs != shape.inputs || x.size() != inputs as usize || shape.outputs % 2 != 0 {
+        return None;
+    }
+    Some(shape)
 }
 
 fn dense_qmv_eligible(linear: &Linear, x: &Array) -> bool {
@@ -408,6 +420,145 @@ pub(crate) fn dense_qmv_affine_ba(
         return Ok(None);
     }
     dense_qmv_affine_ba_forward(affine, ba, x).map(Some)
+}
+
+#[derive(Clone, Copy)]
+struct DenseQmvPackedLayout {
+    bits: i32,
+    outputs: [i32; 4],
+}
+
+fn dense_qmv_packed_layout(projections: [&Linear; 4]) -> Option<DenseQmvPackedLayout> {
+    let mut bits = 0;
+    let mut inputs = 0;
+    let mut outputs = [0; 4];
+    for (index, projection) in projections.into_iter().enumerate() {
+        let shape = dense_qmv_static_shape(projection)?;
+        if index == 0 {
+            bits = shape.bits;
+            inputs = shape.inputs;
+        } else if shape.bits != bits || shape.inputs != inputs {
+            return None;
+        }
+        outputs[index] = shape.outputs;
+    }
+    if outputs.iter().sum::<i32>() % 2 != 0 {
+        return None;
+    }
+    Some(DenseQmvPackedLayout { bits, outputs })
+}
+
+pub(crate) fn pack_dense_qmv_affine(
+    projections: [&Linear; 4],
+) -> Result<Option<(Linear, [Linear; 4])>> {
+    if !dense_qmv_enabled() {
+        return Ok(None);
+    }
+    let Some(layout) = dense_qmv_packed_layout(projections) else {
+        return Ok(None);
+    };
+    let Linear::Affine {
+        weight: w0,
+        scales: s0,
+        biases: b0,
+        ..
+    } = projections[0]
+    else {
+        unreachable!();
+    };
+    let Linear::Affine {
+        weight: w1,
+        scales: s1,
+        biases: b1,
+        ..
+    } = projections[1]
+    else {
+        unreachable!();
+    };
+    let Linear::Affine {
+        weight: w2,
+        scales: s2,
+        biases: b2,
+        ..
+    } = projections[2]
+    else {
+        unreachable!();
+    };
+    let Linear::Affine {
+        weight: w3,
+        scales: s3,
+        biases: b3,
+        ..
+    } = projections[3]
+    else {
+        unreachable!();
+    };
+    let weight = ops::concatenate(&[w0, w1, w2, w3], 0)?;
+    let scales = ops::concatenate(&[s0, s1, s2, s3], 0)?;
+    let biases = ops::concatenate(&[b0, b1, b2, b3], 0)?;
+    transforms::eval([&weight, &scales, &biases])?;
+    let cuts = [
+        layout.outputs[0],
+        layout.outputs[0] + layout.outputs[1],
+        layout.outputs[0] + layout.outputs[1] + layout.outputs[2],
+    ];
+    let split = |packed: &Array| -> Result<[Array; 4]> {
+        packed
+            .split_at_indices(&cuts, 0)?
+            .try_into()
+            .map_err(|_| Exception::custom("packed affine split must return four views"))
+    };
+    let [w0, w1, w2, w3] = split(&weight)?;
+    let [s0, s1, s2, s3] = split(&scales)?;
+    let [b0, b1, b2, b3] = split(&biases)?;
+    let bits = layout.bits as u8;
+    let splits = [
+        Linear::Affine {
+            weight: w0,
+            scales: s0,
+            biases: b0,
+            bits,
+        },
+        Linear::Affine {
+            weight: w1,
+            scales: s1,
+            biases: b1,
+            bits,
+        },
+        Linear::Affine {
+            weight: w2,
+            scales: s2,
+            biases: b2,
+            bits,
+        },
+        Linear::Affine {
+            weight: w3,
+            scales: s3,
+            biases: b3,
+            bits,
+        },
+    ];
+    let mut views = Vec::with_capacity(12);
+    for linear in &splits {
+        let Linear::Affine {
+            weight,
+            scales,
+            biases,
+            ..
+        } = linear
+        else {
+            unreachable!();
+        };
+        views.extend([weight, scales, biases]);
+    }
+    transforms::eval(views)?;
+    let packed = Linear::Affine {
+        weight,
+        scales,
+        biases,
+        bits,
+    };
+    Ok(Some((packed, splits)))
 }
 
 fn mpp_q8_dense_enabled() -> bool {
@@ -2355,5 +2506,216 @@ mod tests {
         assert!(dense_qmv_affine_ba_shape(&affine, &ba, &x_batch).is_none());
         let x_float = ops::zeros_dtype(&[2560], Dtype::Float32).unwrap();
         assert!(dense_qmv_affine_ba_shape(&affine, &ba, &x_float).is_none());
+    }
+
+    #[test]
+    fn packed_dense_qmv_affine_matches_stock_bitwise() {
+        for (inputs, outputs) in [(512_i32, [32_i32, 24, 8, 48]), (2560, [64, 36, 16, 80])] {
+            let x_values = (0..inputs as usize * 2)
+                .map(|index| dense_qmv_noise(0x7a11_0e5e, index))
+                .collect::<Vec<_>>();
+            for bits in [4_u8, 8] {
+                let mut originals = Vec::new();
+                for (projection, rows) in outputs.into_iter().enumerate() {
+                    let values = (0..rows as usize * inputs as usize)
+                        .map(|index| dense_qmv_noise(0x51a7_e11c ^ projection as u64, index))
+                        .collect::<Vec<_>>();
+                    let weights = bf16_array(&values, &[rows, inputs]);
+                    let (weight, scales, biases) = ops::quantize(
+                        &weights,
+                        ops::QuantizeOptions {
+                            mode: ops::QuantizationMode::Affine,
+                            group_size: Some(64),
+                            bits: Some(i32::from(bits)),
+                        },
+                    )
+                    .unwrap();
+                    originals.push(Linear::Affine {
+                        weight,
+                        scales,
+                        biases: biases.expect("affine quantization returns biases"),
+                        bits,
+                    });
+                }
+                let original_refs = [&originals[0], &originals[1], &originals[2], &originals[3]];
+                let (packed, splits) = pack_dense_qmv_affine(original_refs)
+                    .unwrap()
+                    .expect("packed affine projections");
+                let total_rows = outputs.iter().sum::<i32>();
+                let cuts = [
+                    outputs[0],
+                    outputs[0] + outputs[1],
+                    outputs[0] + outputs[1] + outputs[2],
+                ];
+                let Linear::Affine {
+                    weight,
+                    scales,
+                    biases,
+                    bits: packed_bits,
+                } = &packed
+                else {
+                    panic!("packed projection is affine");
+                };
+                assert_eq!(packed_bits, &bits);
+                assert_eq!(weight.shape(), [total_rows, inputs * i32::from(bits) / 32]);
+                assert_eq!(scales.shape(), [total_rows, inputs / 64]);
+                assert_eq!(biases.shape(), [total_rows, inputs / 64]);
+                for (index, split) in splits.iter().enumerate() {
+                    let Linear::Affine {
+                        weight,
+                        scales,
+                        biases,
+                        bits: split_bits,
+                    } = split
+                    else {
+                        panic!("split projection is affine");
+                    };
+                    assert_eq!(split_bits, &bits);
+                    assert_eq!(weight.shape()[0], outputs[index]);
+                    assert_eq!(scales.shape()[0], outputs[index]);
+                    assert_eq!(biases.shape()[0], outputs[index]);
+                }
+                for shape in [vec![inputs], vec![1, inputs], vec![2, inputs]] {
+                    let count = if shape.len() == 2 {
+                        shape[0] as usize * inputs as usize
+                    } else {
+                        inputs as usize
+                    };
+                    let x = bf16_array(&x_values[..count], &shape);
+                    let expected = originals
+                        .iter()
+                        .map(|projection| {
+                            projection
+                                .forward_stock(&x)
+                                .unwrap()
+                                .to_vec_exact::<bf16>()
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>();
+                    for index in 0..4 {
+                        let actual = splits[index]
+                            .forward_stock(&x)
+                            .unwrap()
+                            .to_vec_exact::<bf16>()
+                            .unwrap();
+                        assert_eq!(
+                            actual, expected[index],
+                            "split bits={bits} inputs={inputs} output={index} shape={shape:?}"
+                        );
+                    }
+                    let packed_stock = packed.forward_stock(&x).unwrap();
+                    let packed_parts = packed_stock.split_at_indices(&cuts, -1).unwrap();
+                    assert_eq!(packed_parts.len(), 4);
+                    for index in 0..4 {
+                        assert_eq!(
+                            packed_parts[index]
+                                .contiguous()
+                                .unwrap()
+                                .to_vec_exact::<bf16>()
+                                .unwrap(),
+                            expected[index],
+                            "packed stock bits={bits} inputs={inputs} output={index} shape={shape:?}"
+                        );
+                    }
+                    if shape.len() == 1 || shape[0] == 1 {
+                        let actual = dense_qmv_forward(&packed, &x).unwrap();
+                        let parts = actual.split_at_indices(&cuts, -1).unwrap();
+                        for index in 0..4 {
+                            let mut expected_shape = shape.clone();
+                            *expected_shape.last_mut().unwrap() = outputs[index];
+                            assert_eq!(parts[index].shape(), expected_shape);
+                            assert_eq!(
+                                parts[index].to_vec_exact::<bf16>().unwrap(),
+                                expected[index],
+                                "packed qmv bits={bits} inputs={inputs} output={index} shape={shape:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_dense_qmv_affine_real_shapes_and_eligibility() {
+        let inputs = 2560_i32;
+        let rows = [1536_i32, 576, 128, 4096];
+        let x_values = (0..inputs as usize)
+            .map(|index| dense_qmv_noise(0x2b3c_4d5e, index))
+            .collect::<Vec<_>>();
+        let x = bf16_array(&x_values, &[inputs]);
+        for bits in [4_u8, 8] {
+            let projections = rows.map(|rows| Linear::Affine {
+                weight: ops::ones_dtype(&[rows, inputs * i32::from(bits) / 32], Dtype::Uint32)
+                    .unwrap(),
+                scales: ops::ones_dtype(&[rows, inputs / 64], Dtype::Bfloat16).unwrap(),
+                biases: ops::ones_dtype(&[rows, inputs / 64], Dtype::Bfloat16).unwrap(),
+                bits,
+            });
+            let refs = [
+                &projections[0],
+                &projections[1],
+                &projections[2],
+                &projections[3],
+            ];
+            let (packed, splits) = pack_dense_qmv_affine(refs)
+                .unwrap()
+                .expect("real-shape packed affine projections");
+            let cuts = [rows[0], rows[0] + rows[1], rows[0] + rows[1] + rows[2]];
+            let actual = dense_qmv_forward(&packed, &x).unwrap();
+            let parts = actual.split_at_indices(&cuts, -1).unwrap();
+            for index in 0..4 {
+                let expected = projections[index]
+                    .forward_stock(&x)
+                    .unwrap()
+                    .to_vec_exact::<bf16>()
+                    .unwrap();
+                assert_eq!(parts[index].shape(), [rows[index]]);
+                assert_eq!(
+                    parts[index].to_vec_exact::<bf16>().unwrap(),
+                    expected,
+                    "bits={bits} output={index}"
+                );
+                assert_eq!(
+                    splits[index]
+                        .forward_stock(&x)
+                        .unwrap()
+                        .to_vec_exact::<bf16>()
+                        .unwrap(),
+                    expected,
+                    "split bits={bits} output={index}"
+                );
+            }
+        }
+        let a = zero_affine(2, 2560, 4);
+        let b = zero_affine(4, 2560, 4);
+        let c = zero_affine(6, 2560, 4);
+        let d = zero_affine(8, 2560, 4);
+        assert!(dense_qmv_packed_layout([&a, &b, &c, &d]).is_some());
+        assert!(dense_qmv_packed_layout([&a, &zero_affine(4, 2560, 8), &c, &d]).is_none());
+        assert!(dense_qmv_packed_layout([&a, &b, &zero_affine(6, 512, 4), &d]).is_none());
+        assert!(dense_qmv_packed_layout([&a, &b, &c, &zero_affine(8, 2560, 6)]).is_none());
+        assert!(
+            dense_qmv_packed_layout([
+                &a,
+                &b,
+                &c,
+                &Linear::Dense {
+                    weight: ops::zeros_dtype(&[8, 2560], Dtype::Bfloat16).unwrap(),
+                }
+            ])
+            .is_none()
+        );
+        assert!(dense_qmv_packed_layout([&a, &b, &c, &zero_affine(7, 2560, 4)]).is_none());
+        assert!(dense_qmv_packed_layout([&a, &b, &c, &zero_affine(3, 2560, 4),]).is_none());
+        assert!(
+            dense_qmv_packed_layout([
+                &zero_affine(2, 128, 8),
+                &zero_affine(2, 128, 8),
+                &zero_affine(2, 128, 8),
+                &zero_affine(2, 128, 8),
+            ])
+            .is_none()
+        );
     }
 }

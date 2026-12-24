@@ -1624,3 +1624,110 @@ fn metal_decode_attention_matches_legacy_stock_for_boundary_histories() {
         }
     }
 }
+
+#[test]
+fn mla_input_proj_policy_defaults_on_with_explicit_fallbacks() {
+    crate::test_support::assert_default_on_metal_policy(mla_input_proj_policy);
+    assert!(!mla_input_proj_policy(Some("none")));
+}
+
+#[test]
+fn mla_packed_input_projection_matches_stock_bitwise() {
+    let config = MlaConfig {
+        hidden_size: 2560,
+        q_lora_rank: 1536,
+        kv_lora_rank: 512,
+        num_heads: 2,
+        qk_nope_head_dim: 2,
+        qk_rope_head_dim: 64,
+        v_head_dim: 1,
+        index_num_heads: 2,
+        index_head_dim: 128,
+        index_rope_head_dim: 4,
+        index_topk: 4,
+    };
+    let x_values = (0..config.hidden_size as usize)
+        .map(|index| ((index * 7 + 3) % 19) as f32 * 0.0625 - 0.5)
+        .collect::<Vec<_>>();
+    for bits in [4_u8, 8] {
+        let affine_ones = |rows: i32, inputs: i32| Linear::Affine {
+            weight: ops::ones_dtype(&[rows, inputs * i32::from(bits) / 32], Dtype::Uint32).unwrap(),
+            scales: ops::ones_dtype(&[rows, inputs / 64], Dtype::Bfloat16).unwrap(),
+            biases: ops::ones_dtype(&[rows, inputs / 64], Dtype::Bfloat16).unwrap(),
+            bits,
+        };
+        let norm = |width: i32| GatedNorm {
+            weight: ops::zeros_dtype(&[width], Dtype::Bfloat16).unwrap(),
+            gate_up_projection: zero_dense(1, width),
+            gate_down_projection: zero_dense(width, 1),
+        };
+        let weights = MlaWeights {
+            q_a_proj: affine_ones(config.q_lora_rank, config.hidden_size),
+            q_a_layernorm: norm(config.q_lora_rank),
+            q_b_proj: zero_dense(config.num_heads * config.qk_head_dim(), config.q_lora_rank),
+            kv_a_proj_with_mqa: affine_ones(
+                config.kv_lora_rank + config.qk_rope_head_dim,
+                config.hidden_size,
+            ),
+            kv_a_layernorm: norm(config.kv_lora_rank),
+            kv_b_proj: zero_dense(
+                config.num_heads * (config.qk_nope_head_dim + config.v_head_dim),
+                config.kv_lora_rank,
+            ),
+            indexer: IndexerWeights {
+                wk: affine_ones(config.index_head_dim, config.hidden_size),
+                k_norm: ops::zeros_dtype(&[config.index_head_dim], Dtype::Bfloat16).unwrap(),
+                wq_b: zero_dense(
+                    config.index_num_heads * config.index_head_dim,
+                    config.q_lora_rank,
+                ),
+                weights_proj: zero_dense(config.index_num_heads, config.hidden_size),
+            },
+            gate_proj: affine_ones(config.attention_size(), config.hidden_size),
+            o_proj: zero_dense(config.hidden_size, config.attention_size()),
+        };
+        let mla = Mla::new(config, weights).unwrap();
+        let packed = mla
+            .packed_input_projection
+            .as_ref()
+            .expect("eligible affine MLA input projections are packed");
+        let Linear::Affine {
+            weight,
+            scales,
+            biases,
+            bits: packed_bits,
+        } = packed
+        else {
+            panic!("packed projection is affine");
+        };
+        let total_rows = config.q_lora_rank
+            + config.kv_lora_rank
+            + config.qk_rope_head_dim
+            + config.index_head_dim
+            + config.attention_size();
+        assert_eq!(packed_bits, &bits);
+        assert_eq!(weight.shape()[0], total_rows);
+        assert_eq!(scales.shape()[0], total_rows);
+        assert_eq!(biases.shape()[0], total_rows);
+        for shape in [vec![config.hidden_size], vec![1, config.hidden_size]] {
+            let x = bf16_array(&x_values, &shape);
+            let (q_a, kv_a, index_key, gate) = mla.project_decode_inputs(&x).unwrap();
+            let expected = [
+                mla.weights.q_a_proj.forward_stock(&x).unwrap(),
+                mla.weights.kv_a_proj_with_mqa.forward_stock(&x).unwrap(),
+                mla.weights.indexer.wk.forward_stock(&x).unwrap(),
+                mla.weights.gate_proj.forward_stock(&x).unwrap(),
+            ];
+            let actual = [q_a, kv_a, index_key, gate];
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(actual.shape(), expected.shape());
+                assert_eq!(
+                    actual.to_vec_exact::<bf16>().unwrap(),
+                    expected.to_vec_exact::<bf16>().unwrap(),
+                    "bits={bits} output={index} shape={shape:?}"
+                );
+            }
+        }
+    }
+    assert!(mini_mla(true).packed_input_projection.is_none());
+}

@@ -216,6 +216,19 @@ fn early_history_capacity_enabled() -> bool {
     })
 }
 
+fn mla_input_proj_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+fn mla_input_proj_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| mla_input_proj_policy(std::env::var("GIGA_MLA_INPUT_PROJ").ok().as_deref()))
+}
+
 /// Per-layer, per-sequence history with logical lengths independent of capacity.
 
 #[derive(Debug, Clone)]
@@ -509,11 +522,33 @@ pub struct Mla {
     frequencies: Array,
     attention_backend: AttentionBackend,
     split_kv_prefill: Option<SplitKvProjection>,
+    packed_input_projection: Option<Linear>,
 }
 
 impl Mla {
-    pub fn new(config: MlaConfig, weights: MlaWeights) -> Result<Self> {
+    pub fn new(config: MlaConfig, mut weights: MlaWeights) -> Result<Self> {
         weights.validate(&config)?;
+        let packed_input_projection = if mla_input_proj_enabled() {
+            let projections = [
+                &weights.q_a_proj,
+                &weights.kv_a_proj_with_mqa,
+                &weights.indexer.wk,
+                &weights.gate_proj,
+            ];
+            if let Some((packed, [q_a_proj, kv_a_proj_with_mqa, wk, gate_proj])) =
+                crate::ops::pack_dense_qmv_affine(projections)?
+            {
+                weights.q_a_proj = q_a_proj;
+                weights.kv_a_proj_with_mqa = kv_a_proj_with_mqa;
+                weights.indexer.wk = wk;
+                weights.gate_proj = gate_proj;
+                Some(packed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let split_kv_prefill = if applerum_prefill_enabled()
             || std::env::var("GIGA_MLA_KV_B").as_deref() == Ok("bf16")
         {
@@ -527,11 +562,40 @@ impl Mla {
             frequencies: yarn_frequencies()?,
             attention_backend: AttentionBackend::from_env(),
             split_kv_prefill,
+            packed_input_projection,
         })
     }
 
     pub(crate) fn rotary_cache(&self, position: i32) -> Result<RotaryCache> {
         RotaryCache::new(position, &self.frequencies)
+    }
+
+    fn project_decode_inputs(&self, x: &Array) -> Result<(Array, Array, Array, Array)> {
+        if let Some(packed) = &self.packed_input_projection {
+            let combined = packed.forward(x)?;
+            let q_a_outputs = self.config.q_lora_rank;
+            let kv_a_outputs = self.config.kv_lora_rank + self.config.qk_rope_head_dim;
+            let cuts = [
+                q_a_outputs,
+                q_a_outputs + kv_a_outputs,
+                q_a_outputs + kv_a_outputs + self.config.index_head_dim,
+            ];
+            let parts: [Array; 4] =
+                combined
+                    .split_at_indices(&cuts, -1)?
+                    .try_into()
+                    .map_err(|_| {
+                        Exception::custom("packed MLA projection split must return four outputs")
+                    })?;
+            let [q_a, kv_a, index_key, gate_logits] = parts;
+            return Ok((q_a, kv_a, index_key, gate_logits));
+        }
+        Ok((
+            self.weights.q_a_proj.forward(x)?,
+            self.weights.kv_a_proj_with_mqa.forward(x)?,
+            self.weights.indexer.wk.forward(x)?,
+            self.weights.gate_proj.forward(x)?,
+        ))
     }
 
     /// Decodes one already-normalized token hidden state and advances `state`.
@@ -561,14 +625,11 @@ impl Mla {
             });
         let position = state.next_position();
 
-        let latent = self
-            .weights
-            .q_a_layernorm
-            .forward(&self.weights.q_a_proj.forward(x)?)?
-            .multiply(
-                array!(rank_scale(self.config.hidden_size, self.config.q_lora_rank,))
-                    .as_dtype(Dtype::Bfloat16)?,
-            )?;
+        let (q_a, kv_a, index_key_projection, gate_logits) = self.project_decode_inputs(x)?;
+        let latent = self.weights.q_a_layernorm.forward(&q_a)?.multiply(
+            array!(rank_scale(self.config.hidden_size, self.config.q_lora_rank,))
+                .as_dtype(Dtype::Bfloat16)?,
+        )?;
         let q = self
             .weights
             .q_b_proj
@@ -582,7 +643,7 @@ impl Mla {
         };
         let q = ops::concatenate(&[&q_nope, &q_rope], -1)?;
 
-        let kv = self.weights.kv_a_proj_with_mqa.forward(x)?;
+        let kv = kv_a;
         let kv_latent = kv.try_index(0..self.config.kv_lora_rank)?;
         let k_rope = kv.try_index(self.config.kv_lora_rank..)?;
         let kv_latent = self.weights.kv_a_layernorm.forward(&kv_latent)?.multiply(
@@ -610,7 +671,7 @@ impl Mla {
         let k = ops::concatenate(&[&k_nope, &k_rope], -1)?;
 
         let index_key = fast::rms_norm(
-            self.weights.indexer.wk.forward(x)?,
+            index_key_projection,
             Some(&self.weights.indexer.k_norm),
             RMS_EPSILON,
         )?;
@@ -682,7 +743,7 @@ impl Mla {
             (attended, mode, selected_indices)
         };
         let output_start = Instant::now();
-        let output = self.gated_output(x, &attended)?;
+        let output = self.gated_output_from_logits(&gate_logits, &attended)?;
         profile_mla_phase(profile_call, "gated_output", &output, output_start)?;
 
         state.last_attention_mode = Some(mode);
@@ -1133,12 +1194,11 @@ impl Mla {
     }
 
     fn gated_output(&self, x: &Array, attended: &Array) -> Result<Array> {
-        let gate = nn::sigmoid(
-            self.weights
-                .gate_proj
-                .forward(x)?
-                .as_dtype(Dtype::Float32)?,
-        )?;
+        self.gated_output_from_logits(&self.weights.gate_proj.forward(x)?, attended)
+    }
+
+    fn gated_output_from_logits(&self, gate_logits: &Array, attended: &Array) -> Result<Array> {
+        let gate = nn::sigmoid(gate_logits.as_dtype(Dtype::Float32)?)?;
         let gated = attended.multiply(gate)?.as_dtype(Dtype::Bfloat16)?;
         self.weights.o_proj.forward(&gated)
     }
