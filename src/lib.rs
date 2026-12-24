@@ -99,6 +99,12 @@ pub(crate) mod test_support {
             unsafe { std::env::set_var(key, value) };
             Self { key, previous }
         }
+
+        pub(crate) fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe { std::env::remove_var(key) };
+            Self { key, previous }
+        }
     }
 
     impl Drop for EnvVarGuard {
@@ -146,6 +152,9 @@ pub(crate) mod test_support {
         state: &mut crate::engine::GenerationState,
         max_tokens: usize,
     ) -> Vec<u32> {
+        if max_tokens == 0 {
+            return Vec::new();
+        }
         let mut output_ids = Vec::with_capacity(max_tokens);
         let mut token = mlx_rs::ops::indexing::argmax(first_logits, None)
             .unwrap()

@@ -443,65 +443,66 @@ fn state_layout_validation_rejects_missing_mismatched_and_misaligned_layers() {
 
 pub(crate) fn verify_nextn_pair_verification(model: &GigaChat4) {
     let prompt = crate::test_support::REAL_PROMPT;
-    // The real-model lock serializes this environment-controlled fixture.
-    unsafe { std::env::remove_var("GIGA_NEXTN_VERIFY") };
-    let sequential = model
-        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::NextN)
-        .unwrap();
-    unsafe {
-        std::env::set_var("GIGA_NEXTN_VERIFY", "pair");
-        std::env::set_var("GIGA_MOE_M2", "on");
-    }
-    let paired = model
-        .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::NextN)
-        .unwrap();
-    unsafe { std::env::remove_var("GIGA_NEXTN_VERIFY") };
-    assert_eq!(paired.output_ids, sequential.output_ids);
-    assert_eq!(
-        crate::test_support::token_ids_sha256(&paired.output_ids),
-        crate::test_support::REAL_FIXED64_SHA256
-    );
-    let anchor = paired.output_ids[0];
-    let mut base_state = model.initial_state().unwrap();
-    let (_, initial_hidden) = model
-        .prefill_internal(&prompt, &mut base_state, 1024, None)
-        .unwrap();
-    let mut draft_state = NextNState::new().unwrap();
-    let draft_logits = model
-        .nextn
-        .as_ref()
-        .unwrap()
-        .forward(anchor, &initial_hidden, &mut draft_state)
-        .unwrap();
-    let proposal = greedy_candidate(&draft_logits, true)
-        .unwrap()
-        .read()
-        .unwrap();
-    let mut paired_state = base_state.clone();
-    let (anchor_hidden, proposal_hidden, anchor_state) = model
-        .forward_hidden_pair(anchor, proposal, &mut paired_state)
-        .unwrap();
-    let mut sequential_state = base_state;
-    let expected_anchor_hidden = model
-        .forward_hidden_token(anchor, &mut sequential_state)
-        .unwrap();
-    let expected_anchor_state = sequential_state.clone();
-    let expected_proposal_hidden = model
-        .forward_hidden_token(proposal, &mut sequential_state)
-        .unwrap();
-    compare_array_bits(
-        "paired anchor hidden",
-        &anchor_hidden,
-        &expected_anchor_hidden,
-    );
-    compare_array_bits(
-        "paired proposal hidden",
-        &proposal_hidden,
-        &expected_proposal_hidden,
-    );
-    compare_generation_states(&anchor_state, &expected_anchor_state);
-    compare_generation_states(&paired_state, &sequential_state);
-    unsafe { std::env::remove_var("GIGA_MOE_M2") };
+    // The real-model lock serializes these environment-controlled checks.
+    let sequential = {
+        let _verify = crate::test_support::EnvVarGuard::remove("GIGA_NEXTN_VERIFY");
+        model
+            .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::NextN)
+            .unwrap()
+    };
+    let paired = {
+        let _verify = crate::test_support::EnvVarGuard::set("GIGA_NEXTN_VERIFY", "pair");
+        let _m2 = crate::test_support::EnvVarGuard::set("GIGA_MOE_M2", "on");
+        let paired = model
+            .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::NextN)
+            .unwrap();
+        assert_eq!(paired.output_ids, sequential.output_ids);
+        assert_eq!(
+            crate::test_support::token_ids_sha256(&paired.output_ids),
+            crate::test_support::REAL_FIXED64_SHA256
+        );
+        let anchor = paired.output_ids[0];
+        let mut base_state = model.initial_state().unwrap();
+        let (_, initial_hidden) = model
+            .prefill_internal(&prompt, &mut base_state, 1024, None)
+            .unwrap();
+        let mut draft_state = NextNState::new().unwrap();
+        let draft_logits = model
+            .nextn
+            .as_ref()
+            .unwrap()
+            .forward(anchor, &initial_hidden, &mut draft_state)
+            .unwrap();
+        let proposal = greedy_candidate(&draft_logits, true)
+            .unwrap()
+            .read()
+            .unwrap();
+        let mut paired_state = base_state.clone();
+        let (anchor_hidden, proposal_hidden, anchor_state) = model
+            .forward_hidden_pair(anchor, proposal, &mut paired_state)
+            .unwrap();
+        let mut sequential_state = base_state;
+        let expected_anchor_hidden = model
+            .forward_hidden_token(anchor, &mut sequential_state)
+            .unwrap();
+        let expected_anchor_state = sequential_state.clone();
+        let expected_proposal_hidden = model
+            .forward_hidden_token(proposal, &mut sequential_state)
+            .unwrap();
+        compare_array_bits(
+            "paired anchor hidden",
+            &anchor_hidden,
+            &expected_anchor_hidden,
+        );
+        compare_array_bits(
+            "paired proposal hidden",
+            &proposal_hidden,
+            &expected_proposal_hidden,
+        );
+        compare_generation_states(&anchor_state, &expected_anchor_state);
+        compare_generation_states(&paired_state, &sequential_state);
+        paired
+    };
 
     let sequential = sequential.speculation.unwrap();
     let paired = paired.speculation.unwrap();

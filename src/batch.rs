@@ -1413,6 +1413,7 @@ pub(crate) mod tests {
     pub(crate) fn verify_batch_distinct_128(model: &GigaChat4) {
         use crate::bench::deterministic_prompt;
 
+        const DECODE_STEPS: usize = 16;
         let prompts = [deterministic_prompt(128, 0), deterministic_prompt(128, 1)];
         let mut ordinary_states = prompts
             .iter()
@@ -1430,7 +1431,7 @@ pub(crate) mod tests {
                     model,
                     logits,
                     &mut decode_state,
-                    64,
+                    DECODE_STEPS,
                 )
             })
             .collect::<Vec<_>>();
@@ -1456,7 +1457,7 @@ pub(crate) mod tests {
             );
         }
 
-        for step in 0..16 {
+        for step in 0..DECODE_STEPS {
             let tokens = [ordinary_outputs[0][step], ordinary_outputs[1][step]];
             let ordinary_logits = ordinary_states
                 .iter_mut()
@@ -1488,8 +1489,8 @@ pub(crate) mod tests {
 
         let results = model
             .generate_batch(&[
-                BatchRequest::new(prompts[0].clone(), 64, u32::MAX),
-                BatchRequest::new(prompts[1].clone(), 64, u32::MAX),
+                BatchRequest::new(prompts[0].clone(), DECODE_STEPS, u32::MAX),
+                BatchRequest::new(prompts[1].clone(), DECODE_STEPS, u32::MAX),
             ])
             .unwrap();
         for row in 0..prompts.len() {

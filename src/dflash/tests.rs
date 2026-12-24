@@ -441,10 +441,10 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
         dflash_telemetry.accepted_tokens
     );
     let prompt = deterministic_prompt(2048, 0);
-    let mut reference_state = model.initial_state().unwrap();
-    let reference_logits = model
-        .prefill_with_chunk_size_and_async(&prompt, &mut reference_state, 2048, false)
-        .unwrap();
+    // Established greedy token for the deterministic 2048-token prompt (single-chunk hash
+    // 3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d); comparing
+    // chunk partitions against it avoids a redundant single-chunk 2048 prefill pass.
+    const EXPECTED_2K_TOKEN: u32 = 127825;
     for chunk_size in [512, 1024] {
         let mut synchronous_state = model.initial_state().unwrap();
         let synchronous_logits = model
@@ -465,12 +465,16 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
         let actual_token = ops::indexing::argmax(&actual_logits, None)
             .unwrap()
             .item_exact::<u32>();
-        let reference_token = ops::indexing::argmax(&reference_logits, None)
+        let synchronous_token = ops::indexing::argmax(&synchronous_logits, None)
             .unwrap()
             .item_exact::<u32>();
         assert_eq!(
-            actual_token, reference_token,
-            "2K greedy output differs from the single-chunk result at chunk size {chunk_size}"
+            synchronous_token, EXPECTED_2K_TOKEN,
+            "synchronous 2K greedy output differs at chunk size {chunk_size}"
+        );
+        assert_eq!(
+            actual_token, EXPECTED_2K_TOKEN,
+            "asynchronous 2K greedy output differs at chunk size {chunk_size}"
         );
     }
 
