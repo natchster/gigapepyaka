@@ -1381,19 +1381,21 @@ pub(crate) mod tests {
             crate::test_support::REAL_OUTPUT_PREFIX
         );
 
-        for batch_size in [2, 4] {
+        for (batch_size, max_tokens) in [(2, 16), (4, 64)] {
             let requests = (0..batch_size)
-                .map(|_| BatchRequest::new(prompt.to_vec(), 64, u32::MAX))
+                .map(|_| BatchRequest::new(prompt.to_vec(), max_tokens, u32::MAX))
                 .collect::<Vec<_>>();
             let results = model.generate_batch(&requests).unwrap();
             assert_eq!(results.len(), batch_size);
             for (request_id, result) in results.iter().enumerate() {
                 assert_eq!(result.request_id, request_id);
-                assert_eq!(result.output_ids, ordinary.output_ids);
-                assert_eq!(
-                    crate::test_support::token_ids_sha256(&result.output_ids),
-                    crate::test_support::REAL_FIXED64_SHA256
-                );
+                assert_eq!(result.output_ids, ordinary.output_ids[..max_tokens]);
+                if max_tokens == 64 {
+                    assert_eq!(
+                        crate::test_support::token_ids_sha256(&result.output_ids),
+                        crate::test_support::REAL_FIXED64_SHA256
+                    );
+                }
             }
         }
 

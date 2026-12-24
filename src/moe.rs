@@ -1523,15 +1523,14 @@ fn stock_offset_tile_rows(bits: u8, tokens: i32, warm_prefill: bool) -> i32 {
             Ok("32") => Some(32),
             _ => None,
         });
-    override_rows.unwrap_or(
-        if (bits == 8 && tokens == 2048)
-            || (warm_prefill && (tokens == 2048 || (bits == 6 && tokens == 512)))
-        {
-            24
-        } else {
-            16
-        },
-    )
+    let automatic = if (tokens == 2048 && (bits == 8 || warm_prefill))
+        || (warm_prefill && bits == 6 && tokens == 512)
+    {
+        24
+    } else {
+        16
+    };
+    override_rows.unwrap_or(automatic)
 }
 
 fn forced_env_flag(name: &str) -> Option<bool> {
