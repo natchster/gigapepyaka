@@ -27,6 +27,7 @@ pub(super) fn route_select_source(experts: usize, official: bool) -> String {
     source.push_str("#pragma METAL fp math_mode(safe)\n");
     source.push_str("uint lane = thread_index_in_simdgroup;\n");
     let _ = writeln!(source, "constexpr int PER_LANE = {per_lane};");
+    let _ = writeln!(source, "threadgroup float local_scores[{experts}];");
     source.push_str("uint keys[PER_LANE];\nuint local_ids[PER_LANE];\n");
     for j in 0..per_lane {
         let offset = 32 * j;
@@ -53,6 +54,7 @@ pub(super) fn route_select_source(experts: usize, official: bool) -> String {
         source.push_str("float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));\n");
         source.push_str("float score = (x < 0.0f) ? y : 1.0f - y;\n");
         let _ = writeln!(source, "scores[expert_{j}] = score;");
+        let _ = writeln!(source, "local_scores[expert_{j}] = score;");
         let _ = writeln!(source, "float c = score + b_{j};");
         source.push_str("uint raw_bits = as_type<uint>(c);\n");
         source.push_str("uint abs_bits = raw_bits & 0x7fffffffu;\n");
@@ -104,8 +106,8 @@ pub(super) fn route_select_source(experts: usize, official: bool) -> String {
         let _ = writeln!(source, "if (lane == {k}u) my_id = best_id;");
         source.push_str("}\n");
     }
-    source.push_str("threadgroup_barrier(mem_flags::mem_device);\n");
-    source.push_str("float my_score = lane < 8u ? scores[my_id] : 0.0f;\n");
+    source.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    source.push_str("float my_score = lane < 8u ? local_scores[my_id] : 0.0f;\n");
     for k in 0..8 {
         let _ = writeln!(source, "float s{k} = simd_broadcast(my_score, {k});");
     }
@@ -138,16 +140,18 @@ const uint lane = thread_index_in_simdgroup;
 const int out_row = int(threadgroup_position_in_grid.x);
 float result = 0.0f;
 int bn = int(lane) * 4;
+#pragma clang loop unroll(full)
 for (int i = 0; i < 20; ++i) {
-    const float v0 = float(vector[bn]);
-    const float v1 = float(vector[bn + 1]);
-    const float v2 = float(vector[bn + 2]);
-    const float v3 = float(vector[bn + 3]);
-    const device bfloat* row = weight + out_row * 2560 + bn;
-    result += float(row[0]) * v0;
-    result += float(row[1]) * v1;
-    result += float(row[2]) * v2;
-    result += float(row[3]) * v3;
+    const bfloat4 vv = *(const device bfloat4*)(vector + bn);
+    const bfloat4 wv = *(const device bfloat4*)(weight + out_row * 2560 + bn);
+    const float v0 = float(vv[0]);
+    const float v1 = float(vv[1]);
+    const float v2 = float(vv[2]);
+    const float v3 = float(vv[3]);
+    result += float(wv[0]) * v0;
+    result += float(wv[1]) * v1;
+    result += float(wv[2]) * v2;
+    result += float(wv[3]) * v3;
     bn += 128;
 }
 for (int s = 16; s >= 1; s >>= 1) {

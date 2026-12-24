@@ -873,7 +873,10 @@ fn gated_norm_norm_up_fused_metal(
                     (16 * group_threads, 1, 1),
                     (group_threads, 1, 1),
                     fast::MetalKernelApplyOptions {
-                        template_args: vec![("K".into(), fast::TemplateArg::Int(width))],
+                        template_args: vec![
+                            ("K".into(), fast::TemplateArg::Int(width)),
+                            ("THREADS".into(), fast::TemplateArg::Int(group_threads)),
+                        ],
                         ..Default::default()
                     },
                 )?
@@ -1274,6 +1277,113 @@ pub(crate) fn q8_mlp_graph(
     down_proj.forward_stock(&hidden)
 }
 
+fn greedy_argmax_policy(value: Option<&str>) -> bool {
+    default_on_policy(
+        value,
+        &["off", "0", "false", "none", "stock", "legacy", "mlx"],
+    )
+}
+
+fn greedy_argmax_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| greedy_argmax_policy(std::env::var("GIGA_GREEDY_ARGMAX").ok().as_deref()))
+}
+
+fn greedy_argmax_eligible(logits: &Array) -> bool {
+    // Keep the shader's 32-block int32 chunk rounding free of overflow.
+    logits.ndim() == 1
+        && logits.dtype() == Dtype::Bfloat16
+        && logits.size() > 0
+        && logits.size() <= 0x7fff_ffe0
+}
+
+fn greedy_argmax_uncapped_metal_impl(logits: &Array) -> Result<Array> {
+    thread_local! {
+        static BLOCKS_KERNEL: RefCell<Option<fast::MetalKernel>> =
+            const { RefCell::new(None) };
+        static FINAL_KERNEL: RefCell<Option<fast::MetalKernel>> =
+            const { RefCell::new(None) };
+    }
+    let partials = with_cached_metal_kernel(
+        &BLOCKS_KERNEL,
+        || {
+            fast::MetalKernel::new(
+                "giga_greedy_argmax_blocks",
+                &["logits"],
+                &["keys", "info"],
+                metal::GREEDY_ARGMAX_BLOCKS,
+                fast::MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )
+        },
+        |kernel| {
+            let outputs = unsafe {
+                // SAFETY: each of 32 threadgroups writes one disjoint key/info pair;
+                // all reads stay inside the contiguous 1D BF16 logits array.
+                kernel.apply(
+                    &[logits],
+                    &[
+                        fast::MetalKernelOutput {
+                            shape: vec![32],
+                            dtype: Dtype::Uint32,
+                        },
+                        fast::MetalKernelOutput {
+                            shape: vec![32],
+                            dtype: Dtype::Uint32,
+                        },
+                    ],
+                    (32 * 256, 1, 1),
+                    (256, 1, 1),
+                    fast::MetalKernelApplyOptions::default(),
+                )?
+            };
+            Ok(outputs)
+        },
+    )?;
+    with_cached_metal_kernel(
+        &FINAL_KERNEL,
+        || {
+            fast::MetalKernel::new(
+                "giga_greedy_argmax_final",
+                &["keys", "infos"],
+                &["token"],
+                metal::GREEDY_ARGMAX_FINAL,
+                fast::MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: one simdgroup reads the 32 partial keys/info pairs and
+                // writes the single token index (or the non-finite sentinel).
+                kernel.apply(
+                    &[&partials[0], &partials[1]],
+                    &[fast::MetalKernelOutput {
+                        shape: vec![1],
+                        dtype: Dtype::Uint32,
+                    }],
+                    (32, 1, 1),
+                    (32, 1, 1),
+                    fast::MetalKernelApplyOptions::default(),
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
+}
+
+pub(crate) fn greedy_argmax_uncapped_metal(logits: &Array) -> Result<Option<Array>> {
+    if !greedy_argmax_enabled() || !greedy_argmax_eligible(logits) {
+        return Ok(None);
+    }
+    greedy_argmax_uncapped_metal_impl(logits).map(Some)
+}
+
 /// Applies the final `30 * tanh(logits / 30)` cap with an FP32 tanh and BF16 output.
 pub fn soft_cap_logits(logits: &Array) -> Result<Array> {
     let logits = logits.as_dtype(Dtype::Float32)?;
@@ -1350,6 +1460,78 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(output.shape(), [2, 2, 4]);
         assert_bf16_close(&output, &expected, 1);
+    }
+
+    #[test]
+    fn greedy_argmax_metal_matches_stock_bf16_and_detects_nan() {
+        use mlx_rs::ops::indexing::argmax;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / 16_777_216.0) * 8.0 - 4.0
+        };
+        for len in [1usize, 3, 31, 32, 33, 100, 2004 * 32, 128_256] {
+            let values: Vec<f32> = (0..len).map(|_| next()).collect();
+            let logits = bf16_array(&values, &[len as i32]);
+            let expected = argmax(&logits, None).unwrap().item_exact::<u32>();
+            let actual = greedy_argmax_uncapped_metal_impl(&logits)
+                .unwrap()
+                .item_exact::<u32>();
+            assert_eq!(actual, expected, "length {len}");
+        }
+        let valid_cases: &[&[f32]] = &[
+            &[1.0, 3.0, 3.0, 2.0],
+            &[3.0, 3.0, 3.0],
+            &[-0.0, 0.0, -0.0],
+            &[f32::NEG_INFINITY, -1000.0, -1000.0],
+            &[-1.0, f32::INFINITY, 30.0, f32::INFINITY],
+            &[f32::NEG_INFINITY, f32::INFINITY],
+        ];
+        for values in valid_cases {
+            let logits = bf16_array(values, &[values.len() as i32]);
+            let expected = argmax(&logits, None).unwrap().item_exact::<u32>();
+            let actual = greedy_argmax_uncapped_metal_impl(&logits)
+                .unwrap()
+                .item_exact::<u32>();
+            assert_eq!(actual, expected, "values {values:?}");
+        }
+        for values in [
+            vec![0.0_f32, f32::NAN, 1.0],
+            vec![f32::INFINITY, f32::NAN],
+            vec![f32::NAN],
+        ] {
+            let logits = bf16_array(&values, &[values.len() as i32]);
+            let actual = greedy_argmax_uncapped_metal_impl(&logits)
+                .unwrap()
+                .item_exact::<u32>();
+            assert_eq!(actual, u32::MAX, "values {values:?}");
+        }
+    }
+
+    #[test]
+    fn greedy_argmax_policy_defaults_on_with_explicit_fallbacks() {
+        assert!(greedy_argmax_policy(None));
+        for enabled in ["on", "1", "true", "metal", "force", "fused"] {
+            assert!(greedy_argmax_policy(Some(enabled)));
+        }
+        for disabled in ["off", "0", "false", "none", "stock", "legacy", "mlx"] {
+            assert!(!greedy_argmax_policy(Some(disabled)));
+        }
+    }
+
+    #[test]
+    fn greedy_argmax_eligibility_requires_nonempty_1d_bf16() {
+        let vector = bf16_array(&[1.0, 2.0], &[2]);
+        assert!(greedy_argmax_eligible(&vector));
+        let row = bf16_array(&[1.0, 2.0], &[1, 2]);
+        assert!(!greedy_argmax_eligible(&row));
+        let float = ops::zeros_dtype(&[2], Dtype::Float32).unwrap();
+        assert!(!greedy_argmax_eligible(&float));
+        let empty = ops::zeros_dtype(&[0], Dtype::Bfloat16).unwrap();
+        assert!(!greedy_argmax_eligible(&empty));
     }
 
     fn pack_q8(values: &[u8]) -> Vec<u32> {

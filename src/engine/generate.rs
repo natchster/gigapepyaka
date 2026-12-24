@@ -124,10 +124,10 @@ impl GigaChat4 {
             && max_tokens > 1;
         let mut pipelined_following = None;
         if pipeline {
-            transforms::async_eval([&candidate.valid, &candidate.token])?;
+            candidate.async_evaluate()?;
             let logits = self.forward_token_for_greedy(&candidate.token, &mut state)?;
             let following = greedy_candidate(&logits, true)?;
-            transforms::async_eval([&following.valid, &following.token])?;
+            following.async_evaluate()?;
             pipelined_following = Some(following);
         } else {
             candidate.evaluate()?;
@@ -150,7 +150,7 @@ impl GigaChat4 {
                     } else {
                         let logits = self.forward_token_for_greedy(&candidate.token, &mut state)?;
                         let following = greedy_candidate(&logits, true)?;
-                        transforms::async_eval([&following.valid, &following.token])?;
+                        following.async_evaluate()?;
                         Some(following)
                     };
                     let forward_elapsed = forward_start.elapsed();

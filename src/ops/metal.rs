@@ -169,15 +169,17 @@ const int thrM = int(lane / 4u);
 const int thrN = int(lane % 4u);
 const int out_row = int(block) * 32 + thrM * 4;
 const int bn = thrN * 4;
+const bfloat4 hidden_v = *(const device bfloat4*)(hidden + bn);
 float v_coeff[4];
 for (int tn = 0; tn < 4; ++tn) {
-    v_coeff[tn] = float(hidden[bn + tn]);
+    v_coeff[tn] = float(hidden_v[tn]);
 }
 float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 for (int tm = 0; tm < 4; ++tm) {
     const device bfloat* row = down_weight + (out_row + tm) * 16 + bn;
+    const bfloat4 wv = *(const device bfloat4*)row;
     for (int tn = 0; tn < 4; ++tn) {
-        result[tm] += float(row[tn]) * v_coeff[tn];
+        result[tm] += float(wv[tn]) * v_coeff[tn];
     }
 }
 for (int tm = 0; tm < 4; ++tm) {
@@ -185,20 +187,26 @@ for (int tm = 0; tm < 4; ++tm) {
     result[tm] += simd_shuffle_down(result[tm], 1);
 }
 if (thrN == 0) {
+    const bfloat4 norm_v = *(const device bfloat4*)(normalized + out_row);
+    bfloat4 res_v = bfloat4(bfloat(0.0f));
+    if (ADD_RESIDUAL) {
+        res_v = *(const device bfloat4*)(residual + out_row);
+    }
+    bfloat4 out_v;
     for (int tm = 0; tm < 4; ++tm) {
-        const int row = out_row + tm;
         const bfloat gate = bfloat(result[tm]);
         const float gf = float(gate);
         const float y = 1.0f / (1.0f + metal::exp(metal::abs(gf)));
         const float sf = (gf < 0.0f) ? y : 1.0f - y;
         const bfloat gate_bf = bfloat(sf);
-        const bfloat scaled = normalized[row] * bfloat(2.0f);
+        const bfloat scaled = norm_v[tm] * bfloat(2.0f);
         bfloat gated = scaled * gate_bf;
         if (ADD_RESIDUAL) {
-            gated = residual[row] + gated;
+            gated = res_v[tm] + gated;
         }
-        out[row] = gated;
+        out_v[tm] = gated;
     }
+    *(device bfloat4*)(out + out_row) = out_v;
 }
 "#;
 
@@ -210,6 +218,7 @@ const uint tid = thread_position_in_threadgroup.x;
 const uint lane = tid & 31u;
 const uint sg = tid >> 5;
 const int block = int(threadgroup_position_in_grid.x);
+constexpr int NUM_SG = THREADS / 32;
 threadgroup float local_sums[32];
 threadgroup float local_inv_mean[1];
 threadgroup bfloat norm_shared[K];
@@ -219,8 +228,9 @@ float thread_x[4];
 float acc = 0.0f;
 const uint base = tid * 4u;
 if (base + 4u <= uint(K)) {
+    const bfloat4 xv = *(const device bfloat4*)(x + base);
     for (int i = 0; i < 4; ++i) {
-        thread_x[i] = float(x[base + uint(i)]);
+        thread_x[i] = float(xv[i]);
         acc += thread_x[i] * thread_x[i];
     }
 } else {
@@ -231,16 +241,13 @@ if (base + 4u <= uint(K)) {
     }
 }
 acc = simd_sum(acc);
-if (sg == 0u) {
-    local_sums[lane] = 0.0f;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
 if (lane == 0u) {
     local_sums[int(sg)] = acc;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (sg == 0u) {
-    const float total = simd_sum(local_sums[lane]);
+    const float partial = lane < uint(NUM_SG) ? local_sums[lane] : 0.0f;
+    const float total = simd_sum(partial);
     if (lane == 0u) {
         local_inv_mean[0] = metal::precise::rsqrt(total / float(K) + 1e-6f);
     }
@@ -248,10 +255,10 @@ if (sg == 0u) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const float inv_mean = local_inv_mean[0];
 if (base + 4u <= uint(K)) {
+    const bfloat4 wv = *(const device bfloat4*)(norm_weight + base);
     for (int i = 0; i < 4; ++i) {
         const int k = int(base) + i;
-        const bfloat value =
-            norm_weight[k] * static_cast<bfloat>(thread_x[i] * inv_mean);
+        const bfloat value = wv[i] * static_cast<bfloat>(thread_x[i] * inv_mean);
         norm_shared[k] = value;
         if (block == 0) normalized[k] = value;
     }
@@ -275,9 +282,9 @@ if (tid < 256u) {
         for (int tn = 0; tn < 4; ++tn) {
             v_coeff[tn] = float(norm_shared[bn + tn]);
         }
-        const device bfloat* row = up_weight + block * K + bn;
+        const bfloat4 wv = *(const device bfloat4*)(up_weight + block * K + bn);
         for (int tn = 0; tn < 4; ++tn) {
-            result += float(row[tn]) * v_coeff[tn];
+            result += float(wv[tn]) * v_coeff[tn];
         }
         bn += 1024;
     }
@@ -288,10 +295,18 @@ if (tid < 256u) {
             v_coeff[tn] = k < K ? float(norm_shared[k]) : 0.0f;
         }
         const int row_base = block * K;
-        for (int tn = 0; tn < 4; ++tn) {
-            const int k = bn + tn;
-            const bfloat w = k < K ? up_weight[row_base + k] : bfloat(0.0f);
-            result += float(w) * v_coeff[tn];
+        if (bn + 4 <= K) {
+            const bfloat4 wv = *(const device bfloat4*)(up_weight + row_base + bn);
+            for (int tn = 0; tn < 4; ++tn) {
+                result += float(wv[tn]) * v_coeff[tn];
+            }
+        } else {
+            for (int tn = 0; tn < 4; ++tn) {
+                const int k = bn + tn;
+                const bfloat w =
+                    k < K ? up_weight[row_base + k] : bfloat(0.0f);
+                result += float(w) * v_coeff[tn];
+            }
         }
     }
     for (int s = 16; s >= 1; s >>= 1) {
@@ -465,5 +480,85 @@ if (grid_row < 64) {
         }
     result = simd_sum(result);
     if (lane == 0) y[out_row] = bfloat(result);
+}
+"#;
+
+pub(super) const GREEDY_ARGMAX_BLOCKS: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Exact BF16 greedy argmax partial reduction with fused NaN detection and
+// first-index tie-breaking matching MLX ArgMax<bf16>.
+constexpr int BLOCKS = 32;
+const uint tid = thread_position_in_threadgroup.x;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const int block = int(threadgroup_position_in_grid.x);
+const int total = int(logits_shape[0]);
+const int chunk = (((total + BLOCKS - 1) / BLOCKS) + 3) & ~3;
+const int start = block * chunk;
+int end = start + chunk;
+if (end > total) end = total;
+uint best_key = 0u;
+uint best_idx = 0xffffffffu;
+uint has_nan = 0u;
+for (int idx = start + int(tid); idx < end; idx += 256) {
+    const float value = float(logits[idx]);
+    const uint bits = as_type<uint>(value);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        has_nan = 1u;
+    } else {
+        const uint normalized = (bits & 0x7fffffffu) == 0u ? 0u : bits;
+        const uint key = (normalized & 0x80000000u) != 0u
+            ? ~normalized
+            : (normalized | 0x80000000u);
+        if (key > best_key || (key == best_key && uint(idx) < best_idx)) {
+            best_key = key;
+            best_idx = uint(idx);
+        }
+    }
+}
+const uint simd_key = simd_max(best_key);
+const uint simd_candidate = best_key == simd_key ? best_idx : 0xffffffffu;
+const uint simd_idx = simd_min(simd_candidate);
+const uint simd_nan = simd_any(has_nan != 0u) ? 1u : 0u;
+threadgroup uint group_keys[8];
+threadgroup uint group_indices[8];
+threadgroup uint group_nan[8];
+if (lane == 0u) {
+    group_keys[int(sg)] = simd_key;
+    group_indices[int(sg)] = simd_idx;
+    group_nan[int(sg)] = simd_nan;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid == 0u) {
+    uint win_key = group_keys[0];
+    uint win_idx = group_indices[0];
+    uint nan = group_nan[0];
+    for (int g = 1; g < 8; ++g) {
+        const uint key = group_keys[g];
+        const uint idx = group_indices[g];
+        if (key > win_key || (key == win_key && idx < win_idx)) {
+            win_key = key;
+            win_idx = idx;
+        }
+        nan |= group_nan[g];
+    }
+    keys[block] = win_key;
+    info[block] = (win_idx & 0x7fffffffu) | (nan != 0u ? 0x80000000u : 0u);
+}
+"#;
+
+pub(super) const GREEDY_ARGMAX_FINAL: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Exact final reduction over the 32 per-block greedy argmax partials.
+const uint lane = thread_index_in_simdgroup;
+const uint key = keys[lane];
+const uint info = infos[lane];
+const uint idx = info & 0x7fffffffu;
+const bool nan = simd_any((info & 0x80000000u) != 0u);
+const uint max_key = simd_max(key);
+const uint candidate = key == max_key ? idx : 0xffffffffu;
+const uint best_idx = simd_min(candidate);
+if (lane == 0u) {
+    token[0] = (nan || best_idx == 0xffffffffu) ? 0xffffffffu : best_idx;
 }
 "#;

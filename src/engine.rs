@@ -829,12 +829,12 @@ impl GigaChat4 {
         let anchor = Array::from_slice(&[anchor], &[1]);
         let logits = self.forward_token_for_greedy(&anchor, state)?;
         let mut following = greedy_candidate(&logits, true)?;
-        transforms::async_eval([&following.valid, &following.token])?;
+        following.async_evaluate()?;
         while output_ids.len() < max_tokens {
             let next_following = if output_ids.len() + 1 < max_tokens {
                 let logits = self.forward_token_for_greedy(&following.token, state)?;
                 let candidate = greedy_candidate(&logits, true)?;
-                transforms::async_eval([&candidate.valid, &candidate.token])?;
+                candidate.async_evaluate()?;
                 Some(candidate)
             } else {
                 None
@@ -865,12 +865,8 @@ impl GigaChat4 {
             greedy_candidate(&self.uncapped_output_logits(&anchor_hidden)?, true)?;
         let proposal_candidate =
             greedy_candidate(&self.uncapped_output_logits(&proposal_hidden)?, true)?;
-        transforms::async_eval([
-            &anchor_candidate.valid,
-            &anchor_candidate.token,
-            &proposal_candidate.valid,
-            &proposal_candidate.token,
-        ])?;
+        anchor_candidate.async_evaluate()?;
+        proposal_candidate.async_evaluate()?;
         Ok(PairedTarget {
             anchor_prediction: anchor_candidate.read()?,
             anchor_hidden,
@@ -1790,33 +1786,58 @@ fn seconds(duration: Duration) -> f64 {
 }
 
 struct GreedyCandidate {
-    valid: Array,
+    valid: Option<Array>,
     token: Array,
 }
 
 impl GreedyCandidate {
     fn evaluate(&self) -> Result<()> {
-        transforms::eval([&self.valid, &self.token])?;
+        if let Some(valid) = &self.valid {
+            transforms::eval([valid, &self.token])?;
+        } else {
+            transforms::eval([&self.token])?;
+        }
+        Ok(())
+    }
+
+    fn async_evaluate(&self) -> Result<()> {
+        if let Some(valid) = &self.valid {
+            transforms::async_eval([valid, &self.token])?;
+        } else {
+            transforms::async_eval([&self.token])?;
+        }
         Ok(())
     }
 
     fn read(&self) -> Result<u32> {
         self.evaluate()?;
-        if !self.valid.item_exact::<bool>() {
+        if let Some(valid) = &self.valid
+            && !valid.item_exact::<bool>()
+        {
             bail!("non-finite logits");
         }
-        Ok(self.token.item_exact::<u32>())
+        let token = self.token.item_exact::<u32>();
+        if self.valid.is_none() && token == u32::MAX {
+            bail!("non-finite logits");
+        }
+        Ok(token)
     }
 }
 
 fn greedy_candidate(logits: &Array, uncapped: bool) -> Result<GreedyCandidate> {
+    if uncapped && let Some(token) = crate::ops::greedy_argmax_uncapped_metal(logits)? {
+        return Ok(GreedyCandidate { valid: None, token });
+    }
     let valid = if uncapped {
         ops::all(logits.is_nan()?.logical_not()?, None)?
     } else {
         ops::all(logits.is_finite()?, None)?
     };
     let token = ops::indexing::argmax(logits, None)?;
-    Ok(GreedyCandidate { valid, token })
+    Ok(GreedyCandidate {
+        valid: Some(valid),
+        token,
+    })
 }
 
 #[cfg(test)]
