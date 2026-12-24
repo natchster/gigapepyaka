@@ -1347,6 +1347,40 @@ fn m1_rps_defaults_to_one_only_for_q6() {
 }
 
 #[test]
+fn q4_down_k768_static_matches_stock_bitwise() {
+    let down = grouped_affine_linear_with_seed(192, 2560, 768, 4, 2);
+    let values = (0..8 * 768)
+        .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
+        .collect::<Vec<_>>();
+    let hidden = bf16_array(&values, &[8, 1, 768]);
+    for ids_values in [
+        [0_u32, 1, 17, 63, 64, 127, 128, 191],
+        [7, 7, 191, 0, 191, 5, 5, 2],
+    ] {
+        let ids = Array::from_slice(&ids_values, &[8]);
+        let expected = down.gather_mlx(&hidden, &ids, None, false).unwrap();
+        let actual = down.gather_q4_down_k768(&hidden, &ids).unwrap();
+        assert_eq!(actual.shape(), &[8, 1, 2560]);
+        assert_eq!(
+            actual.to_vec_exact::<bf16>().unwrap(),
+            expected.to_vec_exact::<bf16>().unwrap(),
+            "ids={ids_values:?}"
+        );
+    }
+}
+
+#[test]
+fn q4_down_metal_policy_defaults_on_with_explicit_fallbacks() {
+    assert!(q4_down_metal_policy(None));
+    for enabled in ["on", "metal", "fused", "1", "true"] {
+        assert!(q4_down_metal_policy(Some(enabled)));
+    }
+    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
+        assert!(!q4_down_metal_policy(Some(disabled)));
+    }
+}
+
+#[test]
 fn m1_fused_gate_up_and_shared_slot_match_stock_at_gigachat_shape_bitwise() {
     let gate = grouped_q8_linear(192, 768, 2560);
     let up = grouped_q8_linear_with_seed(192, 768, 2560, 1);
