@@ -79,6 +79,16 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) fn assert_default_on_metal_policy(policy: fn(Option<&str>) -> bool) {
+        assert!(policy(None));
+        for enabled in ["on", "metal", "fused", "1", "true"] {
+            assert!(policy(Some(enabled)), "enabled={enabled}");
+        }
+        for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
+            assert!(!policy(Some(disabled)), "disabled={disabled}");
+        }
+    }
+
     pub(crate) const REAL_PROMPT: [u32; 19] = [
         1, 12319, 128000, 128001, 895, 128000, 37612, 342, 262, 80938, 3712, 16, 128001, 558,
         24039, 128000, 128014, 128015, 127825,

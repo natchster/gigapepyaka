@@ -4,7 +4,9 @@ use half::bf16;
 
 use super::*;
 use crate::ops::Linear;
-use crate::test_support::{assert_bf16_close, bf16_array, dense, round_bf16};
+use crate::test_support::{
+    assert_bf16_close, assert_default_on_metal_policy, bf16_array, dense, round_bf16,
+};
 
 fn pack_q8(values: &[u8]) -> Vec<u32> {
     values
@@ -323,16 +325,6 @@ fn assert_tiled_matches_mlx_configs(
             assert_eq!(actual.dtype(), Dtype::Bfloat16);
             assert_same_bf16(&actual, &baseline);
         }
-    }
-}
-
-fn assert_default_on_metal_policy(policy: fn(Option<&str>) -> bool) {
-    assert!(policy(None));
-    for enabled in ["on", "metal", "fused", "1", "true"] {
-        assert!(policy(Some(enabled)), "enabled={enabled}");
-    }
-    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
-        assert!(!policy(Some(disabled)), "disabled={disabled}");
     }
 }
 
