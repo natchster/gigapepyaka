@@ -753,6 +753,55 @@ if (lane == 0) {
 }
 "#;
 
+pub(super) const Q8_DOWN_K768: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Static fixed-shape Q8 affine down QMV replicating MLX qmv_fast arithmetic.
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 768;
+constexpr int N = 2560;
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int tile = int(threadgroup_position_in_grid.x);
+const int slot = int(threadgroup_position_in_grid.y);
+const int out_row = tile * (RPS * NSG) + int(simd) * RPS;
+const size_t expert = ids[slot];
+const device uint8_t* weight = (const device uint8_t*)w +
+    (expert * N + out_row) * K + int(lane) * 8;
+const device bfloat* scale_ptr = scales +
+    (expert * N + out_row) * (K / GS) + int(lane) / 8;
+const device bfloat* bias_ptr = biases +
+    (expert * N + out_row) * (K / GS) + int(lane) / 8;
+const device bfloat* xrow = x + size_t(slot) * K + int(lane) * 8;
+float result[RPS];
+for (int row = 0; row < RPS; ++row) result[row] = 0.0f;
+for (int block = 0; block < 3; ++block) {
+    const device bfloat* tx = xrow + block * 256;
+    float xv[8];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        sum += tx[i];
+        xv[i] = tx[i];
+    }
+    for (int row = 0; row < RPS; ++row) {
+        const device uint8_t* weights = weight + row * K + block * 256;
+        const float scale = float(scale_ptr[row * (K / GS) + block * 4]);
+        const float bias = float(bias_ptr[row * (K / GS) + block * 4]);
+        float accum = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            accum += xv[i] * weights[i];
+        }
+        result[row] += scale * accum + sum * bias;
+    }
+}
+for (int row = 0; row < RPS; ++row) result[row] = simd_sum(result[row]);
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        out[slot * N + out_row + row] = bfloat(result[row]);
+    }
+}
+"#;
+
 pub(super) const M2_GATE_UP_Q8: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).

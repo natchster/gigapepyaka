@@ -186,6 +186,13 @@ impl GroupedLinear {
         if self.bits != 8 {
             return self.gather_mlx(x, ids, lhs_indices, sorted);
         }
+        if !sorted
+            && lhs_indices.is_none()
+            && q8_down_metal_enabled()
+            && q8_down_metal_eligible(self, x, ids)
+        {
+            return self.gather_q8_down_k768(x, ids);
+        }
         if sorted
             && tiled_q8_enabled()
             && large_tiled_eligible(ids.shape()[0], self.weight.shape()[0])
@@ -256,6 +263,62 @@ impl GroupedLinear {
                 )?
             };
             Ok::<_, Exception>(outputs.into_iter().next().expect("q4 down output"))
+        })
+    }
+
+    fn gather_q8_down_k768(&self, x: &Array, ids: &Array) -> Result<Array> {
+        const RPS: i32 = 2;
+        const NSG: i32 = 2;
+        assert_eq!(self.bits, 8);
+        assert_eq!(x.shape(), [8, 1, 768]);
+        assert_eq!(x.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        let experts = self.weight.shape()[0];
+        assert_eq!(self.weight.shape(), [experts, 2560, 192]);
+        assert_eq!(self.weight.dtype(), Dtype::Uint32);
+        assert_eq!(self.scales.shape(), [experts, 2560, 12]);
+        assert_eq!(self.biases.shape(), [experts, 2560, 12]);
+        assert_eq!(self.scales.dtype(), Dtype::Bfloat16);
+        assert_eq!(self.biases.dtype(), Dtype::Bfloat16);
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_q8_down_k768",
+                    &["x", "w", "scales", "biases", "ids"],
+                    &["out"],
+                    metal::Q8_DOWN_K768,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let outputs = unsafe {
+                // SAFETY: each threadgroup writes disjoint output rows of one selected
+                // expert using the same 8-value lane mapping as stock fast QMV.
+                cached.as_ref().unwrap().apply(
+                    &[x, &self.weight, &self.scales, &self.biases, ids],
+                    &[MetalKernelOutput {
+                        shape: vec![8, 1, 2560],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    ((2560 / (RPS * NSG)) * 32 * NSG, 8, 1),
+                    (32 * NSG, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("RPS".into(), TemplateArg::Int(RPS)),
+                            ("NSG".into(), TemplateArg::Int(NSG)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok::<_, Exception>(outputs.into_iter().next().expect("q8 down output"))
         })
     }
 
@@ -1898,7 +1961,7 @@ fn m1_gate_up_rps(bits: u8) -> i32 {
     })
 }
 
-fn q4_metal_policy(value: Option<&str>) -> bool {
+fn default_on_metal_policy(value: Option<&str>) -> bool {
     !matches!(
         value,
         Some("off" | "0" | "false" | "stock" | "legacy" | "mlx")
@@ -1906,10 +1969,14 @@ fn q4_metal_policy(value: Option<&str>) -> bool {
 }
 
 fn q4_down_metal_policy(value: Option<&str>) -> bool {
-    q4_metal_policy(value)
+    default_on_metal_policy(value)
 }
 
-fn q4_affine_operand_eligible(
+fn q8_down_metal_policy(value: Option<&str>) -> bool {
+    default_on_metal_policy(value)
+}
+
+fn affine_operand_eligible(
     weight: &Array,
     scales: &Array,
     biases: &Array,
@@ -1937,11 +2004,32 @@ fn q4_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> boo
         && x.dtype() == Dtype::Bfloat16
         && ids.shape() == [8]
         && ids.dtype() == Dtype::Uint32
-        && q4_affine_operand_eligible(&linear.weight, &linear.scales, &linear.biases, 2560, 96, 12)
+        && affine_operand_eligible(&linear.weight, &linear.scales, &linear.biases, 2560, 96, 12)
+}
+
+fn q8_down_metal_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| q8_down_metal_policy(std::env::var("GIGA_MOE_Q8_DOWN").ok().as_deref()))
+}
+
+fn q8_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> bool {
+    linear.bits == 8
+        && x.shape() == [8, 1, 768]
+        && x.dtype() == Dtype::Bfloat16
+        && ids.shape() == [8]
+        && ids.dtype() == Dtype::Uint32
+        && affine_operand_eligible(
+            &linear.weight,
+            &linear.scales,
+            &linear.biases,
+            2560,
+            192,
+            12,
+        )
 }
 
 fn q4_gate_up_metal_policy(value: Option<&str>) -> bool {
-    q4_metal_policy(value)
+    default_on_metal_policy(value)
 }
 
 fn q4_gate_up_metal_enabled() -> bool {
@@ -1963,8 +2051,8 @@ fn q4_gate_up_metal_eligible(
         && x.dtype() == Dtype::Bfloat16
         && ids.shape() == [8]
         && ids.dtype() == Dtype::Uint32
-        && q4_affine_operand_eligible(&gate.weight, &gate.scales, &gate.biases, 768, 320, 40)
-        && q4_affine_operand_eligible(&up.weight, &up.scales, &up.biases, 768, 320, 40)
+        && affine_operand_eligible(&gate.weight, &gate.scales, &gate.biases, 768, 320, 40)
+        && affine_operand_eligible(&up.weight, &up.scales, &up.biases, 768, 320, 40)
         && up.weight.shape()[0] == gate.weight.shape()[0]
 }
 
