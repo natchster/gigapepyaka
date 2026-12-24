@@ -1148,7 +1148,7 @@ fn m1_q4_fast_gate_up_matches_stock_bitwise() {
 
 #[test]
 fn q4_gate_up_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert_default_on_metal_policy(q4_gate_up_metal_policy);
+    assert_default_on_metal_policy(default_on_metal_policy);
     let gate = grouped_affine_linear_with_seed(1, 768, 2560, 4, 0);
     let up = grouped_affine_linear_with_seed(1, 768, 2560, 4, 1);
     let x = bf16_array(&[0.0_f32; 2560], &[2560]);
@@ -1510,7 +1510,7 @@ fn q4_down_k768_static_matches_stock_bitwise() {
 
 #[test]
 fn q4_down_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert_default_on_metal_policy(q4_down_metal_policy);
+    assert_default_on_metal_policy(default_on_metal_policy);
     assert_grouped_down_eligibility(q4_down_metal_eligible, 4, 8);
 }
 
@@ -1539,7 +1539,7 @@ fn q8_down_k768_static_matches_stock_bitwise() {
 
 #[test]
 fn q8_down_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert_default_on_metal_policy(q8_down_metal_policy);
+    assert_default_on_metal_policy(default_on_metal_policy);
     assert_grouped_down_eligibility(q8_down_metal_eligible, 8, 4);
 }
 
@@ -1594,7 +1594,7 @@ fn shared_q8_down_combine_matches_stock_bitwise() {
 
 #[test]
 fn shared_q8_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert_default_on_metal_policy(q8_shared_metal_policy);
+    assert_default_on_metal_policy(default_on_metal_policy);
     let gate = q8_linear(3, 768, 2560);
     let up = q8_linear(4, 768, 2560);
     let down = q8_linear(5, 2560, 768);
@@ -1687,7 +1687,7 @@ fn shared_q4_down_combine_matches_stock_bitwise() {
 
 #[test]
 fn shared_q4_metal_policy_defaults_on_with_explicit_fallbacks() {
-    assert_default_on_metal_policy(q4_shared_metal_policy);
+    assert_default_on_metal_policy(default_on_metal_policy);
     let gate = q4_linear(3, 768, 2560);
     let up = q4_linear(4, 768, 2560);
     let down = q4_linear(5, 2560, 768);
@@ -2015,7 +2015,7 @@ fn m1_shared_fused_forward_matches_separate_paths_bitwise() {
 
 #[test]
 fn m1_shared_fused_policy_defaults_on_and_eligibility_checks_shapes() {
-    assert_default_on_metal_policy(m1_shared_fused_policy);
+    assert_default_on_metal_policy(default_on_metal_policy);
     let experts = grouped_routed_for_test(
         grouped_affine_linear_with_seed(2, 768, 2560, 4, 0),
         grouped_affine_linear_with_seed(2, 768, 2560, 4, 1),

@@ -24,7 +24,7 @@ use mlx_rs::{
     transforms,
 };
 
-use crate::ops::{Linear, Mlp, clipped_swiglu};
+use crate::ops::{Linear, Mlp, clipped_swiglu, with_cached_metal_kernel};
 
 pub const EXPERTS_PER_TOKEN: usize = 8;
 pub const ROUTED_SCALING_FACTOR: f32 = 2.5;
@@ -210,12 +210,9 @@ impl GroupedLinear {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn gather_static_m1_down(
         &self,
-        cached: &RefCell<Option<MetalKernel>>,
-        name: &str,
-        source: &str,
+        kernel: &MetalKernel,
         bits: u8,
         rps: i32,
         nsg: i32,
@@ -237,23 +234,10 @@ impl GroupedLinear {
         assert_eq!(self.biases.shape(), [experts, 2560, 12]);
         assert_eq!(self.scales.dtype(), Dtype::Bfloat16);
         assert_eq!(self.biases.dtype(), Dtype::Bfloat16);
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
-                name,
-                &["x", "w", "scales", "biases", "ids"],
-                &["out"],
-                source,
-                MetalKernelOptions {
-                    ensure_row_contiguous: true,
-                    ..Default::default()
-                },
-            )?);
-        }
         let outputs = unsafe {
             // SAFETY: each threadgroup writes disjoint output rows of one selected
             // expert using the static lane mapping replicated from stock QMV.
-            cached.as_ref().unwrap().apply(
+            kernel.apply(
                 &[x, &self.weight, &self.scales, &self.biases, ids],
                 &[MetalKernelOutput {
                     shape: vec![8, 1, 2560],
@@ -277,36 +261,44 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            self.gather_static_m1_down(
-                cached,
-                "giga_moe_q4_down_k768",
-                metal::Q4_DOWN_K768,
-                4,
-                4,
-                2,
-                x,
-                ids,
-            )
-        })
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
+                    "giga_moe_q4_down_k768",
+                    &["x", "w", "scales", "biases", "ids"],
+                    &["out"],
+                    metal::Q4_DOWN_K768,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )
+            },
+            |kernel| self.gather_static_m1_down(kernel, 4, 4, 2, x, ids),
+        )
     }
 
     fn gather_q8_down_k768(&self, x: &Array, ids: &Array) -> Result<Array> {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            self.gather_static_m1_down(
-                cached,
-                "giga_moe_q8_down_k768",
-                metal::Q8_DOWN_K768,
-                8,
-                2,
-                2,
-                x,
-                ids,
-            )
-        })
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
+                    "giga_moe_q8_down_k768",
+                    &["x", "w", "scales", "biases", "ids"],
+                    &["out"],
+                    metal::Q8_DOWN_K768,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )
+            },
+            |kernel| self.gather_static_m1_down(kernel, 8, 2, 2, x, ids),
+        )
     }
 
     fn m1_q4_down_shared_combine(
@@ -354,10 +346,10 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
                     "giga_moe_m1_q4_down_shared_combine",
                     &[
                         "hidden",
@@ -377,39 +369,41 @@ impl GroupedLinear {
                         ensure_row_contiguous: true,
                         ..Default::default()
                     },
-                )?);
-            }
-            let mut outputs = unsafe {
-                // SAFETY: each of the nine simdgroups computes one routed slot or the
-                // shared slot for RPS output rows; threadgroup results are published
-                // before lane 0 of simdgroup 0 performs the exact sequential combine.
-                cached.as_ref().unwrap().apply(
-                    &[
-                        hidden,
-                        shared_hidden,
-                        &self.weight,
-                        &self.scales,
-                        &self.biases,
-                        shared_w,
-                        shared_s,
-                        shared_b,
-                        ids,
-                        route_weights,
-                    ],
-                    &[MetalKernelOutput {
-                        shape: vec![2560],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    ((2560 / RPS) * 288, 1, 1),
-                    (288, 1, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
-                        ..Default::default()
-                    },
-                )?
-            };
-            Ok(outputs.remove(0))
-        })
+                )
+            },
+            |kernel| {
+                let mut outputs = unsafe {
+                    // SAFETY: each of the nine simdgroups computes one routed slot or the
+                    // shared slot for RPS output rows; threadgroup results are published
+                    // before lane 0 of simdgroup 0 performs the exact sequential combine.
+                    kernel.apply(
+                        &[
+                            hidden,
+                            shared_hidden,
+                            &self.weight,
+                            &self.scales,
+                            &self.biases,
+                            shared_w,
+                            shared_s,
+                            shared_b,
+                            ids,
+                            route_weights,
+                        ],
+                        &[MetalKernelOutput {
+                            shape: vec![2560],
+                            dtype: Dtype::Bfloat16,
+                        }],
+                        ((2560 / RPS) * 288, 1, 1),
+                        (288, 1, 1),
+                        fast::MetalKernelApplyOptions {
+                            template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                            ..Default::default()
+                        },
+                    )?
+                };
+                Ok(outputs.remove(0))
+            },
+        )
     }
 
     fn m1_q8_down_shared_combine(
@@ -457,10 +451,10 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
                     "giga_moe_m1_q8_down_shared_combine",
                     &[
                         "hidden",
@@ -480,39 +474,41 @@ impl GroupedLinear {
                         ensure_row_contiguous: true,
                         ..Default::default()
                     },
-                )?);
-            }
-            let mut outputs = unsafe {
-                // SAFETY: each of the nine simdgroups computes one routed slot or the
-                // shared slot for RPS output rows; threadgroup results are published
-                // before lane 0 of simdgroup 0 performs the exact sequential combine.
-                cached.as_ref().unwrap().apply(
-                    &[
-                        hidden,
-                        shared_hidden,
-                        &self.weight,
-                        &self.scales,
-                        &self.biases,
-                        shared_w,
-                        shared_s,
-                        shared_b,
-                        ids,
-                        route_weights,
-                    ],
-                    &[MetalKernelOutput {
-                        shape: vec![2560],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    ((2560 / RPS) * 288, 1, 1),
-                    (288, 1, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
-                        ..Default::default()
-                    },
-                )?
-            };
-            Ok(outputs.remove(0))
-        })
+                )
+            },
+            |kernel| {
+                let mut outputs = unsafe {
+                    // SAFETY: each of the nine simdgroups computes one routed slot or the
+                    // shared slot for RPS output rows; threadgroup results are published
+                    // before lane 0 of simdgroup 0 performs the exact sequential combine.
+                    kernel.apply(
+                        &[
+                            hidden,
+                            shared_hidden,
+                            &self.weight,
+                            &self.scales,
+                            &self.biases,
+                            shared_w,
+                            shared_s,
+                            shared_b,
+                            ids,
+                            route_weights,
+                        ],
+                        &[MetalKernelOutput {
+                            shape: vec![2560],
+                            dtype: Dtype::Bfloat16,
+                        }],
+                        ((2560 / RPS) * 288, 1, 1),
+                        (288, 1, 1),
+                        fast::MetalKernelApplyOptions {
+                            template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                            ..Default::default()
+                        },
+                    )?
+                };
+                Ok(outputs.remove(0))
+            },
+        )
     }
 
     fn gather_offset_down(&self, x: &Array, ids: &Array) -> Result<Array> {
@@ -834,11 +830,8 @@ impl GroupedLinear {
         Self::m1_fused_gate_up_with_rps(gate, up, x, ids, m1_gate_up_rps(gate.bits))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_m1_gate_up_cached(
-        cached: &RefCell<Option<MetalKernel>>,
-        name: &str,
-        source: &str,
+        kernel: &MetalKernel,
         gate: &Self,
         up: &Self,
         x: &Array,
@@ -846,25 +839,10 @@ impl GroupedLinear {
         rps: i32,
         template_args: Vec<(String, TemplateArg)>,
     ) -> Result<Array> {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
-                name,
-                &[
-                    "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
-                ],
-                &["hidden"],
-                source,
-                MetalKernelOptions {
-                    ensure_row_contiguous: true,
-                    ..Default::default()
-                },
-            )?);
-        }
         let mut outputs = unsafe {
             // SAFETY: every block covers gate/up rows for one slot and writes only its selected
             // expert rows.
-            cached.as_ref().unwrap().apply(
+            kernel.apply(
                 &[
                     x,
                     &gate.weight,
@@ -926,19 +904,24 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            Self::apply_m1_gate_up_cached(
-                cached,
-                "giga_moe_m1_gate_up_affine",
-                metal::M1_GATE_UP_AFFINE,
-                gate,
-                up,
-                x,
-                ids,
-                rps,
-                template_args,
-            )
-        })
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
+                    "giga_moe_m1_gate_up_affine",
+                    &[
+                        "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
+                    ],
+                    &["hidden"],
+                    metal::M1_GATE_UP_AFFINE,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )
+            },
+            |kernel| Self::apply_m1_gate_up_cached(kernel, gate, up, x, ids, rps, template_args),
+        )
     }
 
     fn m1_fused_gate_up_q4_fast(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
@@ -962,19 +945,24 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            Self::apply_m1_gate_up_cached(
-                cached,
-                "giga_moe_m1_gate_up_q4_fast",
-                metal::M1_GATE_UP_Q4_FAST,
-                gate,
-                up,
-                x,
-                ids,
-                RPS,
-                template_args,
-            )
-        })
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
+                    "giga_moe_m1_gate_up_q4_fast",
+                    &[
+                        "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
+                    ],
+                    &["hidden"],
+                    metal::M1_GATE_UP_Q4_FAST,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )
+            },
+            |kernel| Self::apply_m1_gate_up_cached(kernel, gate, up, x, ids, RPS, template_args),
+        )
     }
 
     fn m2_fused_gate_up_q8(gate: &Self, up: &Self, x: &Array, ids: &Array) -> Result<Array> {
@@ -988,10 +976,10 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
                     "giga_moe_m2_gate_up_q8",
                     &[
                         "x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up", "ids",
@@ -1002,35 +990,37 @@ impl GroupedLinear {
                         ensure_row_contiguous: true,
                         ..Default::default()
                     },
-                )?);
-            }
-            let mut outputs = unsafe {
-                // SAFETY: every active slot is written exactly once by its expert block.
-                cached.as_ref().unwrap().apply(
-                    &[
-                        x,
-                        &gate.weight,
-                        &gate.scales,
-                        &gate.biases,
-                        &up.weight,
-                        &up.scales,
-                        &up.biases,
-                        ids,
-                    ],
-                    &[MetalKernelOutput {
-                        shape: vec![2, 8, 768],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    (32, 16 * 768 / rps, 1),
-                    (32, 2, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
-                        ..Default::default()
-                    },
-                )?
-            };
-            Ok(outputs.remove(0))
-        })
+                )
+            },
+            |kernel| {
+                let mut outputs = unsafe {
+                    // SAFETY: every active slot is written exactly once by its expert block.
+                    kernel.apply(
+                        &[
+                            x,
+                            &gate.weight,
+                            &gate.scales,
+                            &gate.biases,
+                            &up.weight,
+                            &up.scales,
+                            &up.biases,
+                            ids,
+                        ],
+                        &[MetalKernelOutput {
+                            shape: vec![2, 8, 768],
+                            dtype: Dtype::Bfloat16,
+                        }],
+                        (32, 16 * 768 / rps, 1),
+                        (32, 2, 1),
+                        fast::MetalKernelApplyOptions {
+                            template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
+                            ..Default::default()
+                        },
+                    )?
+                };
+                Ok(outputs.remove(0))
+            },
+        )
     }
 
     fn m2_down_q8(&self, x: &Array, ids: &Array) -> Result<Array> {
@@ -1043,10 +1033,10 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
                     "giga_moe_m2_down_q8",
                     &["x", "w", "scales", "biases", "ids"],
                     &["out"],
@@ -1055,26 +1045,28 @@ impl GroupedLinear {
                         ensure_row_contiguous: true,
                         ..Default::default()
                     },
-                )?);
-            }
-            let mut outputs = unsafe {
-                // SAFETY: duplicate experts share one block and every active output row is written once.
-                cached.as_ref().unwrap().apply(
-                    &[x, &self.weight, &self.scales, &self.biases, ids],
-                    &[MetalKernelOutput {
-                        shape: vec![2, 8, 2560],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    (32, 16 * 2560 / rps, 1),
-                    (32, 2, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
-                        ..Default::default()
-                    },
-                )?
-            };
-            Ok(outputs.remove(0))
-        })
+                )
+            },
+            |kernel| {
+                let mut outputs = unsafe {
+                    // SAFETY: duplicate experts share one block and every active output row is written once.
+                    kernel.apply(
+                        &[x, &self.weight, &self.scales, &self.biases, ids],
+                        &[MetalKernelOutput {
+                            shape: vec![2, 8, 2560],
+                            dtype: Dtype::Bfloat16,
+                        }],
+                        (32, 16 * 2560 / rps, 1),
+                        (32, 2, 1),
+                        fast::MetalKernelApplyOptions {
+                            template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
+                            ..Default::default()
+                        },
+                    )?
+                };
+                Ok(outputs.remove(0))
+            },
+        )
     }
 
     fn m1_fused_gate_up_with_shared(
@@ -1118,10 +1110,10 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
                     "giga_moe_m1_gate_up_with_shared_q8",
                     &[
                         "x",
@@ -1145,46 +1137,48 @@ impl GroupedLinear {
                         ensure_row_contiguous: true,
                         ..Default::default()
                     },
-                )?);
-            }
-            let mut outputs = unsafe {
-                // SAFETY: routed slots and the separate shared output have disjoint write ranges.
-                cached.as_ref().unwrap().apply(
-                    &[
-                        x,
-                        &gate.weight,
-                        &gate.scales,
-                        &gate.biases,
-                        &up.weight,
-                        &up.scales,
-                        &up.biases,
-                        ids,
-                        shared_w_gate,
-                        shared_s_gate,
-                        shared_b_gate,
-                        shared_w_up,
-                        shared_s_up,
-                        shared_b_up,
-                    ],
-                    &[
-                        MetalKernelOutput {
-                            shape: vec![8, 768],
-                            dtype: Dtype::Bfloat16,
-                        },
-                        MetalKernelOutput {
-                            shape: vec![768],
-                            dtype: Dtype::Bfloat16,
-                        },
-                    ],
-                    (32, 3456, 1),
-                    (32, 2, 1),
-                    Default::default(),
-                )?
-            };
-            let shared = outputs.remove(1);
-            let routed = outputs.remove(0);
-            Ok((routed, shared))
-        })
+                )
+            },
+            |kernel| {
+                let mut outputs = unsafe {
+                    // SAFETY: routed slots and the separate shared output have disjoint write ranges.
+                    kernel.apply(
+                        &[
+                            x,
+                            &gate.weight,
+                            &gate.scales,
+                            &gate.biases,
+                            &up.weight,
+                            &up.scales,
+                            &up.biases,
+                            ids,
+                            shared_w_gate,
+                            shared_s_gate,
+                            shared_b_gate,
+                            shared_w_up,
+                            shared_s_up,
+                            shared_b_up,
+                        ],
+                        &[
+                            MetalKernelOutput {
+                                shape: vec![8, 768],
+                                dtype: Dtype::Bfloat16,
+                            },
+                            MetalKernelOutput {
+                                shape: vec![768],
+                                dtype: Dtype::Bfloat16,
+                            },
+                        ],
+                        (32, 3456, 1),
+                        (32, 2, 1),
+                        Default::default(),
+                    )?
+                };
+                let shared = outputs.remove(1);
+                let routed = outputs.remove(0);
+                Ok((routed, shared))
+            },
+        )
     }
 
     fn m1_fused_gate_up_with_shared_q4(
@@ -1245,10 +1239,10 @@ impl GroupedLinear {
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
-        KERNEL.with(|cached| {
-            let mut cached = cached.borrow_mut();
-            if cached.is_none() {
-                *cached = Some(MetalKernel::new(
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
                     "giga_moe_m1_gate_up_q4_with_shared",
                     &[
                         "x",
@@ -1272,49 +1266,51 @@ impl GroupedLinear {
                         ensure_row_contiguous: true,
                         ..Default::default()
                     },
-                )?);
-            }
-            let mut outputs = unsafe {
-                // SAFETY: routed slots and the separate shared output have disjoint write ranges.
-                cached.as_ref().unwrap().apply(
-                    &[
-                        x,
-                        &gate.weight,
-                        &gate.scales,
-                        &gate.biases,
-                        &up.weight,
-                        &up.scales,
-                        &up.biases,
-                        ids,
-                        shared_w_gate,
-                        shared_s_gate,
-                        shared_b_gate,
-                        shared_w_up,
-                        shared_s_up,
-                        shared_b_up,
-                    ],
-                    &[
-                        MetalKernelOutput {
-                            shape: vec![8, 768],
-                            dtype: Dtype::Bfloat16,
+                )
+            },
+            |kernel| {
+                let mut outputs = unsafe {
+                    // SAFETY: routed slots and the separate shared output have disjoint write ranges.
+                    kernel.apply(
+                        &[
+                            x,
+                            &gate.weight,
+                            &gate.scales,
+                            &gate.biases,
+                            &up.weight,
+                            &up.scales,
+                            &up.biases,
+                            ids,
+                            shared_w_gate,
+                            shared_s_gate,
+                            shared_b_gate,
+                            shared_w_up,
+                            shared_s_up,
+                            shared_b_up,
+                        ],
+                        &[
+                            MetalKernelOutput {
+                                shape: vec![8, 768],
+                                dtype: Dtype::Bfloat16,
+                            },
+                            MetalKernelOutput {
+                                shape: vec![768],
+                                dtype: Dtype::Bfloat16,
+                            },
+                        ],
+                        (32, 9 * 768 / RPS, 1),
+                        (32, 2, 1),
+                        fast::MetalKernelApplyOptions {
+                            template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                            ..Default::default()
                         },
-                        MetalKernelOutput {
-                            shape: vec![768],
-                            dtype: Dtype::Bfloat16,
-                        },
-                    ],
-                    (32, 9 * 768 / RPS, 1),
-                    (32, 2, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
-                        ..Default::default()
-                    },
-                )?
-            };
-            let shared = outputs.remove(1);
-            let routed = outputs.remove(0);
-            Ok((routed, shared))
-        })
+                    )?
+                };
+                let shared = outputs.remove(1);
+                let routed = outputs.remove(0);
+                Ok((routed, shared))
+            },
+        )
     }
 
     fn gather_tiled(&self, x: &Array, ids: &Array, lhs_indices: Option<&Array>) -> Result<Array> {
@@ -1329,9 +1325,7 @@ impl GroupedLinear {
         ids: &Array,
         lhs_indices: Option<&Array>,
     ) -> Result<Option<(Array, Array)>> {
-        static PAIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let pair =
-            *PAIR.get_or_init(|| std::env::var("GIGA_MOE_Q8_PAIR").as_deref() != Ok("separate"));
+        let pair = crate::cached_env!(bool, "GIGA_MOE_Q8_PAIR", |value| value != Some("separate"));
         let rows = ids.shape()[0];
         let experts = self.weight.shape()[0];
         if !pair || !tiled_q8_enabled() || rows < experts * 8 || rows >= experts * 32 {
@@ -1599,13 +1593,11 @@ fn stock_offset_down_enabled(rows: i32, warm_prefill: bool) -> bool {
 }
 
 fn q4_offset_all_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q4_OFFSETS").as_deref() == Ok("all"))
+    crate::cached_env!(bool, "GIGA_MOE_Q4_OFFSETS", |value| value == Some("all"))
 }
 
 fn q6_offset_all_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q6_OFFSETS").as_deref() == Ok("all"))
+    crate::cached_env!(bool, "GIGA_MOE_Q6_OFFSETS", |value| value == Some("all"))
 }
 
 fn q6_offset_all_for_shape(tokens: i32, warm_prefill: bool) -> bool {
@@ -1613,18 +1605,14 @@ fn q6_offset_all_for_shape(tokens: i32, warm_prefill: bool) -> bool {
 }
 
 fn q6_offset_pair_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !matches!(
-            std::env::var("GIGA_MOE_Q6_PAIR").as_deref(),
-            Ok("off" | "separate")
-        )
-    })
+    crate::cached_env!(bool, "GIGA_MOE_Q6_PAIR", |value| !matches!(
+        value,
+        Some("off" | "separate")
+    ))
 }
 
 fn offset_all_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_Q8_OFFSETS").as_deref() == Ok("all"))
+    crate::cached_env!(bool, "GIGA_MOE_Q8_OFFSETS", |value| value == Some("all"))
 }
 
 fn stock_offset_all_enabled(tokens: i32, warm_prefill: bool) -> bool {
@@ -1676,8 +1664,7 @@ fn shared_expert_offsets(shared: &mut Option<Array>, ids: &Array, experts: i32) 
 }
 
 fn tiled_q8_enabled() -> bool {
-    static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TILED.get_or_init(|| std::env::var("GIGA_MOE_Q8").as_deref() != Ok("mlx"))
+    crate::cached_env!(bool, "GIGA_MOE_Q8", |value| value != Some("mlx"))
 }
 
 fn tiled_tile_rows(rows: i32, experts: i32) -> i32 {
@@ -1829,9 +1816,8 @@ impl GroupedExperts {
         ids: &Array,
         warm_prefill: bool,
     ) -> Result<(Array, Option<Array>)> {
-        static SORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let sorted =
-            *SORTED.get_or_init(|| std::env::var("GIGA_MOE_PREFILL").as_deref() != Ok("unsorted"));
+            crate::cached_env!(bool, "GIGA_MOE_PREFILL", |value| value != Some("unsorted"));
         let q6_cold_rhs = self.gate_proj.bits == 6 && x.shape()[0] == 2048 && !warm_prefill;
         self.forward_gather_chunk_ordered(
             x,
@@ -2341,8 +2327,7 @@ fn m2_mode() -> M2Mode {
 }
 
 fn fused_m1_gate_up_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_GATE_UP").as_deref() != Ok("off"))
+    crate::cached_env!(bool, "GIGA_MOE_GATE_UP", |value| value != Some("off"))
 }
 
 fn default_m1_gate_up_rps(bits: u8) -> i32 {
@@ -2367,14 +2352,6 @@ fn default_on_metal_policy(value: Option<&str>) -> bool {
     )
 }
 
-fn q4_down_metal_policy(value: Option<&str>) -> bool {
-    default_on_metal_policy(value)
-}
-
-fn q8_down_metal_policy(value: Option<&str>) -> bool {
-    default_on_metal_policy(value)
-}
-
 fn affine_operand_eligible(
     weight: &Array,
     scales: &Array,
@@ -2393,8 +2370,7 @@ fn affine_operand_eligible(
 }
 
 fn q4_down_metal_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| q4_down_metal_policy(std::env::var("GIGA_MOE_Q4_DOWN").ok().as_deref()))
+    crate::cached_env!(bool, "GIGA_MOE_Q4_DOWN", default_on_metal_policy)
 }
 
 fn q4_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> bool {
@@ -2407,8 +2383,7 @@ fn q4_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> boo
 }
 
 fn q8_down_metal_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| q8_down_metal_policy(std::env::var("GIGA_MOE_Q8_DOWN").ok().as_deref()))
+    crate::cached_env!(bool, "GIGA_MOE_Q8_DOWN", default_on_metal_policy)
 }
 
 fn q8_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> bool {
@@ -2427,15 +2402,8 @@ fn q8_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> boo
         )
 }
 
-fn q4_gate_up_metal_policy(value: Option<&str>) -> bool {
-    default_on_metal_policy(value)
-}
-
 fn q4_gate_up_metal_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        q4_gate_up_metal_policy(std::env::var("GIGA_MOE_Q4_GATE_UP").ok().as_deref())
-    })
+    crate::cached_env!(bool, "GIGA_MOE_Q4_GATE_UP", default_on_metal_policy)
 }
 
 fn q4_gate_up_metal_eligible(
@@ -2455,14 +2423,8 @@ fn q4_gate_up_metal_eligible(
         && up.weight.shape()[0] == gate.weight.shape()[0]
 }
 
-fn q8_shared_metal_policy(value: Option<&str>) -> bool {
-    default_on_metal_policy(value)
-}
-
 fn q8_shared_metal_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| q8_shared_metal_policy(std::env::var("GIGA_MOE_SHARED_Q8").ok().as_deref()))
+    crate::cached_env!(bool, "GIGA_MOE_SHARED_Q8", default_on_metal_policy)
 }
 
 fn shared_affine_linear_eligible(linear: &Linear, bits: u8, rows: i32, inputs: i32) -> bool {
@@ -2559,10 +2521,10 @@ fn shared_q8_gate_up_with_rps(gate: &Linear, up: &Linear, x: &Array, rps: i32) -
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_shared_q8_gate_up",
                 &["x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up"],
                 &["hidden"],
@@ -2571,27 +2533,29 @@ fn shared_q8_gate_up_with_rps(gate: &Linear, up: &Linear, x: &Array, rps: i32) -
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut outputs = unsafe {
-            // SAFETY: every threadgroup covers disjoint output rows and gate/up rows,
-            // and each lane reads only its 2560-element input window and weight rows.
-            cached.as_ref().unwrap().apply(
-                &[x, gate_w, gate_s, gate_b, up_w, up_s, up_b],
-                &[MetalKernelOutput {
-                    shape: vec![768],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (32, (768 / (2 * rps)) * 2, 1),
-                (32, 2, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: every threadgroup covers disjoint output rows and gate/up rows,
+                // and each lane reads only its 2560-element input window and weight rows.
+                kernel.apply(
+                    &[x, gate_w, gate_s, gate_b, up_w, up_s, up_b],
+                    &[MetalKernelOutput {
+                        shape: vec![768],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32, (768 / (2 * rps)) * 2, 1),
+                    (32, 2, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 fn shared_q8_down_combine(
@@ -2629,10 +2593,10 @@ fn shared_q8_down_combine(
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_shared_q8_down_combine",
                 &[
                     "hidden",
@@ -2648,41 +2612,37 @@ fn shared_q8_down_combine(
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut outputs = unsafe {
-            // SAFETY: every threadgroup writes disjoint output rows; each lane
-            // reads its fixed hidden window and weight row, and lane 0 reads the
-            // eight routed values and route weights for those rows.
-            cached.as_ref().unwrap().apply(
-                &[hidden, weight, scales, biases, experts, weights],
-                &[MetalKernelOutput {
-                    shape: vec![2560],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (GROUPS * 64, 1, 1),
-                (64, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("RPS".into(), TemplateArg::Int(RPS)),
-                        ("NSG".into(), TemplateArg::Int(NSG)),
-                    ],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(outputs.remove(0))
-    })
-}
-
-fn q4_shared_metal_policy(value: Option<&str>) -> bool {
-    default_on_metal_policy(value)
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: every threadgroup writes disjoint output rows; each lane
+                // reads its fixed hidden window and weight row, and lane 0 reads the
+                // eight routed values and route weights for those rows.
+                kernel.apply(
+                    &[hidden, weight, scales, biases, experts, weights],
+                    &[MetalKernelOutput {
+                        shape: vec![2560],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (GROUPS * 64, 1, 1),
+                    (64, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("RPS".into(), TemplateArg::Int(RPS)),
+                            ("NSG".into(), TemplateArg::Int(NSG)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 fn q4_shared_metal_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| q4_shared_metal_policy(std::env::var("GIGA_MOE_SHARED_Q4").ok().as_deref()))
+    crate::cached_env!(bool, "GIGA_MOE_SHARED_Q4", default_on_metal_policy)
 }
 
 fn q4_shared_gate_up_eligible(gate: &Linear, up: &Linear, x: &Array) -> bool {
@@ -2751,10 +2711,10 @@ fn shared_q4_gate_up_with_rps(gate: &Linear, up: &Linear, x: &Array, rps: i32) -
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_shared_q4_gate_up",
                 &["x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up"],
                 &["hidden"],
@@ -2763,27 +2723,29 @@ fn shared_q4_gate_up_with_rps(gate: &Linear, up: &Linear, x: &Array, rps: i32) -
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut outputs = unsafe {
-            // SAFETY: every threadgroup covers disjoint output rows and gate/up rows,
-            // and each lane reads only its 2560-element input window and weight rows.
-            cached.as_ref().unwrap().apply(
-                &[x, gate_w, gate_s, gate_b, up_w, up_s, up_b],
-                &[MetalKernelOutput {
-                    shape: vec![768],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (32, (768 / (2 * rps)) * 2, 1),
-                (32, 2, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: every threadgroup covers disjoint output rows and gate/up rows,
+                // and each lane reads only its 2560-element input window and weight rows.
+                kernel.apply(
+                    &[x, gate_w, gate_s, gate_b, up_w, up_s, up_b],
+                    &[MetalKernelOutput {
+                        shape: vec![768],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32, (768 / (2 * rps)) * 2, 1),
+                    (32, 2, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 fn shared_q4_down_combine(
@@ -2832,10 +2794,10 @@ fn shared_q4_down_combine_with_geometry(
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_shared_q4_down_combine",
                 &[
                     "hidden",
@@ -2851,42 +2813,37 @@ fn shared_q4_down_combine_with_geometry(
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut outputs = unsafe {
-            // SAFETY: every threadgroup writes disjoint output rows; each lane
-            // reads its fixed hidden window and weight row, and lane 0 reads the
-            // eight routed values and route weights for those rows.
-            cached.as_ref().unwrap().apply(
-                &[hidden, weight, scales, biases, experts, weights],
-                &[MetalKernelOutput {
-                    shape: vec![2560],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (groups * 32 * nsg, 1, 1),
-                (32 * nsg, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("RPS".into(), TemplateArg::Int(rps)),
-                        ("NSG".into(), TemplateArg::Int(nsg)),
-                    ],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(outputs.remove(0))
-    })
-}
-
-fn m1_shared_fused_policy(value: Option<&str>) -> bool {
-    default_on_metal_policy(value)
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: every threadgroup writes disjoint output rows; each lane
+                // reads its fixed hidden window and weight row, and lane 0 reads the
+                // eight routed values and route weights for those rows.
+                kernel.apply(
+                    &[hidden, weight, scales, biases, experts, weights],
+                    &[MetalKernelOutput {
+                        shape: vec![2560],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (groups * 32 * nsg, 1, 1),
+                    (32 * nsg, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("RPS".into(), TemplateArg::Int(rps)),
+                            ("NSG".into(), TemplateArg::Int(nsg)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 fn m1_shared_fused_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        m1_shared_fused_policy(std::env::var("GIGA_MOE_SHARED_FUSED").ok().as_deref())
-    })
+    crate::cached_env!(bool, "GIGA_MOE_SHARED_FUSED", default_on_metal_policy)
 }
 
 fn m1_shared_fused_policy_enabled_for(bits: u8) -> bool {
@@ -2958,13 +2915,11 @@ fn m1_shared_fused_eligible(
 }
 
 fn shared_m1_slot_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_SHARED_SLOT").as_deref() == Ok("on"))
+    crate::cached_env!(bool, "GIGA_MOE_SHARED_SLOT", |value| value == Some("on"))
 }
 
 fn router_moe_decode_enabled() -> bool {
-    static ROUTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ROUTER.get_or_init(|| std::env::var("GIGA_MOE_DECODE").as_deref() != Ok("eager"))
+    crate::cached_env!(bool, "GIGA_MOE_DECODE", |value| value != Some("eager"))
 }
 
 fn moe_combine_policy(value: Option<&str>) -> bool {
@@ -2975,8 +2930,7 @@ fn moe_combine_policy(value: Option<&str>) -> bool {
 }
 
 fn moe_combine_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| moe_combine_policy(std::env::var("GIGA_MOE_COMBINE").ok().as_deref()))
+    crate::cached_env!(bool, "GIGA_MOE_COMBINE", moe_combine_policy)
 }
 
 fn combine_routed_weights_eligible(experts: &Array, weights: &Array) -> bool {
@@ -3006,9 +2960,10 @@ fn combine_routed_shared_metal(experts: &Array, weights: &Array, shared: &Array)
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_routed_shared_combine",
                 &["experts", "weights", "shared"],
                 &["out"],
@@ -3017,25 +2972,26 @@ fn combine_routed_shared_metal(experts: &Array, weights: &Array, shared: &Array)
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let borrowed = slot.borrow();
-        let mut outputs = unsafe {
-            // SAFETY: 2560 threads read one column across all eight expert rows,
-            // one weight per row, and one shared value, then write one BF16 output.
-            borrowed.as_ref().unwrap().apply(
-                &[experts, weights, shared],
-                &[MetalKernelOutput {
-                    shape: vec![2560],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (2560, 1, 1),
-                (128, 1, 1),
-                Default::default(),
-            )?
-        };
-        Ok::<_, Exception>(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: 2560 threads read one column across all eight expert rows,
+                // one weight per row, and one shared value, then write one BF16 output.
+                kernel.apply(
+                    &[experts, weights, shared],
+                    &[MetalKernelOutput {
+                        shape: vec![2560],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (2560, 1, 1),
+                    (128, 1, 1),
+                    Default::default(),
+                )?
+            };
+            Ok::<_, Exception>(outputs.remove(0))
+        },
+    )
 }
 
 /// Eight selected routed experts plus GigaChat4's always-active shared expert.

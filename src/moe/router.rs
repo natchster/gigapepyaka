@@ -9,6 +9,8 @@ use mlx_rs::{
     transforms,
 };
 
+use crate::ops::with_cached_metal_kernel;
+
 use super::{EXPERTS_PER_TOKEN, OFFICIAL_ROUTER_EPSILON, ROUTED_SCALING_FACTOR, metal};
 
 /// Selects between the legacy unguarded normalization and the official `1e-20` guard.
@@ -79,8 +81,8 @@ impl Router {
     }
 
     fn repeat_cast() -> bool {
-        static REPEAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *REPEAT.get_or_init(|| std::env::var("GIGA_MOE_ROUTER_CAST").as_deref() == Ok("repeat"))
+        crate::cached_env!(bool, "GIGA_MOE_ROUTER_CAST", |value| value
+            == Some("repeat"))
     }
 
     fn fp32_weight(&self, decode_cache: bool) -> Result<Array> {
@@ -254,8 +256,7 @@ fn compiled_router_forward(args: &[Array], epsilon: RouterEpsilon) -> Result<Rou
 }
 
 pub(super) fn compiled_prefill_router_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_ROUTER").as_deref() == Ok("compiled"))
+    crate::cached_env!(bool, "GIGA_MOE_ROUTER", |value| value == Some("compiled"))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -290,9 +291,8 @@ pub(super) fn route_stats(ids: &[u32], expert_count: usize) -> RouteStats {
 }
 
 fn record_route_stats(ids: &Array) -> Result<()> {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if !*ENABLED.get_or_init(|| std::env::var("GIGA_MOE_ROUTE_STATS").as_deref() == Ok("on")) {
+    if !crate::cached_env!(bool, "GIGA_MOE_ROUTE_STATS", |value| value == Some("on")) {
         return Ok(());
     }
     let ids = ids
@@ -342,10 +342,10 @@ pub(super) fn router_gemv(vector: &Array, weight: &Array) -> Result<Array> {
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_router_gemv",
                 &["vector", "weight"],
                 &["logits"],
@@ -354,25 +354,27 @@ pub(super) fn router_gemv(vector: &Array, weight: &Array) -> Result<Array> {
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut outputs = unsafe {
-            // SAFETY: 192 32-thread threadgroups each write one distinct output row;
-            // every read stays inside the 2560-element vector and the
-            // [192, 2560] weight matrix.
-            cached.as_ref().unwrap().apply(
-                &[vector, weight],
-                &[MetalKernelOutput {
-                    shape: vec![192],
-                    dtype: Dtype::Float32,
-                }],
-                (192 * 32, 1, 1),
-                (32, 1, 1),
-                Default::default(),
-            )?
-        };
-        Ok(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: 192 32-thread threadgroups each write one distinct output row;
+                // every read stays inside the 2560-element vector and the
+                // [192, 2560] weight matrix.
+                kernel.apply(
+                    &[vector, weight],
+                    &[MetalKernelOutput {
+                        shape: vec![192],
+                        dtype: Dtype::Float32,
+                    }],
+                    (192 * 32, 1, 1),
+                    (32, 1, 1),
+                    Default::default(),
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }
 
 pub(super) fn prewarm_fused_router_gemv(weight: &Array) {
@@ -492,10 +494,10 @@ pub(super) fn fused_route_weights(
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_m1_route_weights",
                 &["scores", "ids"],
                 &["weights"],
@@ -504,28 +506,30 @@ pub(super) fn fused_route_weights(
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut outputs = unsafe {
-            // SAFETY: the existing argpartition supplies eight in-bounds expert IDs; only lanes 0–7
-            // write weights, and lanes 0–1 reproduce MLX's four-value partials before its SIMD sum.
-            cached.as_ref().unwrap().apply(
-                &[scores, ids],
-                &[MetalKernelOutput {
-                    shape: vec![EXPERTS_PER_TOKEN as i32],
-                    dtype: Dtype::Float32,
-                }],
-                (32, 1, 1),
-                (32, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![(
-                        "OFFICIAL".into(),
-                        TemplateArg::Bool(epsilon == RouterEpsilon::Official),
-                    )],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(outputs.remove(0))
-    })
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: the existing argpartition supplies eight in-bounds expert IDs; only lanes 0–7
+                // write weights, and lanes 0–1 reproduce MLX's four-value partials before its SIMD sum.
+                kernel.apply(
+                    &[scores, ids],
+                    &[MetalKernelOutput {
+                        shape: vec![EXPERTS_PER_TOKEN as i32],
+                        dtype: Dtype::Float32,
+                    }],
+                    (32, 1, 1),
+                    (32, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![(
+                            "OFFICIAL".into(),
+                            TemplateArg::Bool(epsilon == RouterEpsilon::Official),
+                        )],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
+    )
 }

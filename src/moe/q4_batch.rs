@@ -6,6 +6,8 @@ use mlx_rs::{
     fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
 };
 
+use crate::ops::with_cached_metal_kernel;
+
 use super::{GroupedLinear, expert_offsets, metal};
 
 fn offsets_and_validate(
@@ -67,10 +69,10 @@ pub(super) fn gate_up(
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_q4_batch_gate_up",
                 &[
                     "x",
@@ -89,42 +91,44 @@ pub(super) fn gate_up(
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut output = unsafe {
-            // SAFETY: offset-scheduled tiles cover every sorted row exactly once. Invalid rows use
-            // the last valid slot only for compute and are masked before writing; all affine reads
-            // are bounded by the validated expert-major shapes.
-            cached.as_ref().unwrap().apply(
-                &[
-                    x,
-                    &gate.weight,
-                    &gate.scales,
-                    &gate.biases,
-                    &up.weight,
-                    &up.scales,
-                    &up.biases,
-                    &offsets,
-                ],
-                &[MetalKernelOutput {
-                    shape: vec![rows, 1, outputs],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (256 * (outputs / 8), tiles(rows, experts), 1),
-                (256, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("K".into(), TemplateArg::Int(inputs)),
-                        ("N".into(), TemplateArg::Int(outputs)),
-                        ("M".into(), TemplateArg::Int(rows)),
-                        ("E".into(), TemplateArg::Int(experts)),
+            )
+        },
+        |kernel| {
+            let mut output = unsafe {
+                // SAFETY: offset-scheduled tiles cover every sorted row exactly once. Invalid rows use
+                // the last valid slot only for compute and are masked before writing; all affine reads
+                // are bounded by the validated expert-major shapes.
+                kernel.apply(
+                    &[
+                        x,
+                        &gate.weight,
+                        &gate.scales,
+                        &gate.biases,
+                        &up.weight,
+                        &up.scales,
+                        &up.biases,
+                        &offsets,
                     ],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(output.remove(0))
-    })
+                    &[MetalKernelOutput {
+                        shape: vec![rows, 1, outputs],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (256 * (outputs / 8), tiles(rows, experts), 1),
+                    (256, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("K".into(), TemplateArg::Int(inputs)),
+                            ("N".into(), TemplateArg::Int(outputs)),
+                            ("M".into(), TemplateArg::Int(rows)),
+                            ("E".into(), TemplateArg::Int(experts)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(output.remove(0))
+        },
+    )
 }
 
 pub(super) fn down(projection: &GroupedLinear, hidden: &Array, ids: &Array) -> Result<Array> {
@@ -136,10 +140,10 @@ pub(super) fn down(projection: &GroupedLinear, hidden: &Array, ids: &Array) -> R
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }
-    KERNEL.with(|cached| {
-        let mut cached = cached.borrow_mut();
-        if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
                 "giga_moe_q4_batch_down",
                 &["hidden", "w", "scales", "biases", "offsets"],
                 &["out"],
@@ -149,36 +153,38 @@ pub(super) fn down(projection: &GroupedLinear, hidden: &Array, ids: &Array) -> R
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
-            )?);
-        }
-        let mut output = unsafe {
-            // SAFETY: offset-scheduled tiles cover every sorted row exactly once. Small tiles keep
-            // each lane's row range within the eight-row block, and MMA tiles mask invalid slots.
-            cached.as_ref().unwrap().apply(
-                &[
-                    hidden,
-                    &projection.weight,
-                    &projection.scales,
-                    &projection.biases,
-                    &offsets,
-                ],
-                &[MetalKernelOutput {
-                    shape: vec![rows, 1, outputs],
-                    dtype: Dtype::Bfloat16,
-                }],
-                (32 * (outputs / 8), tiles(rows, experts), 1),
-                (32, 1, 1),
-                fast::MetalKernelApplyOptions {
-                    template_args: vec![
-                        ("K".into(), TemplateArg::Int(inputs)),
-                        ("N".into(), TemplateArg::Int(outputs)),
-                        ("M".into(), TemplateArg::Int(rows)),
-                        ("E".into(), TemplateArg::Int(experts)),
+            )
+        },
+        |kernel| {
+            let mut output = unsafe {
+                // SAFETY: offset-scheduled tiles cover every sorted row exactly once. Small tiles keep
+                // each lane's row range within the eight-row block, and MMA tiles mask invalid slots.
+                kernel.apply(
+                    &[
+                        hidden,
+                        &projection.weight,
+                        &projection.scales,
+                        &projection.biases,
+                        &offsets,
                     ],
-                    ..Default::default()
-                },
-            )?
-        };
-        Ok(output.remove(0))
-    })
+                    &[MetalKernelOutput {
+                        shape: vec![rows, 1, outputs],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32 * (outputs / 8), tiles(rows, experts), 1),
+                    (32, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("K".into(), TemplateArg::Int(inputs)),
+                            ("N".into(), TemplateArg::Int(outputs)),
+                            ("M".into(), TemplateArg::Int(rows)),
+                            ("E".into(), TemplateArg::Int(experts)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(output.remove(0))
+        },
+    )
 }

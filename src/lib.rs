@@ -1,5 +1,14 @@
 use mlx_rs as _;
 
+// Cache a per-call-site boolean or numeric value parsed from an environment variable.
+macro_rules! cached_env {
+    ($ty:ty, $name:literal, $parse:expr) => {{
+        static CACHE: std::sync::OnceLock<$ty> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| ($parse)(std::env::var($name).ok().as_deref()))
+    }};
+}
+pub(crate) use cached_env;
+
 pub mod batch;
 pub mod bench;
 pub mod dflash;
