@@ -201,3 +201,76 @@ if (thrN == 0) {
     }
 }
 "#;
+
+pub(super) const DENSE_QMV: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Exact affine M=1 dense QMV replicating MLX qmv_fast arithmetic.
+// Copyright © 2023-2024 Apple Inc.
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+// Two simdgroups per threadgroup, one output row per simdgroup.
+const int out_row = int(threadgroup_position_in_grid.x) * 2 + int(simd);
+const int row_bytes = K * BITS / 8;
+const int groups_per_row = K / GS;
+const device uint8_t* weight = (const device uint8_t*)w + out_row * row_bytes;
+const device bfloat* scale_ptr = scales + out_row * groups_per_row;
+const device bfloat* bias_ptr = biases + out_row * groups_per_row;
+float result = 0.0f;
+if (BITS == 8) {
+    weight += int(lane) * 8;
+    scale_ptr += int(lane) / 8;
+    bias_ptr += int(lane) / 8;
+    const device bfloat* xp = x + int(lane) * 8;
+    for (int block = 0; block < K / 256; ++block) {
+        float xv[8];
+        float sum = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            sum += xp[i];
+            xv[i] = xp[i];
+        }
+        const float scale = float(*scale_ptr);
+        const float bias = float(*bias_ptr);
+        float accum = 0.0f;
+        for (int i = 0; i < 8; ++i) accum += xv[i] * weight[i];
+        result += scale * accum + sum * bias;
+        weight += 256;
+        scale_ptr += 4;
+        bias_ptr += 4;
+        xp += 256;
+    }
+} else {
+    weight += int(lane) * 8;
+    scale_ptr += int(lane) / 4;
+    bias_ptr += int(lane) / 4;
+    const device bfloat* xp = x + int(lane) * 16;
+    for (int block = 0; block < K / 512; ++block) {
+        float xv[16];
+        float sum = 0.0f;
+        for (int i = 0; i < 16; i += 4) {
+            sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3];
+            xv[i] = xp[i];
+            xv[i + 1] = xp[i + 1] / 16.0f;
+            xv[i + 2] = xp[i + 2] / 256.0f;
+            xv[i + 3] = xp[i + 3] / 4096.0f;
+        }
+        const float scale = float(*scale_ptr);
+        const float bias = float(*bias_ptr);
+        const device uint16_t* wl = (const device uint16_t*)weight;
+        float accum = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            accum += (xv[4 * i] * (wl[i] & 0x000f) +
+                xv[4 * i + 1] * (wl[i] & 0x00f0) +
+                xv[4 * i + 2] * (wl[i] & 0x0f00) +
+                xv[4 * i + 3] * (wl[i] & 0xf000));
+        }
+        result += scale * accum + sum * bias;
+        weight += 256;
+        scale_ptr += 8;
+        bias_ptr += 8;
+        xp += 512;
+    }
+}
+result = simd_sum(result);
+if (lane == 0) y[out_row] = bfloat(result);
+"#;

@@ -109,6 +109,9 @@ impl Linear {
                 return mpp_q8_dense_matmul(x, weight, scales, biases, tile_rows, sgs);
             }
         }
+        if dense_qmv_enabled() && dense_qmv_eligible(self, x) {
+            return dense_qmv_forward(self, x);
+        }
         self.forward_stock(x)
     }
 
@@ -135,6 +138,122 @@ impl Linear {
             )?),
         }
     }
+}
+
+fn dense_qmv_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+fn dense_qmv_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| dense_qmv_policy(std::env::var("GIGA_DENSE_QMV").ok().as_deref()))
+}
+
+fn dense_qmv_eligible(linear: &Linear, x: &Array) -> bool {
+    let Linear::Affine {
+        weight,
+        scales,
+        biases,
+        bits,
+    } = linear
+    else {
+        return false;
+    };
+    if !matches!(*bits, 4 | 8) || x.dtype() != Dtype::Bfloat16 {
+        return false;
+    }
+    let shape = x.shape();
+    let Some(&inputs) = shape.last() else {
+        return false;
+    };
+    let align = if *bits == 8 { 256 } else { 512 };
+    if x.size() != inputs as usize || inputs < align || inputs % align != 0 {
+        return false;
+    }
+    if weight.ndim() != 2 {
+        return false;
+    }
+    let outputs = weight.shape()[0];
+    if weight.shape()[1] != inputs * i32::from(*bits) / 32
+        || weight.dtype() != Dtype::Uint32
+        || scales.shape() != [outputs, inputs / 64]
+        || biases.shape() != [outputs, inputs / 64]
+        || scales.dtype() != Dtype::Bfloat16
+        || biases.dtype() != Dtype::Bfloat16
+    {
+        return false;
+    }
+    outputs > 0 && outputs % 2 == 0
+}
+
+fn dense_qmv_forward(linear: &Linear, x: &Array) -> Result<Array> {
+    let Linear::Affine {
+        weight,
+        scales,
+        biases,
+        bits,
+    } = linear
+    else {
+        return Err(Exception::custom("dense QMV requires affine weights"));
+    };
+    assert!(matches!(*bits, 4 | 8));
+    assert_eq!(weight.dtype(), Dtype::Uint32);
+    assert_eq!(scales.dtype(), Dtype::Bfloat16);
+    assert_eq!(biases.dtype(), Dtype::Bfloat16);
+    assert_eq!(x.dtype(), Dtype::Bfloat16);
+    let inputs = *x.shape().last().unwrap();
+    let outputs = weight.shape()[0];
+    assert!(inputs % if *bits == 8 { 256 } else { 512 } == 0);
+    assert_eq!(weight.shape(), [outputs, inputs * i32::from(*bits) / 32]);
+    assert_eq!(scales.shape(), [outputs, inputs / 64]);
+    assert_eq!(biases.shape(), [outputs, inputs / 64]);
+    assert_eq!(x.size(), inputs as usize);
+    assert_eq!(outputs % 2, 0);
+    let mut out_shape = x.shape().to_vec();
+    *out_shape.last_mut().unwrap() = outputs;
+    let threadgroups = outputs / 2;
+    thread_local! {
+        static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(fast::MetalKernel::new(
+                "giga_dense_qmv",
+                &["w", "scales", "biases", "x"],
+                &["y"],
+                metal::DENSE_QMV,
+                fast::MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: every threadgroup writes two disjoint output rows; each lane
+            // reads only its fixed input window and weight/scale/bias rows.
+            slot.as_ref().unwrap().apply(
+                &[weight, scales, biases, x],
+                &[fast::MetalKernelOutput {
+                    shape: out_shape,
+                    dtype: Dtype::Bfloat16,
+                }],
+                (threadgroups * 64, 1, 1),
+                (64, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("BITS".into(), fast::TemplateArg::Int(i32::from(*bits))),
+                        ("K".into(), fast::TemplateArg::Int(inputs)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
 }
 
 fn mpp_q8_dense_enabled() -> bool {
@@ -1683,5 +1802,119 @@ mod tests {
         assert!(actual[15] < 100_000_f32.powf(-15.0 / 32.0));
         let fully_scaled = 100_000_f32.powf(-24.0 / 32.0) / 32.0;
         assert!((actual[24] - fully_scaled).abs() <= 2e-6 * fully_scaled);
+    }
+
+    fn splitmix64(mut value: u64) -> u64 {
+        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn dense_qmv_noise(seed: u64, index: usize) -> f32 {
+        let bits = splitmix64(seed ^ index as u64);
+        let unit = ((bits >> 40) as f32) / ((1_u64 << 24) as f32);
+        (unit - 0.5) * 6.0
+    }
+
+    #[test]
+    fn dense_qmv_matches_stock_bitwise_across_bits_and_k() {
+        let cases = [
+            (4_u8, 512_i32, 32_i32),
+            (4, 1536, 16),
+            (4, 2560, 16),
+            (4, 4096, 16),
+            (4, 8192, 16),
+            (8, 512, 32),
+            (8, 1536, 16),
+            (8, 2560, 16),
+            (8, 4096, 16),
+            (8, 8192, 16),
+        ];
+        for (bits, inputs, outputs) in cases {
+            let values = (0..outputs as usize * inputs as usize)
+                .map(|index| dense_qmv_noise(0x51a7_e11c, index))
+                .collect::<Vec<_>>();
+            let weights = bf16_array(&values, &[outputs, inputs]);
+            let (weight, scales, biases) = ops::quantize(
+                &weights,
+                ops::QuantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(i32::from(bits)),
+                },
+            )
+            .unwrap();
+            let biases = biases.expect("affine quantization returns biases");
+            let linear = Linear::Affine {
+                weight,
+                scales,
+                biases,
+                bits,
+            };
+            let x_values = (0..inputs as usize)
+                .map(|index| dense_qmv_noise(0x7a11_0e5e, index))
+                .collect::<Vec<_>>();
+            for shape in [vec![inputs], vec![1, inputs]] {
+                let x = bf16_array(&x_values, &shape);
+                let expected = linear.forward_stock(&x).unwrap();
+                let expected = expected.to_vec_exact::<bf16>().unwrap();
+                let actual = dense_qmv_forward(&linear, &x).unwrap();
+                let mut expected_shape = shape.clone();
+                *expected_shape.last_mut().unwrap() = outputs;
+                assert_eq!(actual.shape(), expected_shape);
+                assert_eq!(
+                    actual.to_vec_exact::<bf16>().unwrap(),
+                    expected,
+                    "bits={bits} inputs={inputs} outputs={outputs} shape={shape:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dense_qmv_policy_and_eligibility_defaults() {
+        assert!(dense_qmv_policy(None));
+        for value in ["off", "0", "false", "none", "stock", "legacy", "mlx"] {
+            assert!(!dense_qmv_policy(Some(value)), "value={value}");
+        }
+        for value in ["on", "1", "true"] {
+            assert!(dense_qmv_policy(Some(value)), "value={value}");
+        }
+        let x = ops::zeros_dtype(&[512], Dtype::Bfloat16).unwrap();
+        let affine = Linear::Affine {
+            weight: ops::zeros_dtype(&[2, 64], Dtype::Uint32).unwrap(),
+            scales: ops::zeros_dtype(&[2, 8], Dtype::Bfloat16).unwrap(),
+            biases: ops::zeros_dtype(&[2, 8], Dtype::Bfloat16).unwrap(),
+            bits: 4,
+        };
+        assert!(dense_qmv_eligible(&affine, &x));
+        let batch = ops::zeros_dtype(&[2, 512], Dtype::Bfloat16).unwrap();
+        assert!(!dense_qmv_eligible(&affine, &batch));
+        let odd = Linear::Affine {
+            weight: ops::zeros_dtype(&[1, 64], Dtype::Uint32).unwrap(),
+            scales: ops::zeros_dtype(&[1, 8], Dtype::Bfloat16).unwrap(),
+            biases: ops::zeros_dtype(&[1, 8], Dtype::Bfloat16).unwrap(),
+            bits: 4,
+        };
+        assert!(!dense_qmv_eligible(&odd, &x));
+        let q6 = Linear::Affine {
+            weight: ops::zeros_dtype(&[2, 96], Dtype::Uint32).unwrap(),
+            scales: ops::zeros_dtype(&[2, 8], Dtype::Bfloat16).unwrap(),
+            biases: ops::zeros_dtype(&[2, 8], Dtype::Bfloat16).unwrap(),
+            bits: 6,
+        };
+        assert!(!dense_qmv_eligible(&q6, &x));
+        let q8 = Linear::Affine {
+            weight: ops::zeros_dtype(&[2, 128], Dtype::Uint32).unwrap(),
+            scales: ops::zeros_dtype(&[2, 8], Dtype::Bfloat16).unwrap(),
+            biases: ops::zeros_dtype(&[2, 8], Dtype::Bfloat16).unwrap(),
+            bits: 8,
+        };
+        assert!(dense_qmv_eligible(&q8, &x));
+        let dense = Linear::Dense {
+            weight: ops::zeros_dtype(&[2, 512], Dtype::Bfloat16).unwrap(),
+        };
+        assert!(!dense_qmv_eligible(&dense, &x));
     }
 }
