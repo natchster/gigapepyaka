@@ -3,7 +3,7 @@ mod metal;
 
 use kernels::{
     direct_convolution_chunk_impl, direct_convolution_chunk_qkvz, direct_convolution_step,
-    metal_gated_output_norm,
+    fused_decode_head, metal_gated_output_norm,
 };
 
 use std::cell::Cell;
@@ -123,6 +123,7 @@ pub struct GatedDeltaNet {
     decode_prework: bool,
     decode_prework_params: bool,
     decode_output_metal: bool,
+    decode_fused: bool,
     prefill_warm: Cell<bool>,
 }
 
@@ -158,6 +159,11 @@ impl GatedDeltaNet {
         let decode_prework = decode_prework_enabled(in_proj_bits);
         let decode_prework_params = decode_prework_params_enabled(in_proj_bits);
         let decode_output_metal = decode_output_metal_enabled(weights.out_proj.bits());
+        let decode_fused = decode_fused_active(
+            decode_fused_enabled(in_proj_bits),
+            decode_prework_params_override(),
+            recurrent_prefill_vec2_enabled(),
+        );
         if decode_prework && decode_prework_params && shape == GatedDeltaNetShape::GIGACHAT4 {
             let _ = decode_prework_params_source();
         }
@@ -172,6 +178,7 @@ impl GatedDeltaNet {
             decode_prework,
             decode_prework_params,
             decode_output_metal,
+            decode_fused,
             prefill_warm: Cell::new(false),
         }
     }
@@ -255,6 +262,26 @@ impl GatedDeltaNet {
         assert_eq!(state.recurrent_state.dtype(), Dtype::Float32);
 
         let (qkvz, ba) = self.project_input_parts(x)?;
+        if self.decode_fused
+            && self.decode_prework
+            && self.decode_output_metal
+            && self.shape == GatedDeltaNetShape::GIGACHAT4
+        {
+            let fused = fused_decode_head(
+                &qkvz.reshape(&[-1])?,
+                &state.convolution_history,
+                &self.weights.conv1d_weight,
+                &ba.reshape(&[64])?,
+                &self.weights.a_log,
+                &self.weights.dt_bias,
+                &self.weights.norm_weight,
+                &state.recurrent_state,
+            )?;
+            let output = self.weights.out_proj.forward(&fused.gated)?;
+            state.convolution_history = fused.convolution_history;
+            state.recurrent_state = fused.recurrent_state;
+            return Ok(output);
+        }
         if self.decode_prework && self.shape == GatedDeltaNetShape::GIGACHAT4 {
             let (recurrent_state, out, z, convolution_history) = if self.decode_prework_params {
                 let prework = fused_decode_prework_params(
@@ -1141,16 +1168,37 @@ fn decode_output_metal_enabled_for(bits: u8, forced: Option<bool>) -> bool {
     forced.unwrap_or(matches!(bits, 4 | 8))
 }
 
-fn decode_prework_params_enabled(bits: u8) -> bool {
+fn decode_prework_params_override() -> Option<bool> {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    decode_prework_params_enabled_for(
-        bits,
-        *OVERRIDE.get_or_init(|| toggle_override("GIGA_GDN_DECODE_PARAMS")),
-    )
+    *OVERRIDE.get_or_init(|| toggle_override("GIGA_GDN_DECODE_PARAMS"))
+}
+
+fn decode_prework_params_enabled(bits: u8) -> bool {
+    decode_prework_params_enabled_for(bits, decode_prework_params_override())
 }
 
 fn decode_prework_params_enabled_for(bits: u8, forced: Option<bool>) -> bool {
     forced.unwrap_or(bits == 8)
+}
+
+fn decode_fused_enabled(bits: u8) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    decode_fused_enabled_for(
+        bits,
+        *OVERRIDE.get_or_init(|| toggle_override("GIGA_GDN_FUSED_DECODE")),
+    )
+}
+
+fn decode_fused_enabled_for(bits: u8, forced: Option<bool>) -> bool {
+    forced.unwrap_or(matches!(bits, 4 | 8))
+}
+
+fn decode_fused_active(
+    fused: bool,
+    decode_params_override: Option<bool>,
+    recurrent_vec: bool,
+) -> bool {
+    fused && decode_params_override != Some(false) && recurrent_vec
 }
 
 fn recurrent_prefill_vec2_policy(value: Option<&str>) -> bool {

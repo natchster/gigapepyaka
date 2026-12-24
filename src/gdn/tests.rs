@@ -1120,6 +1120,161 @@ fn fused_decode_prework_params_match_wide_bf16_parameters() {
 }
 
 #[test]
+fn decode_fused_default_covers_q4_and_q8_with_explicit_override() {
+    for bits in [4, 8] {
+        assert!(decode_fused_enabled_for(bits, None));
+    }
+    for bits in [3, 5, 6, 16] {
+        assert!(!decode_fused_enabled_for(bits, None));
+    }
+    for bits in [4, 6, 8, 16] {
+        assert!(decode_fused_enabled_for(bits, Some(true)));
+        assert!(!decode_fused_enabled_for(bits, Some(false)));
+    }
+}
+
+#[test]
+fn fused_decode_respects_prework_params_and_recurrent_fallback_flags() {
+    assert!(decode_fused_active(true, None, true));
+    assert!(decode_fused_active(true, Some(true), true));
+    assert!(!decode_fused_active(true, Some(false), true));
+    assert!(!decode_fused_active(true, None, false));
+    assert!(!decode_fused_active(false, None, true));
+}
+
+#[test]
+fn fused_decode_head_matches_composed_decode_paths_bitwise() {
+    let shape = GatedDeltaNetShape::GIGACHAT4;
+    let qkvz_step =
+        |step: usize| bf16_array(&diverse_values(12288, 401 + step as u64 * 17), &[12288]);
+    let initial_history = bf16_array(&diverse_values(3 * 8192, 431), &[3, 8192]);
+    let weights = bf16_array(&diverse_values(8192 * 4, 433), &[8192, 1, 4]);
+    let b_source = diverse_values(32, 435);
+    let a_source = diverse_values(32, 437);
+    let a_log = bf16_array(&diverse_values(32, 439), &[32]);
+    let dt_bias = bf16_array(&diverse_values(32, 441), &[32]);
+    let ba = packed_ba(&b_source, &a_source, &shape);
+    let norm = bf16_array(&diverse_values(128, 443), &[128]);
+    let initial_state =
+        Array::from_slice(&diverse_fp32_values(32 * 128 * 128, 445), &[32, 128, 128]);
+    let reference_step = |qkvz: &Array, history: &Array, state: &Array| {
+        let (split_b, split_a) = split_decode_ba(&ba, &shape).unwrap();
+        let legacy_pre = fused_decode_prework(qkvz, history, &weights).unwrap();
+        let params_pre =
+            fused_decode_prework_params(qkvz, history, &weights, &ba, &a_log, &dt_bias).unwrap();
+        let (legacy_state, legacy_out) = prefill_recurrent_step_prepared(
+            state,
+            &legacy_pre.q,
+            &legacy_pre.k,
+            &legacy_pre.v,
+            &split_b,
+            &split_a,
+            &a_log,
+            &dt_bias,
+            &shape,
+            true,
+        )
+        .unwrap();
+        let (params_state, params_out) = prefill_recurrent_step_with_beta(
+            state,
+            &params_pre.q,
+            &params_pre.k,
+            &params_pre.v,
+            &params_pre.beta,
+            &params_pre.decay,
+            &shape,
+            true,
+        )
+        .unwrap();
+        let legacy_z = legacy_pre.z.reshape(&[1, 16, 256]).unwrap();
+        let legacy_gated = metal_gated_output_norm(
+            &legacy_out.reshape(&[1, 32, 128]).unwrap(),
+            &legacy_z,
+            &norm,
+            &shape,
+        )
+        .unwrap()
+        .reshape(&[4096])
+        .unwrap();
+        let params_z = params_pre.z.reshape(&[1, 16, 256]).unwrap();
+        let params_gated = metal_gated_output_norm(
+            &params_out.reshape(&[1, 32, 128]).unwrap(),
+            &params_z,
+            &norm,
+            &shape,
+        )
+        .unwrap()
+        .reshape(&[4096])
+        .unwrap();
+        assert_eq!(
+            legacy_gated.to_vec_exact::<bf16>().unwrap(),
+            params_gated.to_vec_exact::<bf16>().unwrap()
+        );
+        assert_eq!(
+            legacy_state.to_vec_exact::<f32>().unwrap(),
+            params_state.to_vec_exact::<f32>().unwrap()
+        );
+        assert_eq!(
+            legacy_pre
+                .convolution_history
+                .to_vec_exact::<bf16>()
+                .unwrap(),
+            params_pre
+                .convolution_history
+                .to_vec_exact::<bf16>()
+                .unwrap()
+        );
+        (legacy_gated, legacy_pre.convolution_history, legacy_state)
+    };
+
+    let mut ref_history = initial_history.clone();
+    let mut ref_state = initial_state.clone();
+    let mut fused_history = initial_history;
+    let mut fused_state = initial_state;
+    for step in 0..2 {
+        let qkvz = qkvz_step(step);
+        let (expected_gated, expected_history, expected_state) =
+            reference_step(&qkvz, &ref_history, &ref_state);
+        let fused = fused_decode_head(
+            &qkvz,
+            &fused_history,
+            &weights,
+            &ba,
+            &a_log,
+            &dt_bias,
+            &norm,
+            &fused_state,
+        )
+        .unwrap();
+        assert_eq!(fused.gated.shape(), [4096]);
+        assert_eq!(fused.gated.dtype(), Dtype::Bfloat16);
+        assert_eq!(fused.convolution_history.shape(), [3, 8192]);
+        assert_eq!(fused.convolution_history.dtype(), Dtype::Bfloat16);
+        assert_eq!(fused.recurrent_state.shape(), [32, 128, 128]);
+        assert_eq!(fused.recurrent_state.dtype(), Dtype::Float32);
+        assert_eq!(
+            fused.gated.to_vec_exact::<bf16>().unwrap(),
+            expected_gated.to_vec_exact::<bf16>().unwrap(),
+            "step {step}: gated output"
+        );
+        assert_eq!(
+            fused.convolution_history.to_vec_exact::<bf16>().unwrap(),
+            expected_history.to_vec_exact::<bf16>().unwrap(),
+            "step {step}: convolution history"
+        );
+        assert_eq!(
+            fused.recurrent_state.to_vec_exact::<f32>().unwrap(),
+            expected_state.to_vec_exact::<f32>().unwrap(),
+            "step {step}: recurrent state"
+        );
+        ref_history = expected_history;
+        ref_state = expected_state;
+        fused_history = fused.convolution_history;
+        fused_state = fused.recurrent_state;
+    }
+}
+
+#[test]
 fn decay_matches_softplus_rate_and_bias_reference() {
     let a = bf16_array(&[0.0, -2.0], &[2]);
     let a_log = bf16_array(&[2.0_f32.ln(), 0.0], &[2]);

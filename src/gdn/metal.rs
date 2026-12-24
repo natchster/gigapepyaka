@@ -120,6 +120,264 @@ if (logical_head == 2 * Hk) {
 }
 "#;
 
+pub(super) const DECODE_HEAD: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Fused single-token GDN decode head: convolution/RMS prework, decode
+// beta/decay parameters, exact vec2 recurrence, and output RMSNorm/gating.
+// One 256-thread threadgroup (8 simdgroups) owns one value head.
+constexpr int Hk = 16;
+constexpr int Hv = 32;
+constexpr int R = Hv / Hk;
+constexpr int D = 128;
+constexpr int HeadWidth = 2 * D * (1 + R);
+constexpr int Mixed = D * (2 * Hk + Hv);
+const int head = int(threadgroup_position_in_grid.x);
+const int tid = int(thread_index_in_threadgroup);
+const int sg_id = tid / 32;
+const int lane = int(thread_index_in_simdgroup);
+const int key_head = head / R;
+const int repeat = head % R;
+threadgroup float q_shared[D];
+threadgroup float k_shared[D];
+threadgroup float v_shared[D];
+threadgroup float z_shared[D];
+threadgroup float out_shared[D];
+threadgroup float beta_shared;
+threadgroup float decay_shared;
+
+if (sg_id == 0) {
+    const int channel_base = key_head * D;
+    const int qkv_base = key_head * HeadWidth;
+    bfloat activated[4];
+    float values[4];
+    float sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int element = lane * 4 + i;
+        const int channel = channel_base + element;
+        bfloat x = bfloat(0.0f);
+        for (int tap = 0; tap < 4; ++tap) {
+            const bfloat value = tap < 3
+                ? history_in[tap * Mixed + channel]
+                : qkvz[qkv_base + element];
+            const bfloat product = value * weight[channel * 4 + tap];
+            x = product + x;
+        }
+        const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+        const bfloat sigmoid = x < 0 ? y : bfloat(1.0f) - y;
+        activated[i] = x * sigmoid;
+        values[i] = float(activated[i]);
+        float square = values[i] * values[i];
+        sum = square + sum;
+        if (repeat == 0) {
+            history_out[channel] = history_in[Mixed + channel];
+            history_out[Mixed + channel] = history_in[2 * Mixed + channel];
+            history_out[2 * Mixed + channel] = qkvz[qkv_base + element];
+        }
+    }
+    sum = simd_sum(sum);
+    const float scale = metal::precise::rsqrt(sum + 1e-6f);
+    for (int i = 0; i < 4; ++i) {
+        const int element = lane * 4 + i;
+        q_shared[element] = values[i] * scale;
+    }
+}
+
+if (sg_id == 1) {
+    const int channel_base = Hk * D + key_head * D;
+    const int qkv_base = key_head * HeadWidth + D;
+    bfloat activated[4];
+    float values[4];
+    float sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const int element = lane * 4 + i;
+        const int channel = channel_base + element;
+        bfloat x = bfloat(0.0f);
+        for (int tap = 0; tap < 4; ++tap) {
+            const bfloat value = tap < 3
+                ? history_in[tap * Mixed + channel]
+                : qkvz[qkv_base + element];
+            const bfloat product = value * weight[channel * 4 + tap];
+            x = product + x;
+        }
+        const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+        const bfloat sigmoid = x < 0 ? y : bfloat(1.0f) - y;
+        activated[i] = x * sigmoid;
+        values[i] = float(activated[i]);
+        float square = values[i] * values[i];
+        sum = square + sum;
+        if (repeat == 0) {
+            history_out[channel] = history_in[Mixed + channel];
+            history_out[Mixed + channel] = history_in[2 * Mixed + channel];
+            history_out[2 * Mixed + channel] = qkvz[qkv_base + element];
+        }
+    }
+    sum = simd_sum(sum);
+    const float scale = metal::precise::rsqrt(sum + 1e-6f);
+    for (int i = 0; i < 4; ++i) {
+        const int element = lane * 4 + i;
+        k_shared[element] = values[i] * scale;
+    }
+}
+
+if (sg_id == 2) {
+    const int channel_base = 2 * Hk * D + head * D;
+    const int qkv_base = key_head * HeadWidth + 2 * D + repeat * D;
+    const int z_base = key_head * HeadWidth + (2 + R) * D + repeat * D;
+    bfloat activated[4];
+    for (int i = 0; i < 4; ++i) {
+        const int element = lane * 4 + i;
+        const int channel = channel_base + element;
+        bfloat x = bfloat(0.0f);
+        for (int tap = 0; tap < 4; ++tap) {
+            const bfloat value = tap < 3
+                ? history_in[tap * Mixed + channel]
+                : qkvz[qkv_base + element];
+            const bfloat product = value * weight[channel * 4 + tap];
+            x = product + x;
+        }
+        const bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+        const bfloat sigmoid = x < 0 ? y : bfloat(1.0f) - y;
+        activated[i] = x * sigmoid;
+        v_shared[element] = float(activated[i]);
+        z_shared[element] = float(qkvz[z_base + element]);
+        history_out[channel] = history_in[Mixed + channel];
+        history_out[Mixed + channel] = history_in[2 * Mixed + channel];
+        history_out[2 * Mixed + channel] = qkvz[qkv_base + element];
+    }
+}
+
+if (sg_id == 3 && lane == 0) {
+    const int param_head = head;
+    const int ba_base = (param_head / R) * (2 * R) + param_head % R;
+    float rate = metal::precise::exp(float(a_log[param_head]));
+    float a_value = float(ba[ba_base + R]) + float(dt_bias[param_head]);
+    float max_value = metal::max(a_value, 0.0f);
+    float min_value = metal::min(a_value, 0.0f);
+    float exp_value = metal::precise::exp(min_value - max_value);
+    float exp_plus_one = 1.0f + exp_value;
+    float log1p_value = exp_plus_one == 1.0f
+        ? exp_value
+        : exp_value * (metal::precise::log(exp_plus_one) / (exp_plus_one - 1.0f));
+    float softplus = max_value + log1p_value;
+    float log_decay = -(rate * softplus);
+    decay_shared = metal::precise::exp(log_decay);
+    bfloat x = ba[ba_base];
+    bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+    bfloat beta = x < 0 ? y : bfloat(1.0f) - y;
+    beta_shared = float(beta);
+}
+
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const int row_in_simdgroup = lane / 4;
+const int lane_in_row = lane & 3;
+const int value_pair = sg_id * 8 + row_in_simdgroup;
+const int value_dim = value_pair * 2;
+float values0[32];
+float values1[32];
+for (int i = 0; i < 32; ++i) {
+    int key_dim = lane_in_row * 8 + i / 4 + 32 * (i % 4);
+    int index = (head * D + key_dim) * D + value_dim;
+    float2 pair = *(device const float2*)(state_in + index);
+    values0[i] = pair.x;
+    values1[i] = pair.y;
+}
+const float decay_value = decay_shared;
+const float beta_value = beta_shared;
+float partial0[8];
+float partial1[8];
+for (int part = 0; part < 8; ++part) {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        int element = part * 4 + i;
+        int key_dim = lane_in_row * 8 + part + 32 * i;
+        const float k_value = k_shared[key_dim];
+        values0[element] *= decay_value;
+        values1[element] *= decay_value;
+        float product0 = values0[element] * k_value;
+        float product1 = values1[element] * k_value;
+        acc0 += product0;
+        acc1 += product1;
+    }
+    partial0[part] = acc0;
+    partial1[part] = acc1;
+}
+float prediction0 =
+    ((partial0[0] + partial0[1]) + (partial0[2] + partial0[3])) +
+    ((partial0[4] + partial0[5]) + (partial0[6] + partial0[7]));
+float prediction1 =
+    ((partial1[0] + partial1[1]) + (partial1[2] + partial1[3])) +
+    ((partial1[4] + partial1[5]) + (partial1[6] + partial1[7]));
+prediction0 += simd_shuffle_xor(prediction0, 1);
+prediction1 += simd_shuffle_xor(prediction1, 1);
+prediction0 += simd_shuffle_xor(prediction0, 2);
+prediction1 += simd_shuffle_xor(prediction1, 2);
+float delta0 = (v_shared[value_dim] - prediction0) * beta_value;
+float delta1 = (v_shared[value_dim + 1] - prediction1) * beta_value;
+for (int part = 0; part < 8; ++part) {
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        int element = part * 4 + i;
+        int key_dim = lane_in_row * 8 + part + 32 * i;
+        const float k_value = k_shared[key_dim];
+        const float q_value = q_shared[key_dim];
+        float update0 = k_value * delta0;
+        float update1 = k_value * delta1;
+        values0[element] += update0;
+        values1[element] += update1;
+        float product0 = values0[element] * q_value;
+        float product1 = values1[element] * q_value;
+        acc0 += product0;
+        acc1 += product1;
+    }
+    partial0[part] = acc0;
+    partial1[part] = acc1;
+}
+float result0 =
+    ((partial0[0] + partial0[1]) + (partial0[2] + partial0[3])) +
+    ((partial0[4] + partial0[5]) + (partial0[6] + partial0[7]));
+float result1 =
+    ((partial1[0] + partial1[1]) + (partial1[2] + partial1[3])) +
+    ((partial1[4] + partial1[5]) + (partial1[6] + partial1[7]));
+result0 += simd_shuffle_xor(result0, 1);
+result1 += simd_shuffle_xor(result1, 1);
+result0 += simd_shuffle_xor(result0, 2);
+result1 += simd_shuffle_xor(result1, 2);
+if (lane_in_row == 0) {
+    out_shared[value_dim] = result0 / metal::sqrt(float(D));
+    out_shared[value_dim + 1] = result1 / metal::sqrt(float(D));
+}
+for (int i = 0; i < 32; ++i) {
+    int key_dim = lane_in_row * 8 + i / 4 + 32 * (i % 4);
+    int index = (head * D + key_dim) * D + value_dim;
+    *(device float2*)(state_out + index) = float2(values0[i], values1[i]);
+}
+
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg_id == 0) {
+    float norm_values[4];
+    float acc = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        norm_values[i] = float(bfloat(out_shared[lane * 4 + i]));
+        acc += norm_values[i] * norm_values[i];
+    }
+    acc = simd_sum(acc);
+    const float inv_mean = metal::precise::rsqrt(acc / D + 1e-6f);
+    for (int i = 0; i < 4; ++i) {
+        const int dim = lane * 4 + i;
+        const float normalized = float(norm_weight[dim]) * (norm_values[i] * inv_mean);
+        const float z_value = z_shared[dim];
+        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(z_value)));
+        const float sigmoid = z_value < 0 ? y : 1.0f - y;
+        const float scaled = normalized * 2.0f;
+        gated[head * D + dim] = bfloat(scaled * sigmoid);
+    }
+}
+"#;
+
 pub(super) const DIRECT_CONVOLUTION_STEP: &str = r#"
 #pragma METAL fp math_mode(safe)
 const uint channel = thread_position_in_grid.x;
