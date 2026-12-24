@@ -1523,6 +1523,130 @@ fn q8_down_metal_policy_defaults_on_with_explicit_fallbacks() {
     assert!(!q8_down_metal_eligible(&down_q4, &hidden, &ids));
 }
 
+fn shared_q8_linear(
+    seed: usize,
+    rows: usize,
+    inputs: usize,
+    scale_factor: f32,
+    bias_factor: f32,
+) -> Linear {
+    let quantized = (0..rows * inputs)
+        .map(|index| ((index * 37 + seed * 61 + index / inputs * 29) % 256) as u8)
+        .collect::<Vec<_>>();
+    let groups = inputs / 64;
+    let scales = (0..rows * groups)
+        .map(|index| scale_factor * (1 + (index + seed) % 5) as f32)
+        .collect::<Vec<_>>();
+    let biases = (0..rows * groups)
+        .map(|index| bias_factor * ((index + seed) % 7) as f32 - 3.0 * bias_factor)
+        .collect::<Vec<_>>();
+    Linear::Affine {
+        weight: Array::from_slice(&pack_q8(&quantized), &[rows as i32, (inputs / 4) as i32]),
+        scales: bf16_array(&scales, &[rows as i32, groups as i32]),
+        biases: bf16_array(&biases, &[rows as i32, groups as i32]),
+        bits: 8,
+    }
+}
+
+#[test]
+fn shared_q8_gate_up_matches_stock_bitwise() {
+    let values = (0..2560)
+        .map(|index| ((index * 11) % 37) as f32 * 0.0625 - 1.0)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[2560]);
+    for (scale, bias) in [(0.00003_f32, 0.0005_f32), (0.0001, 0.001)] {
+        let gate = shared_q8_linear(3, 768, 2560, scale, bias);
+        let up = shared_q8_linear(4, 768, 2560, scale, bias);
+        let expected =
+            clipped_swiglu(&gate.forward(&x).unwrap(), &up.forward(&x).unwrap()).unwrap();
+        assert_eq!(expected.shape(), &[768]);
+        let expected = expected.to_vec_exact::<bf16>().unwrap();
+        for rps in [1, 2, 4] {
+            let actual = shared_q8_gate_up_with_rps(&gate, &up, &x, rps).unwrap();
+            assert_eq!(actual.shape(), &[768]);
+            assert_eq!(
+                actual.to_vec_exact::<bf16>().unwrap(),
+                expected,
+                "scale={scale} rps={rps}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_q8_down_combine_matches_stock_bitwise() {
+    let down = shared_q8_linear(5, 2560, 768, 0.0001, 0.001);
+    let hidden_values = (0..768)
+        .map(|index| ((index * 13 + 5) % 23) as f32 * 0.125 - 1.375)
+        .collect::<Vec<_>>();
+    let hidden = bf16_array(&hidden_values, &[768]);
+    let shared = down.forward(&hidden).unwrap();
+    assert_eq!(shared.shape(), &[2560]);
+    let expert_values = (0..8 * 2560)
+        .map(|index| ((index * 17 + index / 2560 * 31) % 41) as f32 * 0.0625 - 1.25)
+        .collect::<Vec<_>>();
+    let experts = bf16_array(&expert_values, &[8, 2560]);
+    for route_weights in [
+        [0.125_f32, 0.25, 0.5, 0.375, 0.75, 0.125, 0.25, 0.125],
+        [0.0, 1.5, -0.25, 0.375, 0.625, 0.0, 0.5, 0.25],
+    ] {
+        let weights = Array::from_slice(&route_weights, &[8]);
+        let expected = combine_routed_shared_metal(&experts, &weights, &shared).unwrap();
+        let actual = shared_q8_down_combine(&down, &hidden, &experts, &weights).unwrap();
+        assert_same_bf16(&actual, &expected);
+    }
+}
+
+#[test]
+fn shared_q8_metal_policy_defaults_on_with_explicit_fallbacks() {
+    assert!(q8_shared_metal_policy(None));
+    for enabled in ["on", "metal", "fused", "1", "true"] {
+        assert!(q8_shared_metal_policy(Some(enabled)));
+    }
+    for disabled in ["off", "0", "false", "stock", "legacy", "mlx"] {
+        assert!(!q8_shared_metal_policy(Some(disabled)));
+    }
+    let gate = q8_linear(3, 768, 2560);
+    let up = q8_linear(4, 768, 2560);
+    let down = q8_linear(5, 2560, 768);
+    let x = bf16_array(&[0.0_f32; 2560], &[2560]);
+    assert!(q8_shared_gate_up_eligible(&gate, &up, &x));
+    let x_wrong_rank = bf16_array(&[0.0_f32; 2560], &[1, 2560]);
+    assert!(!q8_shared_gate_up_eligible(&gate, &up, &x_wrong_rank));
+    let mut gate_q4 = gate.clone();
+    if let Linear::Affine { bits, .. } = &mut gate_q4 {
+        *bits = 4;
+    }
+    assert!(!q8_shared_gate_up_eligible(&gate_q4, &up, &x));
+    let hidden = bf16_array(&[0.0_f32; 768], &[768]);
+    let experts = bf16_array(&[0.0_f32; 8 * 2560], &[8, 2560]);
+    let weights = Array::from_slice(&[0.0_f32; 8], &[8]);
+    assert!(q8_shared_down_combine_eligible(
+        &down, &hidden, &experts, &weights
+    ));
+    let hidden_float32 = Array::from_slice(&[0.0_f32; 768], &[768]);
+    assert!(!q8_shared_down_combine_eligible(
+        &down,
+        &hidden_float32,
+        &experts,
+        &weights
+    ));
+    let short_weights = Array::from_slice(&[0.0_f32; 7], &[7]);
+    assert!(!q8_shared_down_combine_eligible(
+        &down,
+        &hidden,
+        &experts,
+        &short_weights
+    ));
+    let experts_wrong_rows = bf16_array(&[0.0_f32; 7 * 2560], &[7, 2560]);
+    assert!(!q8_shared_down_combine_eligible(
+        &down,
+        &hidden,
+        &experts_wrong_rows,
+        &weights
+    ));
+}
+
 #[test]
 fn m1_fused_gate_up_and_shared_slot_match_stock_at_gigachat_shape_bitwise() {
     let gate = grouped_q8_linear(192, 768, 2560);

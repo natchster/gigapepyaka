@@ -802,6 +802,122 @@ if (lane == 0) {
 }
 "#;
 
+pub(super) const SHARED_Q8_GATE_UP: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Static fixed-shape Q8 shared-expert gate/up/SwiGLU replicating MLX qmv_fast arithmetic.
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 2560;
+constexpr int N = 768;
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int out_row =
+    int(threadgroup_position_in_grid.y) * (2 * RPS) + int(simd) * RPS;
+const device uint8_t* gate_w = (const device uint8_t*)w_gate + out_row * K + lane * 8;
+const device uint8_t* up_w = (const device uint8_t*)w_up + out_row * K + lane * 8;
+const device bfloat* gate_s = s_gate + out_row * (K / GS) + lane / 8;
+const device bfloat* gate_b = b_gate + out_row * (K / GS) + lane / 8;
+const device bfloat* up_s = s_up + out_row * (K / GS) + lane / 8;
+const device bfloat* up_b = b_up + out_row * (K / GS) + lane / 8;
+x += lane * 8;
+float result[2 * RPS];
+for (int row = 0; row < 2 * RPS; ++row) result[row] = 0.0f;
+for (int k = 0; k < K; k += 256) {
+    float xv[8];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        sum += x[i];
+        xv[i] = x[i];
+    }
+    for (int row = 0; row < 2 * RPS; ++row) {
+        const bool is_gate = row < RPS;
+        const int r = is_gate ? row : row - RPS;
+        const device uint8_t* wl = (is_gate ? gate_w : up_w) + r * K;
+        const float scale = float((is_gate ? gate_s : up_s)[r * (K / GS)]);
+        const float bias = float((is_gate ? gate_b : up_b)[r * (K / GS)]);
+        float accum = 0.0f;
+        for (int i = 0; i < 8; ++i) accum += xv[i] * wl[i];
+        result[row] += scale * accum + sum * bias;
+    }
+    gate_w += 256;
+    up_w += 256;
+    gate_s += 4;
+    gate_b += 4;
+    up_s += 4;
+    up_b += 4;
+    x += 256;
+}
+for (int row = 0; row < 2 * RPS; ++row) result[row] = simd_sum(result[row]);
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        bfloat gate = bfloat(result[row]);
+        bfloat up = bfloat(result[row + RPS]);
+        gate = metal::min(gate, bfloat(10.0f));
+        up = metal::max(metal::min(up, bfloat(10.0f)), bfloat(-10.0f));
+        const auto sy = 1 / (1 + metal::exp(metal::abs(gate)));
+        const bfloat sigmoid = gate < 0 ? sy : 1 - sy;
+        const bfloat silu = gate * sigmoid;
+        hidden[out_row + row] = silu * up;
+    }
+}
+"#;
+
+pub(super) const SHARED_Q8_DOWN_COMBINE: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Static fixed-shape Q8 shared down QMV replicating MLX qmv_fast arithmetic,
+// followed by the exact sequential routed reduction and BF16 shared addition.
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 768;
+constexpr int N = 2560;
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int tile = int(threadgroup_position_in_grid.x);
+const int out_row = tile * (RPS * NSG) + int(simd) * RPS;
+const device uint8_t* weight = (const device uint8_t*)w + out_row * K + int(lane) * 8;
+const device bfloat* scale_ptr = scales + out_row * (K / GS) + int(lane) / 8;
+const device bfloat* bias_ptr = biases + out_row * (K / GS) + int(lane) / 8;
+const device bfloat* xrow = hidden + int(lane) * 8;
+float result[RPS];
+for (int row = 0; row < RPS; ++row) result[row] = 0.0f;
+for (int block = 0; block < 3; ++block) {
+    const device bfloat* tx = xrow + block * 256;
+    float xv[8];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        sum += tx[i];
+        xv[i] = tx[i];
+    }
+    for (int row = 0; row < RPS; ++row) {
+        const device uint8_t* wl = weight + row * K + block * 256;
+        const float scale = float(scale_ptr[row * (K / GS) + block * 4]);
+        const float bias = float(bias_ptr[row * (K / GS) + block * 4]);
+        float accum = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            accum += xv[i] * wl[i];
+        }
+        result[row] += scale * accum + sum * bias;
+    }
+}
+for (int row = 0; row < RPS; ++row) result[row] = simd_sum(result[row]);
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        const int col = out_row + row;
+        const bfloat shared = bfloat(result[row]);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float xr = float(experts[r * N + col]);
+            const float wr = route_weights[r];
+            const float product = xr * wr;
+            acc += product;
+        }
+        const bfloat routed = bfloat(acc);
+        out[col] = routed + shared;
+    }
+}
+"#;
+
 pub(super) const M2_GATE_UP_Q8: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).

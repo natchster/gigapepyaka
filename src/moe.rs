@@ -2056,6 +2056,217 @@ fn q4_gate_up_metal_eligible(
         && up.weight.shape()[0] == gate.weight.shape()[0]
 }
 
+fn q8_shared_metal_policy(value: Option<&str>) -> bool {
+    default_on_metal_policy(value)
+}
+
+fn q8_shared_metal_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| q8_shared_metal_policy(std::env::var("GIGA_MOE_SHARED_Q8").ok().as_deref()))
+}
+
+fn q8_shared_linear_eligible(linear: &Linear, rows: i32, inputs: i32) -> bool {
+    matches!(
+        linear,
+        Linear::Affine {
+            weight,
+            scales,
+            biases,
+            bits: 8,
+        } if weight.ndim() == 2
+            && weight.shape()[0] == rows
+            && weight.shape()[1] == inputs / 4
+            && weight.dtype() == Dtype::Uint32
+            && scales.shape() == [rows, inputs / 64]
+            && biases.shape() == [rows, inputs / 64]
+            && scales.dtype() == Dtype::Bfloat16
+            && biases.dtype() == Dtype::Bfloat16
+    )
+}
+
+fn q8_shared_gate_up_eligible(gate: &Linear, up: &Linear, x: &Array) -> bool {
+    x.shape() == [2560]
+        && x.dtype() == Dtype::Bfloat16
+        && q8_shared_linear_eligible(gate, 768, 2560)
+        && q8_shared_linear_eligible(up, 768, 2560)
+}
+
+fn q8_shared_down_combine_eligible(
+    down: &Linear,
+    hidden: &Array,
+    experts: &Array,
+    weights: &Array,
+) -> bool {
+    q8_shared_linear_eligible(down, 2560, 768)
+        && hidden.shape() == [768]
+        && hidden.dtype() == Dtype::Bfloat16
+        && combine_routed_weights_eligible(experts, weights)
+}
+
+fn shared_q8_gate_up(gate: &Linear, up: &Linear, x: &Array) -> Result<Array> {
+    shared_q8_gate_up_with_rps(gate, up, x, 2)
+}
+
+fn shared_q8_gate_up_with_rps(gate: &Linear, up: &Linear, x: &Array, rps: i32) -> Result<Array> {
+    assert!(matches!(rps, 1 | 2 | 4));
+    let (
+        Linear::Affine {
+            weight: gate_w,
+            scales: gate_s,
+            biases: gate_b,
+            bits: 8,
+        },
+        Linear::Affine {
+            weight: up_w,
+            scales: up_s,
+            biases: up_b,
+            bits: 8,
+        },
+    ) = (gate, up)
+    else {
+        return Err(Exception::custom(
+            "shared Q8 gate/up requires affine Q8 weights",
+        ));
+    };
+    for projection in [gate, up] {
+        let Linear::Affine {
+            weight,
+            scales,
+            biases,
+            ..
+        } = projection
+        else {
+            unreachable!()
+        };
+        assert_eq!(weight.shape(), [768, 640]);
+        assert_eq!(scales.shape(), [768, 40]);
+        assert_eq!(biases.shape(), [768, 40]);
+        assert_eq!(weight.dtype(), Dtype::Uint32);
+        assert_eq!(scales.dtype(), Dtype::Bfloat16);
+        assert_eq!(biases.dtype(), Dtype::Bfloat16);
+    }
+    assert_eq!(x.shape(), [2560]);
+    assert_eq!(x.dtype(), Dtype::Bfloat16);
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_moe_shared_q8_gate_up",
+                &["x", "w_gate", "s_gate", "b_gate", "w_up", "s_up", "b_up"],
+                &["hidden"],
+                metal::SHARED_Q8_GATE_UP,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: every threadgroup covers disjoint output rows and gate/up rows,
+            // and each lane reads only its 2560-element input window and weight rows.
+            cached.as_ref().unwrap().apply(
+                &[x, gate_w, gate_s, gate_b, up_w, up_s, up_b],
+                &[MetalKernelOutput {
+                    shape: vec![768],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (32, (768 / (2 * rps)) * 2, 1),
+                (32, 2, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![("RPS".into(), TemplateArg::Int(rps))],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
+
+fn shared_q8_down_combine(
+    down: &Linear,
+    hidden: &Array,
+    experts: &Array,
+    weights: &Array,
+) -> Result<Array> {
+    let Linear::Affine {
+        weight,
+        scales,
+        biases,
+        bits: 8,
+    } = down
+    else {
+        return Err(Exception::custom(
+            "shared Q8 down/combine requires affine Q8 weights",
+        ));
+    };
+    assert_eq!(weight.shape(), [2560, 192]);
+    assert_eq!(scales.shape(), [2560, 12]);
+    assert_eq!(biases.shape(), [2560, 12]);
+    assert_eq!(weight.dtype(), Dtype::Uint32);
+    assert_eq!(scales.dtype(), Dtype::Bfloat16);
+    assert_eq!(biases.dtype(), Dtype::Bfloat16);
+    assert_eq!(hidden.shape(), [768]);
+    assert_eq!(hidden.dtype(), Dtype::Bfloat16);
+    assert_eq!(experts.shape(), [8, 2560]);
+    assert_eq!(experts.dtype(), Dtype::Bfloat16);
+    assert_eq!(weights.shape(), [8]);
+    assert_eq!(weights.dtype(), Dtype::Float32);
+    const RPS: i32 = 2;
+    const NSG: i32 = 2;
+    const GROUPS: i32 = 2560 / (RPS * NSG);
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_moe_shared_q8_down_combine",
+                &[
+                    "hidden",
+                    "w",
+                    "scales",
+                    "biases",
+                    "experts",
+                    "route_weights",
+                ],
+                &["out"],
+                metal::SHARED_Q8_DOWN_COMBINE,
+                MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: every threadgroup writes disjoint output rows; each lane
+            // reads its fixed hidden window and weight row, and lane 0 reads the
+            // eight routed values and route weights for those rows.
+            cached.as_ref().unwrap().apply(
+                &[hidden, weight, scales, biases, experts, weights],
+                &[MetalKernelOutput {
+                    shape: vec![2560],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (GROUPS * 64, 1, 1),
+                (64, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("RPS".into(), TemplateArg::Int(RPS)),
+                        ("NSG".into(), TemplateArg::Int(NSG)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
+
 fn shared_m1_slot_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_SHARED_SLOT").as_deref() == Ok("on"))
@@ -2078,11 +2289,15 @@ fn moe_combine_enabled() -> bool {
     *ENABLED.get_or_init(|| moe_combine_policy(std::env::var("GIGA_MOE_COMBINE").ok().as_deref()))
 }
 
-fn combine_routed_shared_eligible(experts: &Array, weights: &Array, shared: &Array) -> bool {
+fn combine_routed_weights_eligible(experts: &Array, weights: &Array) -> bool {
     experts.shape() == [EXPERTS_PER_TOKEN as i32, 2560]
         && experts.dtype() == Dtype::Bfloat16
         && weights.shape() == [EXPERTS_PER_TOKEN as i32]
         && weights.dtype() == Dtype::Float32
+}
+
+fn combine_routed_shared_eligible(experts: &Array, weights: &Array, shared: &Array) -> bool {
+    combine_routed_weights_eligible(experts, weights)
         && shared.shape() == [2560]
         && shared.dtype() == Dtype::Bfloat16
 }
@@ -2264,6 +2479,47 @@ impl Moe {
             }
             MoeBackend::GatherQmm => self.experts.forward_gather(x, &routing.ids)?,
         };
+        if profile_call.is_none()
+            && self.backend == MoeBackend::GatherQmm
+            && moe_combine_enabled()
+            && q8_shared_metal_enabled()
+            && q8_shared_linear_eligible(&self.shared_expert.down_proj, 2560, 768)
+            && combine_routed_weights_eligible(&experts, &routing.weights)
+        {
+            let fused_hidden = match &shared_hidden {
+                Some(hidden) if hidden.shape() == [768] && hidden.dtype() == Dtype::Bfloat16 => {
+                    Some(hidden.clone())
+                }
+                None if q8_shared_gate_up_eligible(
+                    &self.shared_expert.gate_proj,
+                    &self.shared_expert.up_proj,
+                    x,
+                ) =>
+                {
+                    Some(shared_q8_gate_up(
+                        &self.shared_expert.gate_proj,
+                        &self.shared_expert.up_proj,
+                        x,
+                    )?)
+                }
+                _ => None,
+            };
+            if let Some(hidden) = fused_hidden
+                && q8_shared_down_combine_eligible(
+                    &self.shared_expert.down_proj,
+                    &hidden,
+                    &experts,
+                    &routing.weights,
+                )
+            {
+                return shared_q8_down_combine(
+                    &self.shared_expert.down_proj,
+                    &hidden,
+                    &experts,
+                    &routing.weights,
+                );
+            }
+        }
         if profile_call.is_none() && self.backend == MoeBackend::GatherQmm && moe_combine_enabled()
         {
             let shared = match &shared_hidden {
