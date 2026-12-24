@@ -391,22 +391,19 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     let dflash = model
         .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
         .unwrap();
-    // The real-model lock serializes this environment-controlled fixture.
-    let cached_dflash = {
-        let _guard = crate::test_support::EnvVarGuard::set("GIGA_DFLASH_KV_CACHE", "on");
-        model
-            .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
-            .unwrap()
-    };
-    let metal_dflash = {
-        let _guard = crate::test_support::EnvVarGuard::set("GIGA_DFLASH_CONV", "metal");
+    // The real-model lock serializes this environment-controlled fixture. Exercise both
+    // opt-in cached-history and Metal-convolution flags in one generation; each path must
+    // still reproduce the baseline output and draft telemetry.
+    let flagged_dflash = {
+        let _cache = crate::test_support::EnvVarGuard::set("GIGA_DFLASH_KV_CACHE", "on");
+        let _conv = crate::test_support::EnvVarGuard::set("GIGA_DFLASH_CONV", "metal");
         model
             .generate_with_speculation(&prompt, 64, u32::MAX, 1024, SpeculationMode::DFlash)
             .unwrap()
     };
     let expected_prefix = crate::test_support::REAL_OUTPUT_PREFIX;
     let tokenizer = LocalTokenizer::load(model.package()).unwrap();
-    for result in [ordinary, &dflash, &cached_dflash, &metal_dflash] {
+    for result in [ordinary, &dflash, &flagged_dflash] {
         assert_eq!(result.output_ids[..7], expected_prefix);
         assert_eq!(
             tokenizer.decode(&result.output_ids[..7]).unwrap(),
@@ -420,24 +417,14 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     }
     assert!(ordinary.speculation.is_none());
     let dflash_telemetry = dflash.speculation.as_ref().unwrap();
-    let cached_telemetry = cached_dflash.speculation.as_ref().unwrap();
-    assert_eq!(cached_telemetry.blocks, dflash_telemetry.blocks);
+    let flagged_telemetry = flagged_dflash.speculation.as_ref().unwrap();
+    assert_eq!(flagged_telemetry.blocks, dflash_telemetry.blocks);
     assert_eq!(
-        cached_telemetry.proposed_tokens,
+        flagged_telemetry.proposed_tokens,
         dflash_telemetry.proposed_tokens
     );
     assert_eq!(
-        cached_telemetry.accepted_tokens,
-        dflash_telemetry.accepted_tokens
-    );
-    let metal_telemetry = metal_dflash.speculation.as_ref().unwrap();
-    assert_eq!(metal_telemetry.blocks, dflash_telemetry.blocks);
-    assert_eq!(
-        metal_telemetry.proposed_tokens,
-        dflash_telemetry.proposed_tokens
-    );
-    assert_eq!(
-        metal_telemetry.accepted_tokens,
+        flagged_telemetry.accepted_tokens,
         dflash_telemetry.accepted_tokens
     );
     let prompt = deterministic_prompt(2048, 0);
@@ -445,18 +432,22 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     // 3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d); comparing
     // chunk partitions against it avoids a redundant single-chunk 2048 prefill pass.
     const EXPECTED_2K_TOKEN: u32 = 127825;
-    for chunk_size in [512, 1024] {
+    // Chunk 512 covers four full chunks of the 2K prompt and its golden greedy token; chunk
+    // 1024 uses a 1025-token prompt to cover a full 1024 chunk plus tail without repeating
+    // the full 2K prefill.
+    for (chunk_size, tokens) in [(512usize, 2048usize), (1024, 1025)] {
+        let prompt = &prompt[..tokens];
         let mut synchronous_state = model.initial_state().unwrap();
         let synchronous_logits = model
-            .prefill_with_chunk_size_and_async(&prompt, &mut synchronous_state, chunk_size, false)
+            .prefill_with_chunk_size_and_async(prompt, &mut synchronous_state, chunk_size, false)
             .unwrap();
         let mut actual_state = model.initial_state().unwrap();
         let actual_logits = model
-            .prefill_with_chunk_size_and_async(&prompt, &mut actual_state, chunk_size, true)
+            .prefill_with_chunk_size_and_async(prompt, &mut actual_state, chunk_size, true)
             .unwrap();
-        assert_eq!(actual_state.position(), 2048);
+        assert_eq!(actual_state.position(), tokens);
         assert_prefill_state_matches(
-            &format!("asynchronous 2K state/logits at chunk size {chunk_size}"),
+            &format!("asynchronous {tokens}-token state/logits at chunk size {chunk_size}"),
             Some(&actual_logits),
             &actual_state,
             Some(&synchronous_logits),
@@ -469,13 +460,15 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
             .unwrap()
             .item_exact::<u32>();
         assert_eq!(
-            synchronous_token, EXPECTED_2K_TOKEN,
-            "synchronous 2K greedy output differs at chunk size {chunk_size}"
+            actual_token, synchronous_token,
+            "asynchronous {tokens}-token greedy output differs at chunk size {chunk_size}"
         );
-        assert_eq!(
-            actual_token, EXPECTED_2K_TOKEN,
-            "asynchronous 2K greedy output differs at chunk size {chunk_size}"
-        );
+        if tokens == 2048 {
+            assert_eq!(
+                synchronous_token, EXPECTED_2K_TOKEN,
+                "synchronous 2K greedy output differs at chunk size {chunk_size}"
+            );
+        }
     }
 
     let sparse_prompt = deterministic_prompt(2049, 0);

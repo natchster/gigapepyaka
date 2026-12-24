@@ -1290,12 +1290,15 @@ fn greedy_argmax_enabled() -> bool {
         .get_or_init(|| greedy_argmax_policy(std::env::var("GIGA_GREEDY_ARGMAX").ok().as_deref()))
 }
 
+// Largest length whose 32-block chunk rounding and final block end stay in int32.
+const GREEDY_ARGMAX_MAX_LEN: usize = 0x7fff_ff80;
+
+fn greedy_argmax_shape_supported(ndim: usize, dtype: Dtype, len: usize) -> bool {
+    ndim == 1 && dtype == Dtype::Bfloat16 && (1..=GREEDY_ARGMAX_MAX_LEN).contains(&len)
+}
+
 fn greedy_argmax_eligible(logits: &Array) -> bool {
-    // Keep the shader's 32-block int32 chunk rounding free of overflow.
-    logits.ndim() == 1
-        && logits.dtype() == Dtype::Bfloat16
-        && logits.size() > 0
-        && logits.size() <= 0x7fff_ffe0
+    greedy_argmax_shape_supported(logits.ndim(), logits.dtype(), logits.size())
 }
 
 fn greedy_argmax_uncapped_metal_impl(logits: &Array) -> Result<Array> {
@@ -1513,13 +1516,9 @@ mod tests {
 
     #[test]
     fn greedy_argmax_policy_defaults_on_with_explicit_fallbacks() {
-        assert!(greedy_argmax_policy(None));
-        for enabled in ["on", "1", "true", "metal", "force", "fused"] {
-            assert!(greedy_argmax_policy(Some(enabled)));
-        }
-        for disabled in ["off", "0", "false", "none", "stock", "legacy", "mlx"] {
-            assert!(!greedy_argmax_policy(Some(disabled)));
-        }
+        assert_default_on_metal_policy(greedy_argmax_policy);
+        assert!(greedy_argmax_policy(Some("force")));
+        assert!(!greedy_argmax_policy(Some("none")));
     }
 
     #[test]
@@ -1532,6 +1531,16 @@ mod tests {
         assert!(!greedy_argmax_eligible(&float));
         let empty = ops::zeros_dtype(&[0], Dtype::Bfloat16).unwrap();
         assert!(!greedy_argmax_eligible(&empty));
+        assert!(greedy_argmax_shape_supported(
+            1,
+            Dtype::Bfloat16,
+            GREEDY_ARGMAX_MAX_LEN
+        ));
+        assert!(!greedy_argmax_shape_supported(
+            1,
+            Dtype::Bfloat16,
+            GREEDY_ARGMAX_MAX_LEN + 1
+        ));
     }
 
     fn pack_q8(values: &[u8]) -> Vec<u32> {

@@ -41,6 +41,23 @@ fn greedy_joint_evaluation_selects_argmax_and_rejects_nonfinite_logits() {
 }
 
 #[test]
+fn greedy_candidate_sentinel_and_index_reads() {
+    let sentinel = GreedyCandidate {
+        valid: None,
+        token: Array::from_slice(&[u32::MAX], &[1]),
+    };
+    assert_eq!(
+        sentinel.read().unwrap_err().to_string(),
+        "non-finite logits"
+    );
+    let candidate = GreedyCandidate {
+        valid: None,
+        token: Array::from_slice(&[7_u32], &[1]),
+    };
+    assert_eq!(candidate.read().unwrap(), 7);
+}
+
+#[test]
 fn uncapped_greedy_matches_monotonic_soft_cap_including_infinities_and_ties() {
     for values in [
         vec![-2.0, -2.0, 1.0, 0.0],
