@@ -1798,6 +1798,317 @@ fn m1_fused_gate_up_and_shared_slot_match_stock_at_gigachat_shape_bitwise() {
     );
 }
 
+fn grouped_routed_for_test(
+    gate: GroupedLinear,
+    up: GroupedLinear,
+    down: GroupedLinear,
+) -> RoutedExperts {
+    RoutedExperts {
+        storage: ExpertStorage::Grouped(GroupedExperts {
+            gate_proj: gate,
+            up_proj: up,
+            down_proj: down,
+            zero_index: Array::from_slice(&[0_u32], &[1]),
+        }),
+    }
+}
+
+#[test]
+fn m1_q4_gate_up_with_shared_matches_separate_bitwise() {
+    let gate = grouped_affine_linear_with_seed(9, 768, 2560, 4, 0);
+    let up = grouped_affine_linear_with_seed(9, 768, 2560, 4, 1);
+    let x_values = [
+        (0..2560)
+            .map(|index| ((index * 11) % 37) as f32 * 0.0625 - 1.0)
+            .collect::<Vec<_>>(),
+        (0..2560)
+            .map(|index| match index % 5 {
+                0 => 2.0,
+                1 => -1.5,
+                2 => 0.0,
+                _ => 0.25,
+            })
+            .collect::<Vec<_>>(),
+    ];
+    let ids_values = [[0_u32, 1, 2, 3, 4, 5, 6, 7], [8, 8, 0, 4, 4, 2, 7, 1]];
+    for (scale, bias) in [(0.00015_f32, 0.004_f32), (0.0005, 0.01)] {
+        let shared_gate = q4_linear_with_scale(3, 768, 2560, scale, bias);
+        let shared_up = q4_linear_with_scale(4, 768, 2560, scale, bias);
+        for (values, ids_values) in x_values.iter().zip(ids_values) {
+            let x = bf16_array(values, &[2560]);
+            let ids = Array::from_slice(&ids_values, &[8]);
+            let expected_routed =
+                GroupedLinear::m1_fused_gate_up_q4_fast(&gate, &up, &x, &ids).unwrap();
+            let expected_shared = shared_q4_gate_up(&shared_gate, &shared_up, &x).unwrap();
+            let (routed, shared) = GroupedLinear::m1_fused_gate_up_with_shared_q4(
+                &gate,
+                &up,
+                &x,
+                &ids,
+                &shared_gate,
+                &shared_up,
+            )
+            .unwrap();
+            assert_eq!(
+                routed.to_vec_exact::<bf16>().unwrap(),
+                expected_routed.to_vec_exact::<bf16>().unwrap(),
+                "scale={scale} ids={ids_values:?}"
+            );
+            assert_eq!(
+                shared.to_vec_exact::<bf16>().unwrap(),
+                expected_shared.to_vec_exact::<bf16>().unwrap(),
+                "scale={scale} ids={ids_values:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m1_q4_down_shared_combine_matches_separate_bitwise() {
+    let down = grouped_affine_linear_with_seed(9, 2560, 768, 4, 2);
+    let shared_down = q4_linear_with_scale(5, 2560, 768, 0.0005, 0.01);
+    let hidden_values = (0..8 * 768)
+        .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
+        .collect::<Vec<_>>();
+    let hidden = bf16_array(&hidden_values, &[8, 768]);
+    let shared_hidden_values = (0..768)
+        .map(|index| ((index * 13 + 5) % 23) as f32 * 0.125 - 1.375)
+        .collect::<Vec<_>>();
+    let shared_hidden = bf16_array(&shared_hidden_values, &[768]);
+    let ids_sets = [[0_u32, 1, 2, 3, 4, 5, 6, 7], [7, 7, 4, 0, 4, 8, 1, 2]];
+    let weight_sets = [
+        [0.125_f32, 0.25, 0.5, 0.375, 0.75, 0.125, 0.25, 0.125],
+        [0.0, 1.5, -0.25, 0.375, 0.625, 0.0, 0.5, 0.25],
+    ];
+    for ids_values in ids_sets {
+        let ids = Array::from_slice(&ids_values, &[8]);
+        let routed = down
+            .gather_q4_down_k768(&hidden.expand_dims(1).unwrap(), &ids)
+            .unwrap()
+            .reshape(&[8, 2560])
+            .unwrap();
+        for route_weights in weight_sets {
+            let weights = Array::from_slice(&route_weights, &[8]);
+            let expected =
+                shared_q4_down_combine(&shared_down, &shared_hidden, &routed, &weights).unwrap();
+            let actual = down
+                .m1_q4_down_shared_combine(&shared_down, &hidden, &shared_hidden, &ids, &weights)
+                .unwrap();
+            assert_eq!(actual.shape(), &[2560]);
+            assert_eq!(
+                actual.to_vec_exact::<bf16>().unwrap(),
+                expected.to_vec_exact::<bf16>().unwrap(),
+                "ids={ids_values:?} weights={route_weights:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m1_q8_down_shared_combine_matches_separate_bitwise() {
+    let down = grouped_affine_linear_with_seed(9, 2560, 768, 8, 2);
+    let shared_down = q8_linear_with_scale(5, 2560, 768, 0.0001, 0.001);
+    let hidden_values = (0..8 * 768)
+        .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
+        .collect::<Vec<_>>();
+    let hidden = bf16_array(&hidden_values, &[8, 768]);
+    let shared_hidden_values = (0..768)
+        .map(|index| ((index * 13 + 5) % 23) as f32 * 0.125 - 1.375)
+        .collect::<Vec<_>>();
+    let shared_hidden = bf16_array(&shared_hidden_values, &[768]);
+    let ids_sets = [[0_u32, 1, 2, 3, 4, 5, 6, 7], [7, 7, 4, 0, 4, 8, 1, 2]];
+    let weight_sets = [
+        [0.125_f32, 0.25, 0.5, 0.375, 0.75, 0.125, 0.25, 0.125],
+        [0.0, 1.5, -0.25, 0.375, 0.625, 0.0, 0.5, 0.25],
+    ];
+    for ids_values in ids_sets {
+        let ids = Array::from_slice(&ids_values, &[8]);
+        let routed = down
+            .gather_q8_down_k768(&hidden.expand_dims(1).unwrap(), &ids)
+            .unwrap()
+            .reshape(&[8, 2560])
+            .unwrap();
+        for route_weights in weight_sets {
+            let weights = Array::from_slice(&route_weights, &[8]);
+            let expected =
+                shared_q8_down_combine(&shared_down, &shared_hidden, &routed, &weights).unwrap();
+            let actual = down
+                .m1_q8_down_shared_combine(&shared_down, &hidden, &shared_hidden, &ids, &weights)
+                .unwrap();
+            assert_eq!(actual.shape(), &[2560]);
+            assert_eq!(
+                actual.to_vec_exact::<bf16>().unwrap(),
+                expected.to_vec_exact::<bf16>().unwrap(),
+                "ids={ids_values:?} weights={route_weights:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m1_shared_fused_forward_matches_separate_paths_bitwise() {
+    let values = (0..2560)
+        .map(|index| ((index * 11) % 37) as f32 * 0.0625 - 1.0)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[2560]);
+    let ids_values = [8_u32, 0, 1, 4, 4, 2, 7, 3];
+    let ids = Array::from_slice(&ids_values, &[8]);
+    let route_weights = [0.125_f32, 0.25, 0.5, 0.375, 0.75, 0.125, 0.25, 0.125];
+    let weights = Array::from_slice(&route_weights, &[8]);
+
+    for bits in [4_u8, 8] {
+        let gate = grouped_affine_linear_with_seed(9, 768, 2560, bits as usize, 0);
+        let up = grouped_affine_linear_with_seed(9, 768, 2560, bits as usize, 1);
+        let down = grouped_affine_linear_with_seed(9, 2560, 768, bits as usize, 2);
+        let (shared_gate, shared_up, shared_down) = if bits == 4 {
+            (
+                q4_linear_with_scale(3, 768, 2560, 0.00015, 0.004),
+                q4_linear_with_scale(4, 768, 2560, 0.00015, 0.004),
+                q4_linear_with_scale(5, 2560, 768, 0.0005, 0.01),
+            )
+        } else {
+            (
+                q8_linear_with_scale(3, 768, 2560, 0.00003, 0.0005),
+                q8_linear_with_scale(4, 768, 2560, 0.00003, 0.0005),
+                q8_linear_with_scale(5, 2560, 768, 0.0001, 0.001),
+            )
+        };
+        let expected = if bits == 4 {
+            let routed_hidden =
+                GroupedLinear::m1_fused_gate_up_q4_fast(&gate, &up, &x, &ids).unwrap();
+            let routed = down
+                .gather_q4_down_k768(&routed_hidden.expand_dims(1).unwrap(), &ids)
+                .unwrap()
+                .reshape(&[8, 2560])
+                .unwrap();
+            let shared_hidden = shared_q4_gate_up(&shared_gate, &shared_up, &x).unwrap();
+            shared_q4_down_combine(&shared_down, &shared_hidden, &routed, &weights).unwrap()
+        } else {
+            let routed_hidden = GroupedLinear::m1_fused_gate_up(&gate, &up, &x, &ids).unwrap();
+            let routed = down
+                .gather_q8_down_k768(&routed_hidden.expand_dims(1).unwrap(), &ids)
+                .unwrap()
+                .reshape(&[8, 2560])
+                .unwrap();
+            let shared_hidden = shared_q8_gate_up(&shared_gate, &shared_up, &x).unwrap();
+            shared_q8_down_combine(&shared_down, &shared_hidden, &routed, &weights).unwrap()
+        };
+        let experts = grouped_routed_for_test(gate, up, down);
+        let actual = experts
+            .forward_gather_m1_shared_fused(
+                &x,
+                &ids,
+                &weights,
+                &shared_gate,
+                &shared_up,
+                &shared_down,
+            )
+            .unwrap();
+        assert_eq!(actual.shape(), &[2560]);
+        assert_eq!(
+            actual.to_vec_exact::<bf16>().unwrap(),
+            expected.to_vec_exact::<bf16>().unwrap(),
+            "bits={bits}"
+        );
+    }
+}
+
+#[test]
+fn m1_shared_fused_policy_defaults_on_and_eligibility_checks_shapes() {
+    assert_default_on_metal_policy(m1_shared_fused_policy);
+    let experts = grouped_routed_for_test(
+        grouped_affine_linear_with_seed(2, 768, 2560, 4, 0),
+        grouped_affine_linear_with_seed(2, 768, 2560, 4, 1),
+        grouped_affine_linear_with_seed(2, 2560, 768, 4, 2),
+    );
+    let shared = Mlp {
+        gate_proj: q4_linear(3, 768, 2560),
+        up_proj: q4_linear(4, 768, 2560),
+        down_proj: q4_linear(5, 2560, 768),
+    };
+    let x = bf16_array(&[0.0_f32; 2560], &[2560]);
+    let ids = Array::from_slice(&[0_u32; 8], &[8]);
+    let weights = Array::from_slice(&[0.0_f32; 8], &[8]);
+    assert!(m1_shared_fused_eligible(
+        &experts, &shared, &x, &ids, &weights
+    ));
+    let x_f32 = Array::from_slice(&[0.0_f32; 2560], &[2560]);
+    assert!(!m1_shared_fused_eligible(
+        &experts, &shared, &x_f32, &ids, &weights
+    ));
+    let x_2d = bf16_array(&[0.0_f32; 2560], &[1, 2560]);
+    assert!(!m1_shared_fused_eligible(
+        &experts, &shared, &x_2d, &ids, &weights
+    ));
+    let ids_i32 = Array::from_slice(&[0_i32; 8], &[8]);
+    assert!(!m1_shared_fused_eligible(
+        &experts, &shared, &x, &ids_i32, &weights
+    ));
+    let weights_bf16 = bf16_array(&[0.0_f32; 8], &[8]);
+    assert!(!m1_shared_fused_eligible(
+        &experts,
+        &shared,
+        &x,
+        &ids,
+        &weights_bf16
+    ));
+    let mut wrong_up = experts.clone();
+    if let ExpertStorage::Grouped(grouped) = &mut wrong_up.storage {
+        grouped.up_proj.bits = 8;
+    }
+    assert!(!m1_shared_fused_eligible(
+        &wrong_up, &shared, &x, &ids, &weights
+    ));
+    let mut wrong_count = experts.clone();
+    if let ExpertStorage::Grouped(grouped) = &mut wrong_count.storage {
+        grouped.down_proj = grouped_affine_linear_with_seed(1, 2560, 768, 4, 2);
+    }
+    assert!(!m1_shared_fused_eligible(
+        &wrong_count,
+        &shared,
+        &x,
+        &ids,
+        &weights
+    ));
+    let mut wrong_shared_bits = shared.clone();
+    if let Linear::Affine { bits, .. } = &mut wrong_shared_bits.down_proj {
+        *bits = 8;
+    }
+    assert!(!m1_shared_fused_eligible(
+        &experts,
+        &wrong_shared_bits,
+        &x,
+        &ids,
+        &weights
+    ));
+    let mut wrong_shared_shape = shared.clone();
+    wrong_shared_shape.gate_proj = q4_linear(3, 64, 2560);
+    assert!(!m1_shared_fused_eligible(
+        &experts,
+        &wrong_shared_shape,
+        &x,
+        &ids,
+        &weights
+    ));
+    let mut dense_shared = shared;
+    dense_shared.gate_proj = dense(&[0.0_f32], &[1]);
+    assert!(!m1_shared_fused_eligible(
+        &experts,
+        &dense_shared,
+        &x,
+        &ids,
+        &weights
+    ));
+    let separate = RoutedExperts::new(Vec::new());
+    assert!(!m1_shared_fused_eligible(
+        &separate,
+        &dense_shared,
+        &x,
+        &ids,
+        &weights
+    ));
+}
+
 #[test]
 fn m2_fused_gate_up_and_down_match_separate_stock_rows_bitwise() {
     let gate = grouped_q8_linear(192, 768, 2560);

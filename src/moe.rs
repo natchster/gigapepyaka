@@ -309,6 +309,212 @@ impl GroupedLinear {
         })
     }
 
+    fn m1_q4_down_shared_combine(
+        &self,
+        shared: &Linear,
+        hidden: &Array,
+        shared_hidden: &Array,
+        ids: &Array,
+        route_weights: &Array,
+    ) -> Result<Array> {
+        assert_eq!(self.bits, 4);
+        let experts = self.weight.shape()[0];
+        assert_eq!(self.weight.shape(), [experts, 2560, 96]);
+        assert_eq!(self.scales.shape(), [experts, 2560, 12]);
+        assert_eq!(self.biases.shape(), [experts, 2560, 12]);
+        assert_eq!(self.weight.dtype(), Dtype::Uint32);
+        assert_eq!(self.scales.dtype(), Dtype::Bfloat16);
+        assert_eq!(self.biases.dtype(), Dtype::Bfloat16);
+        let Linear::Affine {
+            weight: shared_w,
+            scales: shared_s,
+            biases: shared_b,
+            bits: 4,
+        } = shared
+        else {
+            return Err(Exception::custom(
+                "shared down fusion requires affine Q4 shared weights",
+            ));
+        };
+        assert_eq!(shared_w.shape(), [2560, 96]);
+        assert_eq!(shared_s.shape(), [2560, 12]);
+        assert_eq!(shared_b.shape(), [2560, 12]);
+        assert_eq!(shared_w.dtype(), Dtype::Uint32);
+        assert_eq!(shared_s.dtype(), Dtype::Bfloat16);
+        assert_eq!(shared_b.dtype(), Dtype::Bfloat16);
+        assert_eq!(hidden.shape(), [8, 768]);
+        assert_eq!(hidden.dtype(), Dtype::Bfloat16);
+        assert_eq!(shared_hidden.shape(), [768]);
+        assert_eq!(shared_hidden.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        assert_eq!(route_weights.shape(), [8]);
+        assert_eq!(route_weights.dtype(), Dtype::Float32);
+        const RPS: i32 = 4;
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_m1_q4_down_shared_combine",
+                    &[
+                        "hidden",
+                        "shared_hidden",
+                        "w",
+                        "scales",
+                        "biases",
+                        "shared_w",
+                        "shared_scales",
+                        "shared_biases",
+                        "ids",
+                        "route_weights",
+                    ],
+                    &["out"],
+                    metal::M1_Q4_DOWN_SHARED_COMBINE,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let mut outputs = unsafe {
+                // SAFETY: each of the nine simdgroups computes one routed slot or the
+                // shared slot for RPS output rows; threadgroup results are published
+                // before lane 0 of simdgroup 0 performs the exact sequential combine.
+                cached.as_ref().unwrap().apply(
+                    &[
+                        hidden,
+                        shared_hidden,
+                        &self.weight,
+                        &self.scales,
+                        &self.biases,
+                        shared_w,
+                        shared_s,
+                        shared_b,
+                        ids,
+                        route_weights,
+                    ],
+                    &[MetalKernelOutput {
+                        shape: vec![2560],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    ((2560 / RPS) * 288, 1, 1),
+                    (288, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        })
+    }
+
+    fn m1_q8_down_shared_combine(
+        &self,
+        shared: &Linear,
+        hidden: &Array,
+        shared_hidden: &Array,
+        ids: &Array,
+        route_weights: &Array,
+    ) -> Result<Array> {
+        assert_eq!(self.bits, 8);
+        let experts = self.weight.shape()[0];
+        assert_eq!(self.weight.shape(), [experts, 2560, 192]);
+        assert_eq!(self.scales.shape(), [experts, 2560, 12]);
+        assert_eq!(self.biases.shape(), [experts, 2560, 12]);
+        assert_eq!(self.weight.dtype(), Dtype::Uint32);
+        assert_eq!(self.scales.dtype(), Dtype::Bfloat16);
+        assert_eq!(self.biases.dtype(), Dtype::Bfloat16);
+        let Linear::Affine {
+            weight: shared_w,
+            scales: shared_s,
+            biases: shared_b,
+            bits: 8,
+        } = shared
+        else {
+            return Err(Exception::custom(
+                "shared down fusion requires affine Q8 shared weights",
+            ));
+        };
+        assert_eq!(shared_w.shape(), [2560, 192]);
+        assert_eq!(shared_s.shape(), [2560, 12]);
+        assert_eq!(shared_b.shape(), [2560, 12]);
+        assert_eq!(shared_w.dtype(), Dtype::Uint32);
+        assert_eq!(shared_s.dtype(), Dtype::Bfloat16);
+        assert_eq!(shared_b.dtype(), Dtype::Bfloat16);
+        assert_eq!(hidden.shape(), [8, 768]);
+        assert_eq!(hidden.dtype(), Dtype::Bfloat16);
+        assert_eq!(shared_hidden.shape(), [768]);
+        assert_eq!(shared_hidden.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        assert_eq!(route_weights.shape(), [8]);
+        assert_eq!(route_weights.dtype(), Dtype::Float32);
+        const RPS: i32 = 2;
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_m1_q8_down_shared_combine",
+                    &[
+                        "hidden",
+                        "shared_hidden",
+                        "w",
+                        "scales",
+                        "biases",
+                        "shared_w",
+                        "shared_scales",
+                        "shared_biases",
+                        "ids",
+                        "route_weights",
+                    ],
+                    &["out"],
+                    metal::M1_Q8_DOWN_SHARED_COMBINE,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let mut outputs = unsafe {
+                // SAFETY: each of the nine simdgroups computes one routed slot or the
+                // shared slot for RPS output rows; threadgroup results are published
+                // before lane 0 of simdgroup 0 performs the exact sequential combine.
+                cached.as_ref().unwrap().apply(
+                    &[
+                        hidden,
+                        shared_hidden,
+                        &self.weight,
+                        &self.scales,
+                        &self.biases,
+                        shared_w,
+                        shared_s,
+                        shared_b,
+                        ids,
+                        route_weights,
+                    ],
+                    &[MetalKernelOutput {
+                        shape: vec![2560],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    ((2560 / RPS) * 288, 1, 1),
+                    (288, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        })
+    }
+
     fn gather_offset_down(&self, x: &Array, ids: &Array) -> Result<Array> {
         self.gather_offset_down_with_tile_rows(x, ids, offset_down_tile_rows(), None)
     }
@@ -981,6 +1187,136 @@ impl GroupedLinear {
         })
     }
 
+    fn m1_fused_gate_up_with_shared_q4(
+        gate: &Self,
+        up: &Self,
+        x: &Array,
+        ids: &Array,
+        shared_gate: &Linear,
+        shared_up: &Linear,
+    ) -> Result<(Array, Array)> {
+        assert_eq!(gate.bits, 4);
+        assert_eq!(up.bits, 4);
+        let experts = gate.weight.shape()[0];
+        for projection in [gate, up] {
+            assert_eq!(projection.weight.shape(), [experts, 768, 320]);
+            assert_eq!(projection.scales.shape(), [experts, 768, 40]);
+            assert_eq!(projection.biases.shape(), projection.scales.shape());
+            assert_eq!(projection.weight.dtype(), Dtype::Uint32);
+            assert_eq!(projection.scales.dtype(), Dtype::Bfloat16);
+            assert_eq!(projection.biases.dtype(), Dtype::Bfloat16);
+        }
+        assert_eq!(x.shape(), [2560]);
+        assert_eq!(x.dtype(), Dtype::Bfloat16);
+        assert_eq!(ids.shape(), [8]);
+        assert_eq!(ids.dtype(), Dtype::Uint32);
+        let (
+            Linear::Affine {
+                weight: shared_w_gate,
+                scales: shared_s_gate,
+                biases: shared_b_gate,
+                bits: 4,
+            },
+            Linear::Affine {
+                weight: shared_w_up,
+                scales: shared_s_up,
+                biases: shared_b_up,
+                bits: 4,
+            },
+        ) = (shared_gate, shared_up)
+        else {
+            return Err(Exception::custom(
+                "shared-slot dispatch requires affine Q4 weights",
+            ));
+        };
+        assert_eq!(shared_w_gate.shape(), [768, 320]);
+        assert_eq!(shared_w_up.shape(), [768, 320]);
+        assert_eq!(shared_s_gate.shape(), [768, 40]);
+        assert_eq!(shared_s_up.shape(), [768, 40]);
+        assert_eq!(shared_b_gate.shape(), [768, 40]);
+        assert_eq!(shared_b_up.shape(), [768, 40]);
+        assert_eq!(shared_w_gate.dtype(), Dtype::Uint32);
+        assert_eq!(shared_w_up.dtype(), Dtype::Uint32);
+        assert_eq!(shared_s_gate.dtype(), Dtype::Bfloat16);
+        assert_eq!(shared_s_up.dtype(), Dtype::Bfloat16);
+        assert_eq!(shared_b_gate.dtype(), Dtype::Bfloat16);
+        assert_eq!(shared_b_up.dtype(), Dtype::Bfloat16);
+        const RPS: i32 = 1;
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        KERNEL.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if cached.is_none() {
+                *cached = Some(MetalKernel::new(
+                    "giga_moe_m1_gate_up_q4_with_shared",
+                    &[
+                        "x",
+                        "w_gate",
+                        "s_gate",
+                        "b_gate",
+                        "w_up",
+                        "s_up",
+                        "b_up",
+                        "ids",
+                        "shared_w_gate",
+                        "shared_s_gate",
+                        "shared_b_gate",
+                        "shared_w_up",
+                        "shared_s_up",
+                        "shared_b_up",
+                    ],
+                    &["hidden", "shared_hidden"],
+                    metal::M1_GATE_UP_Q4_FAST_WITH_SHARED,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?);
+            }
+            let mut outputs = unsafe {
+                // SAFETY: routed slots and the separate shared output have disjoint write ranges.
+                cached.as_ref().unwrap().apply(
+                    &[
+                        x,
+                        &gate.weight,
+                        &gate.scales,
+                        &gate.biases,
+                        &up.weight,
+                        &up.scales,
+                        &up.biases,
+                        ids,
+                        shared_w_gate,
+                        shared_s_gate,
+                        shared_b_gate,
+                        shared_w_up,
+                        shared_s_up,
+                        shared_b_up,
+                    ],
+                    &[
+                        MetalKernelOutput {
+                            shape: vec![8, 768],
+                            dtype: Dtype::Bfloat16,
+                        },
+                        MetalKernelOutput {
+                            shape: vec![768],
+                            dtype: Dtype::Bfloat16,
+                        },
+                    ],
+                    (32, 9 * 768 / RPS, 1),
+                    (32, 2, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                        ..Default::default()
+                    },
+                )?
+            };
+            let shared = outputs.remove(1);
+            let routed = outputs.remove(0);
+            Ok((routed, shared))
+        })
+    }
+
     fn gather_tiled(&self, x: &Array, ids: &Array, lhs_indices: Option<&Array>) -> Result<Array> {
         let tile_rows = tiled_tile_rows(ids.shape()[0], self.weight.shape()[0]);
         self.gather_tiled_with_rows(x, ids, lhs_indices, tile_rows)
@@ -1420,6 +1756,58 @@ impl GroupedExperts {
     fn forward_gather_m1_fused_gate_up(&self, x: &Array, ids: &Array) -> Result<Array> {
         let hidden = self.gather_m1_hidden(x, ids)?;
         self.forward_down(&hidden, ids)
+    }
+
+    fn forward_gather_m1_shared_fused(
+        &self,
+        x: &Array,
+        ids: &Array,
+        weights: &Array,
+        shared_gate: &Linear,
+        shared_up: &Linear,
+        shared_down: &Linear,
+    ) -> Result<Array> {
+        let bits = self.gate_proj.bits;
+        let (hidden, shared_hidden) = if bits == 4 {
+            GroupedLinear::m1_fused_gate_up_with_shared_q4(
+                &self.gate_proj,
+                &self.up_proj,
+                x,
+                ids,
+                shared_gate,
+                shared_up,
+            )?
+        } else if bits == 8 {
+            GroupedLinear::m1_fused_gate_up_with_shared(
+                &self.gate_proj,
+                &self.up_proj,
+                x,
+                ids,
+                shared_gate,
+                shared_up,
+            )?
+        } else {
+            return Err(Exception::custom(
+                "M=1 shared fusion requires affine Q4 or Q8 experts",
+            ));
+        };
+        if bits == 4 {
+            self.down_proj.m1_q4_down_shared_combine(
+                shared_down,
+                &hidden,
+                &shared_hidden,
+                ids,
+                weights,
+            )
+        } else {
+            self.down_proj.m1_q8_down_shared_combine(
+                shared_down,
+                &hidden,
+                &shared_hidden,
+                ids,
+                weights,
+            )
+        }
     }
 
     fn gather_m2_hidden(&self, x: &Array, ids: &Array) -> Result<Array> {
@@ -1866,6 +2254,30 @@ impl RoutedExperts {
                 "M=2 down dispatch requires grouped routed experts",
             )),
             ExpertStorage::Grouped(experts) => experts.down_proj.m2_down_q8(hidden, ids),
+        }
+    }
+
+    fn forward_gather_m1_shared_fused(
+        &self,
+        x: &Array,
+        ids: &Array,
+        weights: &Array,
+        shared_gate: &Linear,
+        shared_up: &Linear,
+        shared_down: &Linear,
+    ) -> Result<Array> {
+        match &self.storage {
+            ExpertStorage::Separate(_) => Err(Exception::custom(
+                "M=1 shared fusion requires grouped routed experts",
+            )),
+            ExpertStorage::Grouped(experts) => experts.forward_gather_m1_shared_fused(
+                x,
+                ids,
+                weights,
+                shared_gate,
+                shared_up,
+                shared_down,
+            ),
         }
     }
 
@@ -2466,6 +2878,85 @@ fn shared_q4_down_combine_with_geometry(
     })
 }
 
+fn m1_shared_fused_policy(value: Option<&str>) -> bool {
+    default_on_metal_policy(value)
+}
+
+fn m1_shared_fused_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        m1_shared_fused_policy(std::env::var("GIGA_MOE_SHARED_FUSED").ok().as_deref())
+    })
+}
+
+fn m1_shared_fused_policy_enabled_for(bits: u8) -> bool {
+    fused_m1_gate_up_enabled()
+        && moe_combine_enabled()
+        && m1_shared_fused_enabled()
+        && match bits {
+            4 => q4_gate_up_metal_enabled() && q4_down_metal_enabled() && q4_shared_metal_enabled(),
+            8 => q8_down_metal_enabled() && q8_shared_metal_enabled() && m1_gate_up_rps(8) == 2,
+            _ => false,
+        }
+}
+
+fn m1_shared_fused_eligible(
+    experts: &RoutedExperts,
+    shared: &Mlp,
+    x: &Array,
+    ids: &Array,
+    weights: &Array,
+) -> bool {
+    let ExpertStorage::Grouped(experts) = &experts.storage else {
+        return false;
+    };
+    let bits = experts.gate_proj.bits;
+    if !matches!(bits, 4 | 8)
+        || experts.up_proj.bits != bits
+        || experts.down_proj.bits != bits
+        || x.shape() != [2560]
+        || x.dtype() != Dtype::Bfloat16
+        || ids.shape() != [8]
+        || ids.dtype() != Dtype::Uint32
+        || weights.shape() != [8]
+        || weights.dtype() != Dtype::Float32
+    {
+        return false;
+    }
+    let packed_gate_up = 2560 * i32::from(bits) / 32;
+    let packed_down = 768 * i32::from(bits) / 32;
+    if !affine_operand_eligible(
+        &experts.gate_proj.weight,
+        &experts.gate_proj.scales,
+        &experts.gate_proj.biases,
+        768,
+        packed_gate_up,
+        40,
+    ) || !affine_operand_eligible(
+        &experts.up_proj.weight,
+        &experts.up_proj.scales,
+        &experts.up_proj.biases,
+        768,
+        packed_gate_up,
+        40,
+    ) || !affine_operand_eligible(
+        &experts.down_proj.weight,
+        &experts.down_proj.scales,
+        &experts.down_proj.biases,
+        2560,
+        packed_down,
+        12,
+    ) {
+        return false;
+    }
+    let expert_count = experts.gate_proj.weight.shape()[0];
+    experts.up_proj.weight.shape()[0] == expert_count
+        && experts.down_proj.weight.shape()[0] == expert_count
+        && shared_affine_linear_eligible(&shared.gate_proj, bits, 768, 2560)
+        && shared_affine_linear_eligible(&shared.up_proj, bits, 768, 2560)
+        && shared_affine_linear_eligible(&shared.down_proj, bits, 2560, 768)
+}
+
 fn shared_m1_slot_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("GIGA_MOE_SHARED_SLOT").as_deref() == Ok("on"))
@@ -2650,6 +3141,27 @@ impl Moe {
             &[&routing.ids, &routing.weights],
             total_start,
         )?;
+        if profile_call.is_none()
+            && self.backend == MoeBackend::GatherQmm
+            && m1_shared_fused_enabled()
+            && m1_shared_fused_eligible(
+                &self.experts,
+                &self.shared_expert,
+                x,
+                &routing.ids,
+                &routing.weights,
+            )
+            && m1_shared_fused_policy_enabled_for(self.shared_expert.gate_proj.bits())
+        {
+            return self.experts.forward_gather_m1_shared_fused(
+                x,
+                &routing.ids,
+                &routing.weights,
+                &self.shared_expert.gate_proj,
+                &self.shared_expert.up_proj,
+                &self.shared_expert.down_proj,
+            );
+        }
         let mut shared_hidden = None;
         let experts = match self.backend {
             MoeBackend::Legacy => {
