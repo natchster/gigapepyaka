@@ -386,9 +386,8 @@ fn fused_prepare_default_covers_only_the_validated_prompt_ranges() {
     assert!(fused_prefill_prologue_enabled(2048, 2048, false, 8));
     assert!(fused_prefill_prologue_enabled(2048, 2048, false, 6));
     assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 4));
-    assert!(fused_prefill_prologue_enabled(1024, 1024, true, 4));
-    for bits in [6, 8] {
-        assert!(!fused_prefill_prologue_enabled(1024, 1024, true, bits));
+    for bits in [4, 6, 8] {
+        assert!(fused_prefill_prologue_enabled(1024, 1024, true, bits));
     }
     assert!(fused_prefill_prologue_enabled(2048, 2048, true, 8));
 }
@@ -549,7 +548,6 @@ fn metal_output_norm_default_covers_cold_19_and_single_chunk_2048() {
         (128, 128, false),
         (2048, 1024, false),
         (1024, 2048, true),
-        (1024, 1024, true),
     ] {
         assert!(!metal_output_norm_default(
             tokens,
@@ -580,9 +578,10 @@ fn metal_output_norm_default_covers_lower_bit_warm_single_chunks() {
         assert!(!metal_output_norm_default(1024, 2048, true, bits));
         assert!(!metal_output_norm_default(2048, 1024, true, bits));
     }
-    for tokens in [128, 512, 1024] {
-        assert!(!metal_output_norm_default(tokens, tokens, true, 8));
+    for tokens in [512, 1024] {
+        assert!(metal_output_norm_default(tokens, tokens, true, 8));
     }
+    assert!(!metal_output_norm_default(128, 128, true, 8));
 }
 
 #[test]
