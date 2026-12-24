@@ -560,7 +560,7 @@ if (lane < Hv / Hk) {
     float log_decay = -(rate * softplus);
     decay[index] = LOG_DECAY ? log_decay : metal::precise::exp(log_decay);
     bfloat x = b[index];
-    bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(x)));
+    bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::precise::exp(metal::abs(x)));
     beta[index] = x < 0 ? y : bfloat(1.0f) - y;
 }
 "#;

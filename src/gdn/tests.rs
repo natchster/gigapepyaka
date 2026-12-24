@@ -377,16 +377,20 @@ fn fused_prepare_default_covers_only_the_validated_prompt_ranges() {
             "tokens={tokens}"
         );
     }
-    assert!(!fused_prefill_prologue_enabled(1024, 1024, false, 8));
     assert!(!fused_prefill_prologue_enabled(512, 2048, false, 8));
     assert!(!fused_prefill_prologue_enabled(1024, 2048, false, 8));
     assert!(!fused_prefill_prologue_enabled(2048, 1024, false, 8));
+    for bits in [4, 6, 8] {
+        assert!(fused_prefill_prologue_enabled(1024, 1024, false, bits));
+    }
     assert!(fused_prefill_prologue_enabled(2048, 2048, false, 8));
     assert!(fused_prefill_prologue_enabled(2048, 2048, false, 6));
     assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 4));
-    assert!(fused_prefill_prologue_enabled(2048, 2048, true, 8));
     assert!(fused_prefill_prologue_enabled(1024, 1024, true, 4));
-    assert!(!fused_prefill_prologue_enabled(1024, 1024, true, 6));
+    for bits in [6, 8] {
+        assert!(!fused_prefill_prologue_enabled(1024, 1024, true, bits));
+    }
+    assert!(fused_prefill_prologue_enabled(2048, 2048, true, 8));
 }
 
 #[test]
@@ -534,13 +538,15 @@ fn mapped_convolution_default_is_cold_single_chunk_19_or_512_only() {
 fn metal_output_norm_default_covers_cold_19_and_single_chunk_2048() {
     assert!(metal_output_norm_default(19, 19, false, 8));
     assert!(metal_output_norm_default(2048, 2048, true, 8));
-    assert!(metal_output_norm_default(2048, 2048, false, 8));
+    for tokens in [512, 1024, 2048] {
+        assert!(metal_output_norm_default(tokens, tokens, false, 8));
+    }
     for (tokens, prompt_tokens, warm_prefill) in [
         (19, 19, true),
         (18, 18, false),
         (20, 20, false),
         (19, 38, false),
-        (512, 512, false),
+        (128, 128, false),
         (2048, 1024, false),
         (1024, 2048, true),
         (1024, 1024, true),
