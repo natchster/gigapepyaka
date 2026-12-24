@@ -522,17 +522,30 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     assert_eq!(actual.proposed_tokens, expected.proposed_tokens);
     assert_eq!(actual.accepted_tokens, expected.accepted_tokens);
 
-    let mut invalid_prompt = prompt[..1025].to_vec();
-    invalid_prompt[1024] = crate::engine::VOCAB_SIZE;
+    // A short chunk still exercises failure after one complete async chunk while avoiding
+    // a redundant 1K/2K prefill just to verify the preserved prefix state.
+    const FAILED_PREFIX_TOKENS: usize = 64;
+    let mut invalid_prompt = prompt[..=FAILED_PREFIX_TOKENS].to_vec();
+    invalid_prompt[FAILED_PREFIX_TOKENS] = crate::engine::VOCAB_SIZE;
     let mut failed_state = model.initial_state().unwrap();
     let error = model
-        .prefill_with_chunk_size_and_async(&invalid_prompt, &mut failed_state, 1024, true)
+        .prefill_with_chunk_size_and_async(
+            &invalid_prompt,
+            &mut failed_state,
+            FAILED_PREFIX_TOKENS,
+            true,
+        )
         .unwrap_err();
     assert!(error.to_string().contains("outside vocabulary"), "{error}");
-    assert_eq!(failed_state.position(), 1024);
+    assert_eq!(failed_state.position(), FAILED_PREFIX_TOKENS);
     let mut prefix_state = model.initial_state().unwrap();
     let _prefix_logits = model
-        .prefill_with_chunk_size_and_async(&prompt[..1024], &mut prefix_state, 1024, false)
+        .prefill_with_chunk_size_and_async(
+            &prompt[..FAILED_PREFIX_TOKENS],
+            &mut prefix_state,
+            FAILED_PREFIX_TOKENS,
+            false,
+        )
         .unwrap();
     assert_prefill_state_matches(
         "failed async prefill preserved prefix state",

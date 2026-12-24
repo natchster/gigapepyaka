@@ -739,17 +739,22 @@ fn metal_output_norm_default(
     warm_prefill: bool,
     quantization_bits: u8,
 ) -> bool {
-    (!warm_prefill && tokens == 19 && prompt_tokens == 19)
-        || (warm_prefill && tokens == 2048 && prompt_tokens == 2048)
-        || (warm_prefill
-            && tokens == prompt_tokens
-            && ((quantization_bits != 8 && matches!(tokens, 128 | 512 | 1024))
-                || (quantization_bits == 8 && matches!(tokens, 512 | 1024))))
-        || (!warm_prefill
-            && tokens == prompt_tokens
-            && ((quantization_bits == 4 && matches!(tokens, 128 | 512 | 1024 | 2048))
-                || (quantization_bits == 6 && matches!(tokens, 128 | 2048))
-                || (quantization_bits == 8 && matches!(tokens, 512 | 1024 | 2048))))
+    let single_chunk = tokens == prompt_tokens;
+    let warm_single = warm_prefill
+        && single_chunk
+        && (matches!(tokens, 512 | 1024) || (quantization_bits != 8 && tokens == 128));
+    let cold_single = !warm_prefill
+        && single_chunk
+        && match quantization_bits {
+            4 => matches!(tokens, 128 | 512 | 1024 | 2048),
+            6 => matches!(tokens, 128 | 2048),
+            8 => matches!(tokens, 512 | 1024 | 2048),
+            _ => false,
+        };
+    (!warm_prefill && single_chunk && tokens == 19)
+        || (warm_prefill && single_chunk && tokens == 2048)
+        || warm_single
+        || cold_single
 }
 
 fn legacy_convolution_enabled() -> bool {
@@ -1032,11 +1037,10 @@ fn fused_prefill_prologue_enabled(
         (96..=176).contains(&tokens)
             || (256..=384).contains(&tokens)
             || (tokens == 512 && prompt_tokens == 512)
-            || (warm_prefill && tokens == 2048 && prompt_tokens == 2048)
-            || (warm_prefill && tokens == 1024 && prompt_tokens == 1024)
-            || (!warm_prefill
-                && tokens == prompt_tokens
-                && (tokens == 1024 || (matches!(quantization_bits, 6 | 8) && tokens == 2048))),
+            || (tokens == 1024 && prompt_tokens == 1024)
+            || (tokens == 2048
+                && prompt_tokens == 2048
+                && (warm_prefill || matches!(quantization_bits, 6 | 8))),
     )
 }
 
