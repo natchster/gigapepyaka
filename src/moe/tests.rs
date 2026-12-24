@@ -2431,7 +2431,7 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
         );
         assert_eq!(
             prefer_stock_rhs(8, tokens, false),
-            tokens == 512,
+            matches!(tokens, 128 | 512),
             "tokens={tokens}"
         );
         assert_eq!(
@@ -2453,7 +2453,7 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
         );
         assert_eq!(
             prefer_stock_rhs(8, tokens, false),
-            matches!(tokens, 512 | 1024),
+            matches!(tokens, 128 | 512 | 1024),
             "tokens={tokens}"
         );
     }
@@ -2499,26 +2499,23 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(gather_rhs_enabled(2048, true));
     assert!(!prefer_stock_rhs(8, 2048, false));
     assert!(prefer_stock_rhs(8, 2048, true));
-    assert!(!prefer_stock_rhs(8, 128, false));
+    assert!(prefer_stock_rhs(8, 128, false));
     assert!(prefer_stock_rhs(8, 128, true));
     assert!(prefer_stock_rhs(4, 128, false));
     assert!(prefer_stock_rhs(4, 128, true));
-    assert!(!stock_offset_all_enabled(128, false));
+    assert!(stock_offset_all_enabled(128, false));
     assert!(stock_offset_all_enabled(128, true));
     assert_eq!(mpp_q8_sgs(128), 2);
     assert_eq!(mpp_q8_sgs(512), 4);
     assert_eq!(mpp_q8_sgs(1024), 4);
-    assert!(mpp_q8_policy(None, 128, true));
-    assert!(!mpp_q8_policy(None, 128, false));
-    assert!(mpp_q8_policy(None, 512, true));
-    assert!(mpp_q8_policy(None, 1024, true));
-    assert!(mpp_q8_policy(None, 1024, false));
-    assert!(!mpp_q8_policy(None, 2048, true));
-    assert!(!mpp_q8_policy(None, 2048, false));
-    assert!(mpp_q8_policy(None, 512, false));
-    assert!(mpp_q8_policy(Some(true), 2048, true));
-    assert!(mpp_q8_policy(Some(true), 512, false));
-    assert!(!mpp_q8_policy(Some(false), 1024, true));
+    assert!(mpp_q8_policy(None, 128));
+    assert!(mpp_q8_policy(None, 512));
+    assert!(mpp_q8_policy(None, 1024));
+    assert!(!mpp_q8_policy(None, 2048));
+    assert!(mpp_q8_policy(Some(true), 2048));
+    assert!(mpp_q8_policy(Some(true), 512));
+    assert!(!mpp_q8_policy(Some(false), 128));
+    assert!(!mpp_q8_policy(Some(false), 1024));
     assert!(mpp_q4_policy(None, 512));
     assert!(mpp_q4_policy(None, 1024));
     assert!(mpp_q4_policy(None, 2048));
