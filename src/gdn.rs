@@ -194,6 +194,17 @@ impl GatedDeltaNet {
             let qkvz = parts.remove(0);
             return Ok((qkvz, ba));
         }
+        if self.shape == GatedDeltaNetShape::GIGACHAT4
+            && self.weights.in_proj_qkvz.bits() == 4
+            && gdn_qkvz_ba_enabled()
+            && let Some((qkvz, ba)) = crate::ops::dense_qmv_affine_ba(
+                &self.weights.in_proj_qkvz,
+                &self.weights.in_proj_ba,
+                x,
+            )?
+        {
+            return Ok((qkvz, ba));
+        }
         Ok((
             self.weights.in_proj_qkvz.forward(x)?,
             self.weights.in_proj_ba.forward(x)?,
@@ -884,6 +895,18 @@ fn direct_convolution_chunk(
         conv1d_weight,
         direct_convolution_vec4_enabled(),
     )
+}
+
+fn gdn_qkvz_ba_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+fn gdn_qkvz_ba_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| gdn_qkvz_ba_policy(std::env::var("GIGA_GDN_QKVZ_BA").ok().as_deref()))
 }
 
 fn packed_input_projection(weights: &GatedDeltaNetWeights) -> Option<Linear> {

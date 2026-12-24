@@ -2400,3 +2400,59 @@ fn gigachat4_shape_matches_legacy_projection_dimensions() {
     assert_eq!(shape.value_size(), 4_096);
     assert_eq!(shape.head_repeat(), 2);
 }
+
+#[test]
+fn gdn_qkvz_ba_policy_defaults_on_with_explicit_fallbacks() {
+    crate::test_support::assert_default_on_metal_policy(gdn_qkvz_ba_policy);
+    assert!(!gdn_qkvz_ba_policy(Some("none")));
+}
+
+#[test]
+fn fused_gigachat_input_projection_matches_separate_stock_outputs() {
+    let shape = GatedDeltaNetShape::GIGACHAT4;
+    let groups = shape.hidden_size / 64;
+    let weights = GatedDeltaNetWeights {
+        in_proj_qkvz: Linear::Affine {
+            weight: ops::zeros_dtype(
+                &[shape.qkvz_size(), shape.hidden_size * 4 / 32],
+                Dtype::Uint32,
+            )
+            .unwrap(),
+            scales: ops::zeros_dtype(&[shape.qkvz_size(), groups], Dtype::Bfloat16).unwrap(),
+            biases: ops::zeros_dtype(&[shape.qkvz_size(), groups], Dtype::Bfloat16).unwrap(),
+            bits: 4,
+        },
+        in_proj_ba: dense(
+            &diverse_values(
+                shape.ba_size() as usize * shape.hidden_size as usize,
+                0x1234,
+            ),
+            &[shape.ba_size(), shape.hidden_size],
+        ),
+        conv1d_weight: Array::zeros::<bf16>(&[shape.mixed_size(), 1, GDN_CONV_KERNEL_SIZE])
+            .unwrap(),
+        a_log: Array::zeros::<bf16>(&[shape.num_value_heads]).unwrap(),
+        dt_bias: Array::zeros::<bf16>(&[shape.num_value_heads]).unwrap(),
+        norm_weight: Array::zeros::<bf16>(&[shape.head_dim]).unwrap(),
+        out_proj: Linear::Dense {
+            weight: Array::zeros::<bf16>(&[shape.hidden_size, shape.value_size()]).unwrap(),
+        },
+    };
+    let layer = GatedDeltaNet::new(weights, shape);
+    let x = bf16_array(
+        &diverse_values(shape.hidden_size as usize, 0x5678),
+        &[shape.hidden_size],
+    );
+    let (qkvz, ba) = layer.project_input_parts(&x).unwrap();
+    let expected_qkvz = layer.weights.in_proj_qkvz.forward_stock(&x).unwrap();
+    let expected_ba = layer.weights.in_proj_ba.forward_stock(&x).unwrap();
+    assert_eq!(qkvz.shape(), [shape.qkvz_size()]);
+    assert_eq!(ba.shape(), [shape.ba_size()]);
+    assert_eq!(
+        qkvz.to_vec_exact::<bf16>().unwrap(),
+        expected_qkvz.to_vec_exact::<bf16>().unwrap()
+    );
+    let ba_values = ba.to_vec_exact::<bf16>().unwrap();
+    assert_eq!(ba_values, expected_ba.to_vec_exact::<bf16>().unwrap());
+    assert!(ba_values.iter().any(|value| *value != bf16::ZERO));
+}

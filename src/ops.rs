@@ -265,6 +265,128 @@ fn dense_qmv_forward(linear: &Linear, x: &Array) -> Result<Array> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct DenseQmvAffineBaShape {
+    inputs: i32,
+    outputs: i32,
+    ba_outputs: i32,
+}
+
+fn dense_qmv_affine_ba_shape(
+    affine: &Linear,
+    ba: &Linear,
+    x: &Array,
+) -> Option<DenseQmvAffineBaShape> {
+    let DenseQmvShape {
+        bits,
+        inputs,
+        outputs,
+    } = dense_qmv_shape(affine, x)?;
+    if bits != 4 || inputs != 2560 {
+        return None;
+    }
+    let Linear::Dense { weight } = ba else {
+        return None;
+    };
+    let ba_outputs = 64;
+    if weight.dtype() != Dtype::Bfloat16 || weight.shape() != [ba_outputs, inputs] {
+        return None;
+    }
+    Some(DenseQmvAffineBaShape {
+        inputs,
+        outputs,
+        ba_outputs,
+    })
+}
+
+fn dense_qmv_affine_ba_forward(affine: &Linear, ba: &Linear, x: &Array) -> Result<(Array, Array)> {
+    let shape = dense_qmv_affine_ba_shape(affine, ba, x).ok_or_else(|| {
+        Exception::custom("fused dense QMV requires GIGACHAT4 affine and BF16 projections")
+    })?;
+    let Linear::Affine {
+        weight,
+        scales,
+        biases,
+        ..
+    } = affine
+    else {
+        unreachable!();
+    };
+    let Linear::Dense { weight: ba_weight } = ba else {
+        unreachable!();
+    };
+    let DenseQmvAffineBaShape {
+        inputs,
+        outputs,
+        ba_outputs,
+    } = shape;
+    let mut qkvz_shape = x.shape().to_vec();
+    *qkvz_shape.last_mut().unwrap() = outputs;
+    let mut ba_shape = x.shape().to_vec();
+    *ba_shape.last_mut().unwrap() = ba_outputs;
+    let threadgroups = (outputs + ba_outputs) / 2;
+    thread_local! {
+        static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+    }
+    KERNEL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(fast::MetalKernel::new(
+                "giga_dense_qmv_ba",
+                &["w", "scales", "biases", "x", "ba_weight"],
+                &["y", "ba"],
+                metal::DENSE_QMV_BA,
+                fast::MetalKernelOptions {
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let results = unsafe {
+            // SAFETY: affine and BA simdgroups write disjoint output rows; each lane
+            // reads only its fixed input window, affine rows, and dense BA row.
+            slot.as_ref().unwrap().apply(
+                &[weight, scales, biases, x, ba_weight],
+                &[
+                    fast::MetalKernelOutput {
+                        shape: qkvz_shape,
+                        dtype: Dtype::Bfloat16,
+                    },
+                    fast::MetalKernelOutput {
+                        shape: ba_shape,
+                        dtype: Dtype::Bfloat16,
+                    },
+                ],
+                (threadgroups * 64, 1, 1),
+                (64, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("K".into(), fast::TemplateArg::Int(inputs)),
+                        ("NA".into(), fast::TemplateArg::Int(outputs)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        let mut results = results.into_iter();
+        Ok((
+            results.next().expect("fused qkvz output"),
+            results.next().expect("fused ba output"),
+        ))
+    })
+}
+
+pub(crate) fn dense_qmv_affine_ba(
+    affine: &Linear,
+    ba: &Linear,
+    x: &Array,
+) -> Result<Option<(Array, Array)>> {
+    if !dense_qmv_enabled() || dense_qmv_affine_ba_shape(affine, ba, x).is_none() {
+        return Ok(None);
+    }
+    dense_qmv_affine_ba_forward(affine, ba, x).map(Some)
+}
+
 fn mpp_q8_dense_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1901,5 +2023,127 @@ mod tests {
             weight: ops::zeros_dtype(&[2, 512], Dtype::Bfloat16).unwrap(),
         };
         assert!(!dense_qmv_eligible(&dense, &x));
+    }
+
+    #[test]
+    fn dense_qmv_affine_ba_matches_stock_bitwise() {
+        let inputs = 2560_i32;
+        let affine_outputs = 32_i32;
+        let ba_outputs = 64_i32;
+        for bits in [4_u8] {
+            let affine_values = (0..affine_outputs as usize * inputs as usize)
+                .map(|index| dense_qmv_noise(0x0a11_ce01, index))
+                .collect::<Vec<_>>();
+            let affine_weights = bf16_array(&affine_values, &[affine_outputs, inputs]);
+            let (weight, scales, biases) = ops::quantize(
+                &affine_weights,
+                ops::QuantizeOptions {
+                    mode: ops::QuantizationMode::Affine,
+                    group_size: Some(64),
+                    bits: Some(i32::from(bits)),
+                },
+            )
+            .unwrap();
+            let biases = biases.expect("affine quantization returns biases");
+            let affine = Linear::Affine {
+                weight,
+                scales,
+                biases,
+                bits,
+            };
+            for case in 0..4 {
+                let x_values = (0..inputs as usize)
+                    .map(|index| match case {
+                        0 => dense_qmv_noise(0x1a2b_3c4d, index),
+                        1 => 0.0,
+                        2 => {
+                            if index % 2 == 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        }
+                        _ => dense_qmv_noise(0x33aa_55cc, index) * 16.0,
+                    })
+                    .collect::<Vec<_>>();
+                let ba_values = (0..ba_outputs as usize * inputs as usize)
+                    .map(|index| match case {
+                        0 => dense_qmv_noise(0x4c5d_6e7f, index),
+                        1 => 0.0,
+                        2 => match index % 3 {
+                            0 => 0.5,
+                            1 => -0.5,
+                            _ => 1.0,
+                        },
+                        _ => dense_qmv_noise(0x7788_99aa, index) * 16.0,
+                    })
+                    .collect::<Vec<_>>();
+                let ba = Linear::Dense {
+                    weight: bf16_array(&ba_values, &[ba_outputs, inputs]),
+                };
+                for shape in [vec![inputs], vec![1, inputs]] {
+                    let x = bf16_array(&x_values, &shape);
+                    let expected_affine = affine.forward_stock(&x).unwrap();
+                    let expected_ba = ba.forward_stock(&x).unwrap();
+                    let (actual_affine, actual_ba) =
+                        dense_qmv_affine_ba_forward(&affine, &ba, &x).unwrap();
+                    let mut expected_shape = shape.clone();
+                    *expected_shape.last_mut().unwrap() = affine_outputs;
+                    assert_eq!(actual_affine.shape(), expected_shape);
+                    assert_eq!(
+                        actual_affine.to_vec_exact::<bf16>().unwrap(),
+                        expected_affine.to_vec_exact::<bf16>().unwrap(),
+                        "affine bits={bits} case={case} shape={shape:?}"
+                    );
+                    let mut expected_ba_shape = shape.clone();
+                    *expected_ba_shape.last_mut().unwrap() = ba_outputs;
+                    assert_eq!(actual_ba.shape(), expected_ba_shape);
+                    assert_eq!(
+                        actual_ba.to_vec_exact::<bf16>().unwrap(),
+                        expected_ba.to_vec_exact::<bf16>().unwrap(),
+                        "ba bits={bits} case={case} shape={shape:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_qmv_affine_ba_eligibility_requires_gigachat_shape_and_dense_bf16_ba() {
+        let x = ops::zeros_dtype(&[2560], Dtype::Bfloat16).unwrap();
+        let affine = zero_affine(2, 2560, 4);
+        let ba = Linear::Dense {
+            weight: Array::zeros::<bf16>(&[64, 2560]).unwrap(),
+        };
+        assert!(dense_qmv_affine_ba_shape(&affine, &ba, &x).is_some());
+        assert!(dense_qmv_affine_ba_shape(&zero_affine(2, 2560, 8), &ba, &x).is_none());
+        assert!(
+            dense_qmv_affine_ba_shape(
+                &affine,
+                &ba,
+                &ops::zeros_dtype(&[1, 2560], Dtype::Bfloat16).unwrap()
+            )
+            .is_some()
+        );
+        let x_512 = ops::zeros_dtype(&[512], Dtype::Bfloat16).unwrap();
+        let ba_512 = Linear::Dense {
+            weight: Array::zeros::<bf16>(&[64, 512]).unwrap(),
+        };
+        assert!(dense_qmv_affine_ba_shape(&zero_affine(2, 512, 8), &ba_512, &x_512).is_none());
+        let ba_rows = Linear::Dense {
+            weight: Array::zeros::<bf16>(&[32, 2560]).unwrap(),
+        };
+        assert!(dense_qmv_affine_ba_shape(&affine, &ba_rows, &x).is_none());
+        let ba_float = Linear::Dense {
+            weight: ops::zeros_dtype(&[64, 2560], Dtype::Float32).unwrap(),
+        };
+        assert!(dense_qmv_affine_ba_shape(&affine, &ba_float, &x).is_none());
+        assert!(dense_qmv_affine_ba_shape(&affine, &zero_affine(64, 2560, 8), &x).is_none());
+        assert!(dense_qmv_affine_ba_shape(&zero_affine(3, 2560, 8), &ba, &x).is_none());
+        assert!(dense_qmv_affine_ba_shape(&zero_affine(2, 2560, 6), &ba, &x).is_none());
+        let x_batch = ops::zeros_dtype(&[2, 2560], Dtype::Bfloat16).unwrap();
+        assert!(dense_qmv_affine_ba_shape(&affine, &ba, &x_batch).is_none());
+        let x_float = ops::zeros_dtype(&[2560], Dtype::Float32).unwrap();
+        assert!(dense_qmv_affine_ba_shape(&affine, &ba, &x_float).is_none());
     }
 }
