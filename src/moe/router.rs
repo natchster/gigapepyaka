@@ -25,6 +25,33 @@ pub enum RouterEpsilon {
     Official,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FusedBatchMode {
+    #[default]
+    Off,
+    All,
+    Qualified(u8),
+}
+
+impl FusedBatchMode {
+    fn selects(self, tokens: i32, warm_prefill: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Qualified(bits) => fused_batch_default(bits, tokens, warm_prefill),
+        }
+    }
+}
+
+pub(super) fn fused_batch_default(bits: u8, tokens: i32, warm_prefill: bool) -> bool {
+    warm_prefill
+        && match bits {
+            4 => tokens > 0 && tokens <= 1024,
+            8 => tokens > 0 && tokens <= 128,
+            _ => false,
+        }
+}
+
 /// GigaChat4's bias-free router projection and selection-only correction bias.
 #[derive(Debug, Clone)]
 pub struct Router {
@@ -37,6 +64,7 @@ pub struct Router {
     cache_fp32_weight: bool,
     cache_decode_fp32: bool,
     fused_select: bool,
+    fused_batch: FusedBatchMode,
     fused_gemv: bool,
 }
 
@@ -51,6 +79,7 @@ impl Router {
             cache_fp32_weight: true,
             cache_decode_fp32: true,
             fused_select: false,
+            fused_batch: FusedBatchMode::Off,
             fused_gemv: false,
         }
     }
@@ -69,6 +98,10 @@ impl Router {
 
     pub(super) fn set_fused_select(&mut self, enabled: bool) {
         self.fused_select = enabled;
+    }
+
+    pub(super) fn set_fused_batch_mode(&mut self, mode: FusedBatchMode) {
+        self.fused_batch = mode;
     }
 
     pub(super) fn set_fused_gemv(&mut self, enabled: bool) {
@@ -172,6 +205,17 @@ impl Router {
 
     /// Routes a `[tokens, hidden]` chunk without mixing expert axes across tokens.
     pub fn route_chunk(&self, x: &Array) -> Result<Routing> {
+        let tokens = x.shape().first().copied().unwrap_or(0);
+        self.route_chunk_impl(x, self.fused_batch.selects(tokens, true))
+    }
+
+    /// Routes a prefill chunk, qualifying the fused batch selector by warm state and size.
+    pub(super) fn route_chunk_regime(&self, x: &Array, warm_prefill: bool) -> Result<Routing> {
+        let tokens = x.shape().first().copied().unwrap_or(0);
+        self.route_chunk_impl(x, self.fused_batch.selects(tokens, warm_prefill))
+    }
+
+    fn route_chunk_impl(&self, x: &Array, fused_batch: bool) -> Result<Routing> {
         if x.ndim() != 2 {
             return Err(Exception::custom(
                 "router chunk input must have shape [tokens, hidden]",
@@ -180,8 +224,14 @@ impl Router {
         let logits = x
             .as_dtype(Dtype::Float32)?
             .matmul(self.fp32_weight(false)?.t())?;
+        let bias = self.fp32_bias(false)?;
+        if self.fused_select && fused_batch && fused_route_select_batch_eligible(&logits, &bias) {
+            let routing = fused_route_select_batch(&logits, &bias, self.epsilon)?;
+            record_route_stats(&routing.ids)?;
+            return Ok(routing);
+        }
         let scores = nn::sigmoid(logits)?;
-        let scores_for_choice = scores.add(self.fp32_bias(false)?)?;
+        let scores_for_choice = scores.add(bias)?;
         let partitioned =
             ops::argpartition_axis(-scores_for_choice, (EXPERTS_PER_TOKEN - 1) as i32, -1)?;
         let ids = partitioned.try_index((.., ..EXPERTS_PER_TOKEN as i32))?;
@@ -403,6 +453,17 @@ pub(super) fn prewarm_fused_route_select() {
     });
 }
 
+pub(super) fn prewarm_fused_route_select_batch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let logits = Array::from_slice(&[0.0_f32; 192], &[1, 192]);
+        let bias = Array::from_slice(&[0.0_f32; 192], &[192]);
+        if let Ok(routing) = fused_route_select_batch(&logits, &bias, RouterEpsilon::Legacy) {
+            let _ = transforms::eval([&routing.scores, &routing.ids, &routing.weights]);
+        }
+    });
+}
+
 pub(super) fn fused_route_select(
     logits: &Array,
     bias: &Array,
@@ -465,6 +526,86 @@ pub(super) fn fused_route_select(
                     },
                 ],
                 (32, 1, 1),
+                (32, 1, 1),
+                fast::MetalKernelApplyOptions::default(),
+            )?
+        };
+        Ok(Routing {
+            scores: outputs.remove(0),
+            ids: outputs.remove(0),
+            weights: outputs.remove(0),
+        })
+    })
+}
+
+fn fused_route_select_batch_eligible(logits: &Array, bias: &Array) -> bool {
+    let shape = logits.shape();
+    shape.len() == 2
+        && shape[0] > 0
+        && shape[1] >= EXPERTS_PER_TOKEN as i32
+        && logits.dtype() == Dtype::Float32
+        && bias.shape() == [shape[1]]
+        && bias.dtype() == Dtype::Float32
+}
+
+pub(super) fn fused_route_select_batch(
+    logits: &Array,
+    bias: &Array,
+    epsilon: RouterEpsilon,
+) -> Result<Routing> {
+    if !fused_route_select_batch_eligible(logits, bias) {
+        return Err(Exception::custom(
+            "fused batch routing selection requires [rows, experts] FP32 logits and [experts] FP32 bias with at least eight experts",
+        ));
+    }
+    let shape = logits.shape();
+    let rows = shape[0];
+    let experts = shape[1];
+    let official = epsilon == RouterEpsilon::Official;
+    thread_local! {
+        static KERNELS: RefCell<Vec<((i32, bool), MetalKernel)>> = const { RefCell::new(Vec::new()) };
+    }
+    KERNELS.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        let key = (experts, official);
+        let position = match cached.iter().position(|(entry, _)| *entry == key) {
+            Some(position) => position,
+            None => {
+                let source = metal::route_select_batch_source(experts as usize, official);
+                let kernel = MetalKernel::new(
+                    "giga_moe_route_select_batch",
+                    &["logits", "bias"],
+                    &["scores", "ids", "weights"],
+                    &source,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?;
+                cached.push((key, kernel));
+                cached.len() - 1
+            }
+        };
+        let mut outputs = unsafe {
+            // SAFETY: one 32-thread simdgroup per row covers all experts in [0, experts),
+            // writes each score once, and writes only the eight selected IDs and weights.
+            cached[position].1.apply(
+                &[logits, bias],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![rows, experts],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![rows, EXPERTS_PER_TOKEN as i32],
+                        dtype: Dtype::Uint32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![rows, EXPERTS_PER_TOKEN as i32],
+                        dtype: Dtype::Float32,
+                    },
+                ],
+                (rows * 32, 1, 1),
                 (32, 1, 1),
                 fast::MetalKernelApplyOptions::default(),
             )?

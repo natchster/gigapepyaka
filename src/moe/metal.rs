@@ -20,21 +20,46 @@ if (lane < 8) {
 "#;
 
 pub(super) fn route_select_source(experts: usize, official: bool) -> String {
+    route_select_generated(experts, official, false)
+}
+
+pub(super) fn route_select_batch_source(experts: usize, official: bool) -> String {
+    route_select_generated(experts, official, true)
+}
+
+fn route_select_generated(experts: usize, official: bool, batched: bool) -> String {
     use std::fmt::Write as _;
 
     let per_lane = experts.div_ceil(32);
     let mut source = String::new();
     source.push_str("#pragma METAL fp math_mode(safe)\n");
     source.push_str("uint lane = thread_index_in_simdgroup;\n");
+    if batched {
+        source.push_str("uint row = threadgroup_position_in_grid.x;\n");
+        let _ = writeln!(source, "size_t expert_base = size_t(row) * {experts};");
+        source.push_str("size_t id_base = size_t(row) * 8;\n");
+    }
     let _ = writeln!(source, "constexpr int PER_LANE = {per_lane};");
     let _ = writeln!(source, "threadgroup float local_scores[{experts}];");
     source.push_str("uint keys[PER_LANE];\nuint local_ids[PER_LANE];\n");
     for j in 0..per_lane {
         let offset = 32 * j;
         if experts >= offset + 32 {
+            if batched {
+                let _ = writeln!(
+                    source,
+                    "int expert_{j} = int(lane) + {offset}; size_t index_{j} = expert_base + size_t(expert_{j}); float x_{j} = logits[index_{j}]; float b_{j} = bias[expert_{j}];"
+                );
+            } else {
+                let _ = writeln!(
+                    source,
+                    "int expert_{j} = int(lane) + {offset}; float x_{j} = logits[expert_{j}]; float b_{j} = bias[expert_{j}];"
+                );
+            }
+        } else if batched {
             let _ = writeln!(
                 source,
-                "int expert_{j} = int(lane) + {offset}; float x_{j} = logits[expert_{j}]; float b_{j} = bias[expert_{j}];"
+                "int expert_{j} = int(lane) + {offset}; float x_{j} = 0.0f; float b_{j} = 0.0f; if (expert_{j} < {experts}) {{ size_t index_{j} = expert_base + size_t(expert_{j}); x_{j} = logits[index_{j}]; b_{j} = bias[expert_{j}]; }}"
             );
         } else {
             let _ = writeln!(
@@ -53,7 +78,11 @@ pub(super) fn route_select_source(experts: usize, official: bool) -> String {
         let _ = writeln!(source, "float x = x_{j};");
         source.push_str("float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));\n");
         source.push_str("float score = (x < 0.0f) ? y : 1.0f - y;\n");
-        let _ = writeln!(source, "scores[expert_{j}] = score;");
+        if batched {
+            let _ = writeln!(source, "scores[expert_base + size_t(expert_{j})] = score;");
+        } else {
+            let _ = writeln!(source, "scores[expert_{j}] = score;");
+        }
         let _ = writeln!(source, "local_scores[expert_{j}] = score;");
         let _ = writeln!(source, "float c = score + b_{j};");
         source.push_str("uint raw_bits = as_type<uint>(c);\n");
@@ -111,20 +140,39 @@ pub(super) fn route_select_source(experts: usize, official: bool) -> String {
     for k in 0..8 {
         let _ = writeln!(source, "float s{k} = simd_broadcast(my_score, {k});");
     }
-    source.push_str("float subtotal = 0.0f;\n");
-    source.push_str("if (lane == 0u) {\n");
-    for k in 0..4 {
-        let _ = writeln!(source, "subtotal = s{k} + subtotal;");
+    if batched {
+        source.push_str("float denominator = 0.0f;\n");
+        for k in 0..8 {
+            let _ = writeln!(source, "denominator = denominator + s{k};");
+        }
+    } else {
+        source.push_str("float subtotal = 0.0f;\n");
+        source.push_str("if (lane == 0u) {\n");
+        for k in 0..4 {
+            let _ = writeln!(source, "subtotal = s{k} + subtotal;");
+        }
+        source.push_str("} else if (lane == 1u) {\n");
+        for k in 4..8 {
+            let _ = writeln!(source, "subtotal = s{k} + subtotal;");
+        }
+        source.push_str("}\n");
+        source.push_str("float denominator = simd_broadcast(simd_sum(subtotal), 0);\n");
     }
-    source.push_str("} else if (lane == 1u) {\n");
-    for k in 4..8 {
-        let _ = writeln!(source, "subtotal = s{k} + subtotal;");
+    if batched {
+        source.push_str("if (lane < 8u) {\nids[id_base + lane] = my_id;\n");
+    } else {
+        source.push_str("if (lane < 8u) {\nids[lane] = my_id;\n");
     }
-    source.push_str("}\n");
-    source.push_str("float denominator = simd_broadcast(simd_sum(subtotal), 0);\n");
-    source.push_str("if (lane < 8u) {\nids[lane] = my_id;\n");
     if official {
-        source.push_str("weights[lane] = (my_score / (denominator + 1e-20f)) * 2.5f;\n");
+        if batched {
+            source.push_str(
+                "weights[id_base + lane] = (my_score / (denominator + 1e-20f)) * 2.5f;\n",
+            );
+        } else {
+            source.push_str("weights[lane] = (my_score / (denominator + 1e-20f)) * 2.5f;\n");
+        }
+    } else if batched {
+        source.push_str("weights[id_base + lane] = (my_score * 2.5f) / denominator;\n");
     } else {
         source.push_str("weights[lane] = (my_score * 2.5f) / denominator;\n");
     }

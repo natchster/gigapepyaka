@@ -1492,6 +1492,234 @@ fn fused_route_select_matches_reference_for_edge_logits_biases_and_counts() {
     }
 }
 
+fn batch_route_select_reference(
+    logits: &Array,
+    bias: &Array,
+    epsilon: RouterEpsilon,
+) -> (Array, Array, Array) {
+    let scores = mlx_rs::nn::sigmoid(logits).unwrap();
+    let choice = scores.add(bias).unwrap();
+    let negated = ops::negative(&choice).unwrap();
+    let partitioned = ops::argpartition_axis(&negated, (EXPERTS_PER_TOKEN - 1) as i32, -1).unwrap();
+    let ids = partitioned
+        .try_index((.., ..EXPERTS_PER_TOKEN as i32))
+        .unwrap();
+    let selected = ops::indexing::take_along_axis(&scores, &ids, 1).unwrap();
+    let denominator = selected.sum_axis(-1, true).unwrap();
+    let weights = match epsilon {
+        RouterEpsilon::Legacy => (selected * ROUTED_SCALING_FACTOR) / denominator,
+        RouterEpsilon::Official => {
+            (selected / (denominator + OFFICIAL_ROUTER_EPSILON)) * ROUTED_SCALING_FACTOR
+        }
+    };
+    (scores, ids, weights)
+}
+
+#[test]
+fn fused_route_select_batch_matches_reference_for_edge_logits_biases_counts_and_rows() {
+    let rows = 7_i32;
+    for experts in [8_usize, 33, 192] {
+        let mut logits_values = Vec::with_capacity(rows as usize * experts);
+        for row in 0..rows {
+            for expert in 0..experts as i32 {
+                let value = match ((expert + row * 3) % 17) as usize {
+                    0 => 0.0_f32,
+                    1 => -0.0_f32,
+                    2 => 1000.0_f32,
+                    3 => -1000.0_f32,
+                    4 => f32::INFINITY,
+                    5 => f32::NEG_INFINITY,
+                    6 => f32::NAN,
+                    _ => (((expert * 37 + row * 11) % 23) as f32 - 11.0) * 0.25,
+                };
+                logits_values.push(value);
+            }
+        }
+        let logits = Array::from_slice(&logits_values, &[rows, experts as i32]);
+        let bias_values = (0..experts)
+            .map(|index| match index % 13 {
+                0 => f32::INFINITY,
+                1 => f32::NEG_INFINITY,
+                2 => f32::NAN,
+                3 => -f32::NAN,
+                4 => -0.0_f32,
+                5 => 0.0_f32,
+                6 => -1.0_f32,
+                7 => 1.0_f32,
+                _ => ((index % 7) as f32 - 3.0) * 0.125,
+            })
+            .collect::<Vec<_>>();
+        let bias = Array::from_slice(&bias_values, &[experts as i32]);
+        for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+            let actual = super::router::fused_route_select_batch(&logits, &bias, epsilon).unwrap();
+            let (scores, ids, weights) = batch_route_select_reference(&logits, &bias, epsilon);
+            assert_eq!(actual.scores.shape(), [rows, experts as i32]);
+            assert_eq!(actual.ids.shape(), [rows, EXPERTS_PER_TOKEN as i32]);
+            assert_eq!(actual.weights.shape(), [rows, EXPERTS_PER_TOKEN as i32]);
+            assert_eq!(
+                actual.ids.to_vec_cast::<u32>().unwrap(),
+                ids.contiguous().unwrap().to_vec_cast::<u32>().unwrap(),
+                "experts {experts}, {epsilon:?}"
+            );
+            assert_same_f32_bits(&actual.scores, &scores);
+            assert_same_f32_bits(&actual.weights, &weights);
+            let first_logits = logits.try_index(0).unwrap();
+            let single = super::router::fused_route_select(&first_logits, &bias, epsilon).unwrap();
+            assert_eq!(
+                single.ids.to_vec_cast::<u32>().unwrap(),
+                actual
+                    .ids
+                    .try_index(0)
+                    .unwrap()
+                    .to_vec_cast::<u32>()
+                    .unwrap()
+            );
+            assert_same_f32_bits(&single.scores, &actual.scores.try_index(0).unwrap());
+            assert_same_f32(&single.weights, &actual.weights.try_index(0).unwrap());
+        }
+    }
+}
+
+#[test]
+fn fused_route_chunk_matches_eager_route_chunk_bits_for_both_epsilon_policies() {
+    let weight = bf16_array(
+        &(0..192 * 64)
+            .map(|index| ((index * 13 + index / 64 * 7) % 19) as f32 * 0.0625 - 0.5625)
+            .collect::<Vec<_>>(),
+        &[192, 64],
+    );
+    let bias = Array::from_slice(
+        &(0..192)
+            .map(|index| match index % 17 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                _ => (index % 11) as f32 * 0.03125 - 0.15625,
+            })
+            .collect::<Vec<_>>(),
+        &[192],
+    );
+    let mut input_values = Vec::new();
+    for row in 0..11_i32 {
+        for column in 0..64_i32 {
+            let value = match row {
+                1 => 0.0_f32,
+                2 => 1000.0_f32,
+                3 => -1000.0_f32,
+                4 => {
+                    if column % 2 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    }
+                }
+                _ => (((row * 23 + column * 11) % 29) as f32 - 14.0) * 0.125,
+            };
+            input_values.push(value);
+        }
+    }
+    let input = bf16_array(&input_values, &[11, 64]);
+    for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+        let eager = Router::new(weight.clone(), bias.clone()).with_epsilon(epsilon);
+        let mut fused = Router::new(weight.clone(), bias.clone()).with_epsilon(epsilon);
+        fused.set_fused_select(true);
+        fused.set_fused_batch_mode(super::router::FusedBatchMode::All);
+        let expected = eager.route_chunk(&input).unwrap();
+        let actual = fused.route_chunk(&input).unwrap();
+        assert_eq!(
+            actual.ids.to_vec_cast::<u32>().unwrap(),
+            expected
+                .ids
+                .contiguous()
+                .unwrap()
+                .to_vec_cast::<u32>()
+                .unwrap(),
+            "{epsilon:?}"
+        );
+        assert_same_f32_bits(&actual.scores, &expected.scores);
+        assert_same_f32_bits(&actual.weights, &expected.weights);
+    }
+    let tied_weight = bf16_array(&[0.0_f32; 10 * 4], &[10, 4]);
+    let tied_bias = Array::from_slice(&[0.0_f32; 10], &[10]);
+    let tied_input = bf16_array(
+        &(0..5 * 4)
+            .map(|index| ((index * 7) % 13) as f32 * 0.25 - 1.5)
+            .collect::<Vec<_>>(),
+        &[5, 4],
+    );
+    for epsilon in [RouterEpsilon::Legacy, RouterEpsilon::Official] {
+        let eager = Router::new(tied_weight.clone(), tied_bias.clone()).with_epsilon(epsilon);
+        let mut fused = Router::new(tied_weight.clone(), tied_bias.clone()).with_epsilon(epsilon);
+        fused.set_fused_select(true);
+        fused.set_fused_batch_mode(super::router::FusedBatchMode::All);
+        let expected = eager.route_chunk(&tied_input).unwrap();
+        let actual = fused.route_chunk(&tied_input).unwrap();
+        assert_eq!(
+            actual.ids.to_vec_cast::<u32>().unwrap(),
+            expected
+                .ids
+                .contiguous()
+                .unwrap()
+                .to_vec_cast::<u32>()
+                .unwrap(),
+            "ties {epsilon:?}"
+        );
+        assert_same_f32_bits(&actual.scores, &expected.scores);
+        assert_same_f32_bits(&actual.weights, &expected.weights);
+    }
+}
+
+#[test]
+fn router_fused_batch_policy_defaults_to_qualified_q8_q4_and_honors_override() {
+    use super::router::FusedBatchMode;
+
+    assert_eq!(
+        router_fused_batch_policy(8, None),
+        FusedBatchMode::Qualified(8)
+    );
+    assert_eq!(
+        router_fused_batch_policy(4, None),
+        FusedBatchMode::Qualified(4)
+    );
+    assert_eq!(router_fused_batch_policy(6, None), FusedBatchMode::Off);
+    assert_eq!(
+        router_fused_batch_policy(6, Some("on")),
+        FusedBatchMode::All
+    );
+    assert_eq!(
+        router_fused_batch_policy(8, Some("force")),
+        FusedBatchMode::All
+    );
+    assert_eq!(
+        router_fused_batch_policy(8, Some("off")),
+        FusedBatchMode::Off
+    );
+    assert_eq!(
+        router_fused_batch_policy(4, Some("repeat")),
+        FusedBatchMode::Off
+    );
+    assert_eq!(
+        router_fused_batch_policy(4, Some("unknown")),
+        FusedBatchMode::Qualified(4)
+    );
+    for tokens in [1, 19, 128, 512, 1024] {
+        assert!(super::router::fused_batch_default(4, tokens, true));
+        assert!(!super::router::fused_batch_default(4, tokens, false));
+    }
+    for tokens in [1, 19, 128] {
+        assert!(super::router::fused_batch_default(8, tokens, true));
+        assert!(!super::router::fused_batch_default(8, tokens, false));
+    }
+    for tokens in [129, 512, 1024, 1025, 2048] {
+        assert!(!super::router::fused_batch_default(8, tokens, true));
+    }
+    for tokens in [1025, 2048] {
+        assert!(!super::router::fused_batch_default(4, tokens, true));
+    }
+    assert!(!super::router::fused_batch_default(4, 0, true));
+    assert!(!super::router::fused_batch_default(6, 128, true));
+}
+
 #[test]
 fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
     assert_eq!(router_cast_cache_policy(6, None), (true, false));

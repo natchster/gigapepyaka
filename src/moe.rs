@@ -3049,6 +3049,15 @@ fn router_fused_select_policy(bits: u8, forced: Option<&str>) -> bool {
     }
 }
 
+fn router_fused_batch_policy(bits: u8, forced: Option<&str>) -> router::FusedBatchMode {
+    match forced {
+        Some("on" | "force") => router::FusedBatchMode::All,
+        Some("off" | "repeat") => router::FusedBatchMode::Off,
+        _ if bits == 4 || bits == 8 => router::FusedBatchMode::Qualified(bits),
+        _ => router::FusedBatchMode::Off,
+    }
+}
+
 fn router_gemv_policy(bits: u8, forced: Option<&str>) -> bool {
     match forced {
         Some("on" | "force") => true,
@@ -3065,8 +3074,18 @@ fn configure_router_cast_cache(router: &mut Router, bits: u8) {
     let fused_forced = std::env::var("GIGA_MOE_ROUTER_FUSED").ok();
     let fused_select = router_fused_select_policy(bits, fused_forced.as_deref());
     router.set_fused_select(fused_select);
+    let batch_forced = std::env::var("GIGA_MOE_ROUTER_BATCH").ok();
+    let fused_batch = if fused_select {
+        router_fused_batch_policy(bits, batch_forced.as_deref())
+    } else {
+        router::FusedBatchMode::Off
+    };
+    router.set_fused_batch_mode(fused_batch);
     if fused_select {
         router::prewarm_fused_route_select();
+    }
+    if fused_batch != router::FusedBatchMode::Off {
+        router::prewarm_fused_route_select_batch();
     }
     let gemv_forced = std::env::var("GIGA_MOE_ROUTER_GEMV").ok();
     let fused_gemv = fused_select && router_gemv_policy(bits, gemv_forced.as_deref());
@@ -3360,7 +3379,7 @@ impl Moe {
         let routing = if compiled_prefill_router_enabled() {
             self.router.route_chunk_compiled(x)?
         } else {
-            self.router.route_chunk(x)?
+            self.router.route_chunk_regime(x, warm_prefill)?
         };
         phase_start = profile_moe_phase(
             profile_call,
