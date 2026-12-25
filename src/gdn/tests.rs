@@ -516,35 +516,44 @@ fn direct_convolution_dispatch_excludes_decode_long_prompts_and_legacy_fallback(
 
 #[test]
 fn mapped_convolution_default_covers_all_direct_prefill_regimes() {
-    for (tokens, prompt_tokens, warm_prefill) in [
-        (19, 19, false),
-        (19, 19, true),
-        (128, 128, false),
-        (128, 128, true),
-        (512, 512, false),
-        (512, 512, true),
-        (512, 1024, false),
-        (1024, 1024, true),
-        (1, 1, false),
-        (1024, 1024, false),
+    for (tokens, prompt_tokens) in [
+        (1, 1),
+        (19, 19),
+        (128, 128),
+        (512, 512),
+        (512, 1024),
+        (1024, 1024),
     ] {
         assert!(
-            mapped_prefill_default(tokens, prompt_tokens, warm_prefill),
-            "tokens {tokens}, prompt {prompt_tokens}, warm {warm_prefill}"
+            mapped_prefill_default(tokens, prompt_tokens),
+            "tokens {tokens}, prompt {prompt_tokens}"
         );
     }
-    for (tokens, prompt_tokens, warm_prefill) in [
-        (1025, 1025, false),
-        (1025, 1025, true),
-        (512, 2048, false),
-        (1024, 2048, true),
-        (2048, 2048, false),
+    for (tokens, prompt_tokens) in [
+        (1024, 1025),
+        (1025, 1025),
+        (512, 2048),
+        (1024, 2048),
+        (2048, 2048),
     ] {
         assert!(
-            !mapped_prefill_default(tokens, prompt_tokens, warm_prefill),
-            "tokens {tokens}, prompt {prompt_tokens}, warm {warm_prefill}"
+            !mapped_prefill_default(tokens, prompt_tokens),
+            "tokens {tokens}, prompt {prompt_tokens}"
         );
     }
+}
+
+#[test]
+fn qkvz_vectorized_eligibility_requires_four_channel_heads() {
+    assert!(super::kernels::qkvz_vectorized_eligible(
+        &GatedDeltaNetShape::GIGACHAT4
+    ));
+    assert!(super::kernels::qkvz_vectorized_eligible(
+        &GatedDeltaNetShape::new(64, 2, 4, 4)
+    ));
+    assert!(!super::kernels::qkvz_vectorized_eligible(
+        &GatedDeltaNetShape::new(64, 2, 4, 2)
+    ));
 }
 
 #[test]
@@ -792,6 +801,8 @@ fn direct_qkvz_convolution_matches_mixed_layout_bitwise() {
         let qkvz = bf16_array(&qkvz_values, &[tokens, shape.qkvz_size()]);
         let (expected_conv, expected_history) =
             direct_convolution_chunk(&history, &mixed, &weights).unwrap();
+        let expected_conv = expected_conv.to_vec_exact::<bf16>().unwrap();
+        let expected_history = expected_history.to_vec_exact::<bf16>().unwrap();
         for vectorized in [false, true] {
             let (actual_conv, actual_history) = super::kernels::direct_convolution_chunk_qkvz_impl(
                 &history, &qkvz, &weights, &shape, vectorized,
@@ -799,12 +810,12 @@ fn direct_qkvz_convolution_matches_mixed_layout_bitwise() {
             .unwrap();
             assert_eq!(
                 actual_conv.to_vec_exact::<bf16>().unwrap(),
-                expected_conv.to_vec_exact::<bf16>().unwrap(),
+                expected_conv,
                 "vectorized={vectorized} convolution output for {tokens} tokens"
             );
             assert_eq!(
                 actual_history.to_vec_exact::<bf16>().unwrap(),
-                expected_history.to_vec_exact::<bf16>().unwrap(),
+                expected_history,
                 "vectorized={vectorized} history for {tokens} tokens"
             );
         }

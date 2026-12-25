@@ -271,17 +271,18 @@ pub(super) fn direct_convolution_chunk_impl(
     Ok((conv, history))
 }
 
+pub(super) fn qkvz_vectorized_eligible(shape: &GatedDeltaNetShape) -> bool {
+    // Every four-channel vector must stay inside one Q/K head or repeated value head.
+    shape.head_dim % 4 == 0 && (shape.head_dim * shape.head_repeat()) % 4 == 0
+}
+
 pub(super) fn direct_convolution_chunk_qkvz(
     history: &Array,
     qkvz: &Array,
     conv1d_weight: &Array,
     shape: &GatedDeltaNetShape,
 ) -> Result<(Array, Array)> {
-    let vectorized = shape.mixed_size() % 4 == 0
-        && shape.qkvz_size() % 4 == 0
-        && shape.head_dim % 4 == 0
-        && (shape.head_dim * shape.head_repeat()) % 4 == 0;
-    direct_convolution_chunk_qkvz_impl(history, qkvz, conv1d_weight, shape, vectorized)
+    direct_convolution_chunk_qkvz_impl(history, qkvz, conv1d_weight, shape, true)
 }
 
 pub(super) fn direct_convolution_chunk_qkvz_impl(
@@ -300,11 +301,7 @@ pub(super) fn direct_convolution_chunk_qkvz_impl(
     assert_eq!(history.dtype(), Dtype::Bfloat16);
     assert_eq!(conv1d_weight.shape(), [channels, 1, GDN_CONV_KERNEL_SIZE]);
     assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
-    let vectorized = vectorized
-        && channels % 4 == 0
-        && shape.qkvz_size() % 4 == 0
-        && shape.head_dim % 4 == 0
-        && (shape.head_dim * shape.head_repeat()) % 4 == 0;
+    let vectorized = vectorized && qkvz_vectorized_eligible(shape);
     let channel_groups = if vectorized { channels / 4 } else { channels };
     let kernel = MetalKernel::new(
         if vectorized {

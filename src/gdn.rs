@@ -2,9 +2,8 @@ mod kernels;
 mod metal;
 
 use kernels::{
-    direct_convolution_chunk_impl, direct_convolution_chunk_qkvz,
-    direct_convolution_chunk_qkvz_impl, direct_convolution_step, fused_decode_head,
-    metal_gated_output_norm,
+    direct_convolution_chunk_impl, direct_convolution_chunk_qkvz, direct_convolution_step,
+    fused_decode_head, metal_gated_output_norm,
 };
 
 /// Compiles the mapped vectorized GDN prefill convolution before the first prompt.
@@ -26,7 +25,7 @@ pub(crate) fn prewarm_mapped_convolution() {
             return;
         };
         if let Ok((conv, history)) =
-            direct_convolution_chunk_qkvz_impl(&history, &qkvz, &weights, &shape, true)
+            direct_convolution_chunk_qkvz(&history, &qkvz, &weights, &shape)
         {
             let _ = transforms::eval([&conv, &history]);
         }
@@ -453,74 +452,74 @@ impl GatedDeltaNet {
         let mut phase = std::time::Instant::now();
         let (qkvz, ba) = self.project_input_parts(x)?;
         phase = profile_gdn_phase(detail, "input_projection", &[&qkvz, &ba], phase)?;
-        let (conv, convolution_history, z) = if mapped_convolution_enabled(
-            tokens as usize,
-            prompt_tokens,
-            self.prefill_warm.get(),
-        ) {
-            let qkvz = qkvz.reshape(&[-1, self.shape.qkvz_size()])?;
-            let (conv, history) = direct_convolution_chunk_qkvz(
-                &state.convolution_history,
-                &qkvz,
-                &self.weights.conv1d_weight,
-                &self.shape,
-            )?;
-            let mut parts = qkvz
-                .reshape(&[
+        let (conv, convolution_history, z) =
+            if mapped_convolution_enabled(tokens as usize, prompt_tokens) {
+                let qkvz = qkvz.reshape(&[-1, self.shape.qkvz_size()])?;
+                let (conv, history) = direct_convolution_chunk_qkvz(
+                    &state.convolution_history,
+                    &qkvz,
+                    &self.weights.conv1d_weight,
+                    &self.shape,
+                )?;
+                let mut parts = qkvz
+                    .reshape(&[
+                        tokens,
+                        self.shape.num_key_heads,
+                        2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
+                    ])?
+                    .split_at_indices(
+                        &[self.shape.head_dim * (2 + self.shape.head_repeat())],
+                        -1,
+                    )?;
+                let z = parts.remove(1);
+                (conv, history, z)
+            } else {
+                let qkvz = qkvz.reshape(&[
                     tokens,
                     self.shape.num_key_heads,
                     2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
-                ])?
-                .split_at_indices(&[self.shape.head_dim * (2 + self.shape.head_repeat())], -1)?;
-            let z = parts.remove(1);
-            (conv, history, z)
-        } else {
-            let qkvz = qkvz.reshape(&[
-                tokens,
-                self.shape.num_key_heads,
-                2 * self.shape.head_dim * (1 + self.shape.head_repeat()),
-            ])?;
-            let mut qkvz = qkvz.split_at_indices(
-                &[
-                    self.shape.head_dim,
-                    2 * self.shape.head_dim,
-                    self.shape.head_dim * (2 + self.shape.head_repeat()),
-                ],
-                -1,
-            )?;
-            let q = qkvz
-                .remove(0)
-                .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
-            let k = qkvz
-                .remove(0)
-                .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
-            let v = qkvz.remove(0).reshape(&[tokens, self.shape.value_size()])?;
-            let z = qkvz.remove(0);
+                ])?;
+                let mut qkvz = qkvz.split_at_indices(
+                    &[
+                        self.shape.head_dim,
+                        2 * self.shape.head_dim,
+                        self.shape.head_dim * (2 + self.shape.head_repeat()),
+                    ],
+                    -1,
+                )?;
+                let q = qkvz
+                    .remove(0)
+                    .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
+                let k = qkvz
+                    .remove(0)
+                    .reshape(&[tokens, self.shape.num_key_heads * self.shape.head_dim])?;
+                let v = qkvz.remove(0).reshape(&[tokens, self.shape.value_size()])?;
+                let z = qkvz.remove(0);
 
-            let mixed = ops::concatenate(&[&q, &k, &v], 1)?;
-            let (conv, history) = if use_direct_convolution(
-                ConvolutionOperation::Prefill {
-                    prompt_tokens,
-                    chunk_tokens: tokens as usize,
-                },
-                legacy_convolution_enabled(),
-            ) {
-                direct_convolution_chunk(
-                    &state.convolution_history,
-                    &mixed,
-                    &self.weights.conv1d_weight,
-                )?
-            } else {
-                convolution_chunk_with_regime(
-                    &state.convolution_history,
-                    &mixed,
-                    &self.weights.conv1d_weight,
-                    self.prefill_warm.get(),
-                    self.weights.in_proj_qkvz.bits(),
-                )?
+                let mixed = ops::concatenate(&[&q, &k, &v], 1)?;
+                let (conv, history) = if use_direct_convolution(
+                    ConvolutionOperation::Prefill {
+                        prompt_tokens,
+                        chunk_tokens: tokens as usize,
+                    },
+                    legacy_convolution_enabled(),
+                ) {
+                    direct_convolution_chunk(
+                        &state.convolution_history,
+                        &mixed,
+                        &self.weights.conv1d_weight,
+                    )?
+                } else {
+                    convolution_chunk_with_regime(
+                        &state.convolution_history,
+                        &mixed,
+                        &self.weights.conv1d_weight,
+                        self.prefill_warm.get(),
+                        self.weights.in_proj_qkvz.bits(),
+                    )?
+                };
+                (conv, history, z)
             };
-            (conv, history, z)
-        };
         phase = profile_gdn_phase(detail, "convolution", &[&conv], phase)?;
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PrefillMode {
@@ -802,15 +801,15 @@ fn shifted_convolution_enabled(tokens: usize, warm_prefill: bool, quantization_b
                         || (matches!(quantization_bits, 6 | 8) && tokens == 2048)))))
 }
 
-fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
+fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize) -> bool {
     static MAPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static AUTOMATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *MAPPED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("mapped"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_CONV").is_none());
-    forced || (automatic && mapped_prefill_default(tokens, prompt_tokens, warm_prefill))
+    forced || (automatic && mapped_prefill_default(tokens, prompt_tokens))
 }
 
-fn mapped_prefill_default(tokens: usize, prompt_tokens: usize, _warm_prefill: bool) -> bool {
+fn mapped_prefill_default(tokens: usize, prompt_tokens: usize) -> bool {
     tokens <= DIRECT_CONVOLUTION_MAX_TOKENS && prompt_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
 }
 
