@@ -2134,12 +2134,16 @@ pub(super) const MPP_Q4_HEADER: &str = r#"
 using namespace mpp::tensor_ops;
 inline void giga_moe_mpp_q4_word(threadgroup bfloat* dst, uint word, float scale, float bias) {
     float high_scale = scale / 16.0f;
-#pragma unroll
-    for (uint i = 0; i < 4; ++i) {
-        uint byte = (word >> (8 * i)) & 0xffu;
-        dst[2 * i] = bfloat(scale * float(byte & 0x0fu) + bias);
-        dst[2 * i + 1] = bfloat(high_scale * float(byte & 0xf0u) + bias);
-    }
+    uchar4 low = as_type<uchar4>(word & 0x0f0f0f0fu);
+    uchar4 high = as_type<uchar4>(word & 0xf0f0f0f0u);
+    float4 low4 = fma(float4(low), float4(scale), float4(bias));
+    float4 high4 = fma(float4(high), float4(high_scale), float4(bias));
+    float4 pair0 = float4(low4.x, high4.x, low4.y, high4.y);
+    float4 pair1 = float4(low4.z, high4.z, low4.w, high4.w);
+    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst + 0) =
+        metal::vec<bfloat, 4>(pair0);
+    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst + 4) =
+        metal::vec<bfloat, 4>(pair1);
 }
 template <ushort RowTile, int K, int N>
 __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
@@ -2156,7 +2160,8 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
     int rows,
     uint lane) {
     constexpr ushort Cols = 32;
-    constexpr ushort KS = 32;
+    constexpr ushort KS = 64;
+    constexpr ushort Stage = KS + 4;
     int base_row = y_row + rows - int(RowTile);
     if (base_row < 0) base_row = 0;
     auto a = tensor(xp + size_t(base_row) * K,
@@ -2165,11 +2170,8 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<1>> op;
     tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
-        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
-    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(
-        stage + Cols * KS, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
     auto b0 = bt0.slice<KS, Cols>(0, 0);
-    auto b1 = bt1.slice<KS, Cols>(0, 0);
     auto a0 = a.template slice<KS, RowTile>(0, 0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
 #pragma unroll
@@ -2179,27 +2181,33 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
         w + (size_t(group) * N + column) * (K / 8));
     device const bfloat* scale_row = scales + (size_t(group) * N + column) * groups;
     device const bfloat* bias_row = biases + (size_t(group) * N + column) * groups;
-    constexpr int steps = K / 32;
-    uint4 cur = w_vec[0];
+    constexpr int steps = K / 64;
+    uint4 cur0 = w_vec[0];
+    uint4 cur1 = w_vec[1];
     float cur_scale = float(scale_row[0]);
     float cur_bias = float(bias_row[0]);
 #pragma unroll 1
     for (int step = 0; step < steps; ++step) {
-        threadgroup bfloat* dst = stage + (step & 1) * (Cols * KS) + lane * KS;
-        giga_moe_mpp_q4_word(dst + 0, cur.x, cur_scale, cur_bias);
-        giga_moe_mpp_q4_word(dst + 8, cur.y, cur_scale, cur_bias);
-        giga_moe_mpp_q4_word(dst + 16, cur.z, cur_scale, cur_bias);
-        giga_moe_mpp_q4_word(dst + 24, cur.w, cur_scale, cur_bias);
+        threadgroup bfloat* dst = stage + lane * Stage;
+        giga_moe_mpp_q4_word(dst + 0, cur0.x, cur_scale, cur_bias);
+        giga_moe_mpp_q4_word(dst + 8, cur0.y, cur_scale, cur_bias);
+        giga_moe_mpp_q4_word(dst + 16, cur0.z, cur_scale, cur_bias);
+        giga_moe_mpp_q4_word(dst + 24, cur0.w, cur_scale, cur_bias);
+        giga_moe_mpp_q4_word(dst + 32, cur1.x, cur_scale, cur_bias);
+        giga_moe_mpp_q4_word(dst + 40, cur1.y, cur_scale, cur_bias);
+        giga_moe_mpp_q4_word(dst + 48, cur1.z, cur_scale, cur_bias);
+        giga_moe_mpp_q4_word(dst + 56, cur1.w, cur_scale, cur_bias);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (step + 1 < steps) {
             const int next = step + 1;
-            cur = w_vec[next];
-            cur_scale = float(scale_row[next >> 1]);
-            cur_bias = float(bias_row[next >> 1]);
+            cur0 = w_vec[next * 2];
+            cur1 = w_vec[next * 2 + 1];
+            cur_scale = float(scale_row[next]);
+            cur_bias = float(bias_row[next]);
         }
         auto as = a.template slice<KS, RowTile>(step * KS, 0);
-        if (step & 1) op.run(as, b1, acc);
-        else op.run(as, b0, acc);
+        op.run(as, b0, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int shift = y_row - base_row;
 #pragma unroll
@@ -2291,8 +2299,9 @@ pub(super) const MPP_Q4_OFFSET: &str = r#"
 // Affine Q4 counterpart to MPP_Q8_OFFSET: each 32-bit word carries eight
 // nibbles staged with MLX's low-nibble scale and high-nibble scale/16 dequant.
 constexpr ushort Cols = 32;
-constexpr ushort KS = 32;
-threadgroup bfloat stages[SGS * 2 * Cols * KS];
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+threadgroup bfloat stages[SGS * Cols * Stage];
 const uint lane = thread_index_in_simdgroup;
 const uint tile = threadgroup_position_in_grid.y;
 int y_row = 0;
@@ -2324,7 +2333,7 @@ const uint sg = simdgroup_index_in_threadgroup;
 const uint col_tile = threadgroup_position_in_grid.x * SGS + sg;
 if (col_tile >= N / 32) return;
 const uint column = col_tile * 32 + lane;
-threadgroup bfloat* stage = stages + sg * (2 * Cols * KS);
+threadgroup bfloat* stage = stages + sg * (Cols * Stage);
 device bfloat* xp = const_cast<device bfloat*>(x);
 if (rows <= 8) {
     giga_moe_mpp_q4_run<8, K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
