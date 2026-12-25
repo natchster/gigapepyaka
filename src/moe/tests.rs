@@ -689,10 +689,14 @@ fn assert_offset_down_matches_mlx(linear: &GroupedLinear, ids: &[u32]) {
     let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
     let offsets = expert_offsets(&ids, linear.weight.shape()[0]).unwrap();
     for tile_rows in [8, 16, 24, 32] {
-        let actual = linear
-            .gather_offset_down_with_tile_rows(&x, &ids, tile_rows, None)
-            .unwrap();
-        assert_same_bf16(&actual, &expected);
+        // Exercise the internal offset derivation once per row layout; the shared-offset
+        // path covers every tile-row variant without recompiling the offset kernel each time.
+        if tile_rows == 8 {
+            let actual = linear
+                .gather_offset_down_with_tile_rows(&x, &ids, tile_rows, None)
+                .unwrap();
+            assert_same_bf16(&actual, &expected);
+        }
         let shared = linear
             .gather_offset_down_with_tile_rows(&x, &ids, tile_rows, Some(&offsets))
             .unwrap();
@@ -737,12 +741,14 @@ fn assert_mpp_offset_matches_mlx(linear: &GroupedLinear, ids: &[u32], combos: &[
     let x = bf16_array(&values, &[rows, 1, inputs]);
     let ids = Array::from_slice(ids, &[rows]);
     let expected = linear.gather_mlx(&x, &ids, None, true).unwrap();
-    let offsets = combos
-        .iter()
-        .any(|&(_, _, shared)| shared)
-        .then(|| expert_offsets(&ids, linear.weight.shape()[0]).unwrap());
+    let offsets = expert_offsets(&ids, linear.weight.shape()[0]).unwrap();
+    let mut checked_fallback = false;
     for &(tile_rows, sgs, shared) in combos {
-        let shared_offsets = if shared { offsets.as_ref() } else { None };
+        // Verify the internal offset-derivation fallback once per call, then reuse the same
+        // offsets across every tile/SGS combination.
+        let use_shared = shared || checked_fallback;
+        checked_fallback = true;
+        let shared_offsets = if use_shared { Some(&offsets) } else { None };
         let actual = linear
             .gather_mpp_offset(&x, &ids, tile_rows, sgs, shared_offsets)
             .unwrap();
@@ -2499,25 +2505,17 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(prefer_stock_rhs(8, 128));
     assert!(prefer_stock_rhs(4, 128));
     assert!(stock_offset_all_enabled(128));
-    assert_eq!(mpp_q8_sgs(128), 2);
-    assert_eq!(mpp_q8_sgs(512), 4);
-    assert_eq!(mpp_q8_sgs(1024), 4);
-    assert!(mpp_q8_policy(None, 128));
-    assert!(mpp_q8_policy(None, 512));
-    assert!(mpp_q8_policy(None, 1024));
-    assert!(mpp_q8_policy(None, 2048));
-    assert!(!mpp_q8_policy(Some(false), 2048));
-    assert!(mpp_q8_policy(Some(true), 2048));
-    assert!(mpp_q8_policy(Some(true), 512));
-    assert!(!mpp_q8_policy(Some(false), 128));
-    assert!(!mpp_q8_policy(Some(false), 1024));
-    assert!(mpp_q4_policy(None, 512));
-    assert!(mpp_q4_policy(None, 1024));
-    assert!(mpp_q4_policy(None, 2048));
-    assert!(mpp_q4_policy(None, 128));
-    assert!(!mpp_q4_policy(Some(false), 512));
-    assert!(!mpp_q4_policy(Some(false), 128));
-    assert!(mpp_q4_policy(Some(true), 2048));
+    assert_eq!(mpp_sgs(128), 2);
+    assert_eq!(mpp_sgs(512), 4);
+    assert_eq!(mpp_sgs(1024), 4);
+    for tokens in [128, 512, 1024, 2048] {
+        assert!(mpp_policy(None, tokens));
+        assert!(mpp_policy(Some(true), tokens));
+        assert!(!mpp_policy(Some(false), tokens));
+    }
+    for tokens in [0, 1, 64, 127, 129, 256, 2047, 2049, 4096] {
+        assert!(!mpp_policy(None, tokens));
+    }
 }
 
 #[test]

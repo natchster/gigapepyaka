@@ -601,7 +601,7 @@ impl GroupedLinear {
         shared_offsets: Option<&Array>,
     ) -> Result<Array> {
         let tokens = ids.shape()[0] / EXPERTS_PER_TOKEN as i32;
-        self.gather_mpp_offset(x, ids, tile_rows, mpp_q8_sgs(tokens), shared_offsets)
+        self.gather_mpp_offset(x, ids, tile_rows, mpp_sgs(tokens), shared_offsets)
     }
 
     fn gather_mpp_offset(
@@ -1541,17 +1541,13 @@ fn forced_env_flag(name: &str) -> Option<bool> {
     }
 }
 
-fn mpp_q8_policy(forced: Option<bool>, tokens: i32) -> bool {
-    forced.unwrap_or(matches!(tokens, 128 | 512 | 1024 | 2048))
-}
-
-fn mpp_q4_policy(forced: Option<bool>, tokens: i32) -> bool {
+fn mpp_policy(forced: Option<bool>, tokens: i32) -> bool {
     forced.unwrap_or(matches!(tokens, 128 | 512 | 1024 | 2048))
 }
 
 fn mpp_q4_enabled(tokens: i32) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    mpp_q4_policy(
+    mpp_policy(
         *FORCED.get_or_init(|| forced_env_flag("GIGA_MOE_Q4_MPP")),
         tokens,
     )
@@ -1559,13 +1555,14 @@ fn mpp_q4_enabled(tokens: i32) -> bool {
 
 fn mpp_q8_enabled(tokens: i32) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    mpp_q8_policy(
+    mpp_policy(
         *FORCED.get_or_init(|| forced_env_flag("GIGA_MOE_Q8_MPP")),
         tokens,
     )
 }
 
-fn mpp_q8_sgs(tokens: i32) -> i32 {
+// Shared MPP schedule override (kept under the historical Q8 environment name).
+fn mpp_sgs(tokens: i32) -> i32 {
     static SGS: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     let forced = *SGS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP_SGS").as_deref() {
         Ok("1") => Some(1),
@@ -1576,7 +1573,7 @@ fn mpp_q8_sgs(tokens: i32) -> i32 {
     forced.unwrap_or(if tokens == 128 { 2 } else { 4 })
 }
 
-fn mpp_q8_tile_rows() -> i32 {
+fn mpp_tile_rows() -> i32 {
     static ROWS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *ROWS.get_or_init(|| match std::env::var("GIGA_MOE_Q8_MPP_BM").as_deref() {
         Ok("8") => 8,
@@ -1914,7 +1911,7 @@ impl GroupedExperts {
                         &ids,
                         self.gate_proj.weight.shape()[0],
                     )?;
-                    let mpp_rows = mpp_q8_tile_rows();
+                    let mpp_rows = mpp_tile_rows();
                     let use_mpp = (q8 && mpp_q8_enabled(tokens)) || q4_mpp;
                     if use_mpp && slots >= mpp_rows {
                         (
@@ -1981,7 +1978,7 @@ impl GroupedExperts {
             let offsets =
                 shared_expert_offsets(&mut shared_offsets, &ids, self.gate_proj.weight.shape()[0])?;
             let tile_rows = stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
-            let mpp_rows = mpp_q8_tile_rows();
+            let mpp_rows = mpp_tile_rows();
             let use_mpp = (q8 && mpp_q8_enabled(tokens)) || q4_mpp;
             if use_mpp && slots >= mpp_rows {
                 self.down_proj.gather_mpp_offset_with_tile_rows(
