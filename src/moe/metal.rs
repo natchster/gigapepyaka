@@ -2040,7 +2040,343 @@ for (uint i = 0; i < 2; ++i) {
 }
 "#;
 
-pub(super) const MPP_Q8_HEADER: &str = r#"
+pub(super) const MPP_Q8_COALESCED_HEADER: &str = r#"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+inline void giga_moe_mpp_q8_word(threadgroup bfloat* dst, uint word, float4 scale, float4 bias) {
+    float4 values = fma(float4(as_type<uchar4>(word)), scale, bias);
+    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) = metal::vec<bfloat, 4>(values);
+}
+template <ushort RowTile, int K, int N>
+__attribute__((always_inline)) inline void giga_moe_mpp_q8_run(
+    device bfloat* xp,
+    device const uint* w,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device bfloat* out,
+    threadgroup bfloat* stage,
+    int group,
+    int col_tile,
+    int y_row,
+    int rows,
+    uint lane) {
+    constexpr ushort Cols = 32;
+    constexpr ushort KS = 32;
+    int base_row = y_row + rows - int(RowTile);
+    if (base_row < 0) base_row = 0;
+    auto a = tensor(xp + size_t(base_row) * K,
+        dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(
+        stage + Cols * KS, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    auto b1 = bt1.slice<KS, Cols>(0, 0);
+    auto a0 = a.template slice<KS, RowTile>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    constexpr int groups = K / 64;
+    const uint lane_half = lane & 1u;
+    const uint base_col = uint(col_tile) * 32u;
+    const uint col_a = base_col + (lane >> 1);
+    const uint col_b = col_a + 16;
+    device const uint4* w_vec_a = reinterpret_cast<device const uint4*>(
+        w + (size_t(group) * N + col_a) * (K / 4));
+    device const uint4* w_vec_b = reinterpret_cast<device const uint4*>(
+        w + (size_t(group) * N + col_b) * (K / 4));
+    device const bfloat* scale_row_a = scales + (size_t(group) * N + col_a) * groups;
+    device const bfloat* scale_row_b = scales + (size_t(group) * N + col_b) * groups;
+    device const bfloat* bias_row_a = biases + (size_t(group) * N + col_a) * groups;
+    device const bfloat* bias_row_b = biases + (size_t(group) * N + col_b) * groups;
+    constexpr int steps = K / 32;
+    uint4 cur_a = w_vec_a[lane_half];
+    uint4 cur_b = w_vec_b[lane_half];
+    float scale_a = float(scale_row_a[0]);
+    float bias_a = float(bias_row_a[0]);
+    float scale_b = float(scale_row_b[0]);
+    float bias_b = float(bias_row_b[0]);
+#pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        threadgroup bfloat* base = stage + (step & 1) * (Cols * KS);
+        threadgroup bfloat* dst_a = base + (lane >> 1) * KS + lane_half * 16;
+        threadgroup bfloat* dst_b = dst_a + 16 * KS;
+        float4 scale4 = float4(scale_a);
+        float4 bias4 = float4(bias_a);
+        giga_moe_mpp_q8_word(dst_a + 0, cur_a.x, scale4, bias4);
+        giga_moe_mpp_q8_word(dst_a + 4, cur_a.y, scale4, bias4);
+        giga_moe_mpp_q8_word(dst_a + 8, cur_a.z, scale4, bias4);
+        giga_moe_mpp_q8_word(dst_a + 12, cur_a.w, scale4, bias4);
+        scale4 = float4(scale_b);
+        bias4 = float4(bias_b);
+        giga_moe_mpp_q8_word(dst_b + 0, cur_b.x, scale4, bias4);
+        giga_moe_mpp_q8_word(dst_b + 4, cur_b.y, scale4, bias4);
+        giga_moe_mpp_q8_word(dst_b + 8, cur_b.z, scale4, bias4);
+        giga_moe_mpp_q8_word(dst_b + 12, cur_b.w, scale4, bias4);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (step + 1 < steps) {
+            const int next = step + 1;
+            cur_a = w_vec_a[next * 2 + int(lane_half)];
+            cur_b = w_vec_b[next * 2 + int(lane_half)];
+            const int next_group = next >> 1;
+            scale_a = float(scale_row_a[next_group]);
+            bias_a = float(bias_row_a[next_group]);
+            scale_b = float(scale_row_b[next_group]);
+            bias_b = float(bias_row_b[next_group]);
+        }
+        auto as = a.template slice<KS, RowTile>(step * KS, 0);
+        if (step & 1) op.run(as, b1, acc);
+        else op.run(as, b0, acc);
+    }
+    const int shift = y_row - base_row;
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        if (r >= shift && r < shift + rows) {
+            out[size_t(base_row + r) * N + col_tile * 32 + uint(c)] = bfloat(float(acc[i]));
+        }
+    }
+}
+"#;
+
+pub(super) const MPP_Q4_COALESCED_HEADER: &str = r#"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+inline void giga_moe_mpp_q4_word(threadgroup bfloat* dst, uint word, float scale, float bias) {
+    float high_scale = scale / 16.0f;
+    uchar4 low = as_type<uchar4>(word & 0x0f0f0f0fu);
+    uchar4 high = as_type<uchar4>(word & 0xf0f0f0f0u);
+    float4 low4 = fma(float4(low), float4(scale), float4(bias));
+    float4 high4 = fma(float4(high), float4(high_scale), float4(bias));
+    float4 pair0 = float4(low4.x, high4.x, low4.y, high4.y);
+    float4 pair1 = float4(low4.z, high4.z, low4.w, high4.w);
+    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst + 0) =
+        metal::vec<bfloat, 4>(pair0);
+    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst + 4) =
+        metal::vec<bfloat, 4>(pair1);
+}
+template <ushort RowTile, int K, int N>
+__attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
+    device bfloat* xp,
+    device const uint* w,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device bfloat* out,
+    threadgroup bfloat* stage,
+    int group,
+    int col_tile,
+    int y_row,
+    int rows,
+    uint lane) {
+    constexpr ushort Cols = 32;
+    constexpr ushort KS = 64;
+    constexpr ushort Stage = KS + 4;
+    int base_row = y_row + rows - int(RowTile);
+    if (base_row < 0) base_row = 0;
+    auto a = tensor(xp + size_t(base_row) * K,
+        dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    auto a0 = a.template slice<KS, RowTile>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    constexpr int groups = K / 64;
+    const uint lane_half = lane & 1u;
+    const uint base_col = uint(col_tile) * 32u;
+    const uint col_a = base_col + (lane >> 1);
+    const uint col_b = col_a + 16;
+    device const uint4* w_vec_a = reinterpret_cast<device const uint4*>(
+        w + (size_t(group) * N + col_a) * (K / 8));
+    device const uint4* w_vec_b = reinterpret_cast<device const uint4*>(
+        w + (size_t(group) * N + col_b) * (K / 8));
+    device const bfloat* scale_row_a = scales + (size_t(group) * N + col_a) * groups;
+    device const bfloat* scale_row_b = scales + (size_t(group) * N + col_b) * groups;
+    device const bfloat* bias_row_a = biases + (size_t(group) * N + col_a) * groups;
+    device const bfloat* bias_row_b = biases + (size_t(group) * N + col_b) * groups;
+    constexpr int steps = K / 64;
+    uint4 cur_a = w_vec_a[lane_half];
+    uint4 cur_b = w_vec_b[lane_half];
+    float scale_a = float(scale_row_a[0]);
+    float bias_a = float(bias_row_a[0]);
+    float scale_b = float(scale_row_b[0]);
+    float bias_b = float(bias_row_b[0]);
+#pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        threadgroup bfloat* dst_a = stage + (lane >> 1) * Stage + lane_half * 32;
+        threadgroup bfloat* dst_b = dst_a + 16 * Stage;
+        giga_moe_mpp_q4_word(dst_a + 0, cur_a.x, scale_a, bias_a);
+        giga_moe_mpp_q4_word(dst_a + 8, cur_a.y, scale_a, bias_a);
+        giga_moe_mpp_q4_word(dst_a + 16, cur_a.z, scale_a, bias_a);
+        giga_moe_mpp_q4_word(dst_a + 24, cur_a.w, scale_a, bias_a);
+        giga_moe_mpp_q4_word(dst_b + 0, cur_b.x, scale_b, bias_b);
+        giga_moe_mpp_q4_word(dst_b + 8, cur_b.y, scale_b, bias_b);
+        giga_moe_mpp_q4_word(dst_b + 16, cur_b.z, scale_b, bias_b);
+        giga_moe_mpp_q4_word(dst_b + 24, cur_b.w, scale_b, bias_b);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (step + 1 < steps) {
+            const int next = step + 1;
+            cur_a = w_vec_a[next * 2 + int(lane_half)];
+            cur_b = w_vec_b[next * 2 + int(lane_half)];
+            scale_a = float(scale_row_a[next]);
+            bias_a = float(bias_row_a[next]);
+            scale_b = float(scale_row_b[next]);
+            bias_b = float(bias_row_b[next]);
+        }
+        auto as = a.template slice<KS, RowTile>(step * KS, 0);
+        op.run(as, b0, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int shift = y_row - base_row;
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        if (r >= shift && r < shift + rows) {
+            out[size_t(base_row + r) * N + col_tile * 32 + uint(c)] = bfloat(float(acc[i]));
+        }
+    }
+}
+"#;
+
+pub(super) const MPP_Q8_COALESCED_OFFSET: &str = r#"
+// Scheduling and affine tile shape follow the offset-down kernel above; weight
+// dequantization stages bfloat values and feeds MPP matmul2d bfloat tensor
+// operations, which match MLX gather_qmm's large-M accumulation order bitwise.
+// Each tile dispatches to the smallest of 8/16/24/32 row matmuls holding its
+// live rows. Adjacent lanes load the two 16-byte halves of each column's
+// 32-byte group so whole memory sectors are consumed per load.
+constexpr ushort Cols = 32;
+constexpr ushort KS = 32;
+threadgroup bfloat stages[SGS * 2 * Cols * KS];
+const uint lane = thread_index_in_simdgroup;
+const uint tile = threadgroup_position_in_grid.y;
+int y_row = 0;
+int group = 0;
+short rows = 0;
+int tiles_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + int(lane);
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int n = (end - start + ROWS - 1) / ROWS;
+    int tiles_through = tiles_before + simd_prefix_inclusive_sum(n);
+    ushort owner = ushort(simd_sum(int(tiles_through <= int(tile))));
+    if (owner < 32) {
+        group = e + int(owner);
+        y_row = simd_shuffle(start, int(owner)) +
+            (int(tile) - simd_shuffle(tiles_through - n, int(owner))) * ROWS;
+        rows = short(min(ROWS, simd_shuffle(end, int(owner)) - y_row));
+        break;
+    }
+    tiles_before = simd_shuffle(tiles_through, 31);
+}
+if (rows == 0) return;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint col_tile = threadgroup_position_in_grid.x * SGS + sg;
+if (col_tile >= N / 32) return;
+threadgroup bfloat* stage = stages + sg * (2 * Cols * KS);
+device bfloat* xp = const_cast<device bfloat*>(x);
+if (rows <= 8) {
+    giga_moe_mpp_q8_run<8, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+} else if (rows <= 16) {
+    giga_moe_mpp_q8_run<16, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+} else if (ROWS > 24 && rows <= 24) {
+    giga_moe_mpp_q8_run<24, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+} else {
+    giga_moe_mpp_q8_run<ushort(ROWS), K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+}
+"#;
+
+pub(super) const ROUTED_SHARED_COMBINE: &str = r#"
+#pragma METAL fp math_mode(safe)
+// One thread per output column: exact sequential FP32 sum over the eight
+// routed expert rows (matching MLX's col_reduce_small order), BF16 cast, and
+// exact BF16 addition with the shared expert output.
+const uint col = thread_position_in_grid.x;
+if (col >= 2560u) return;
+float acc = 0.0f;
+#pragma unroll
+for (uint r = 0; r < 8u; ++r) {
+    const float x = float(experts[r * 2560u + col]);
+    const float w = weights[r];
+    const float product = x * w;
+    acc += product;
+}
+const bfloat routed = bfloat(acc);
+out[col] = routed + shared[col];
+"#;
+
+pub(super) const MPP_Q4_COALESCED_OFFSET: &str = r#"
+// Affine Q4 counterpart to MPP_Q8_OFFSET: each 32-bit word carries eight
+// nibbles staged with MLX's low-nibble scale and high-nibble scale/16 dequant;
+// adjacent lanes load the two 16-byte halves of each column's 32-byte step.
+constexpr ushort Cols = 32;
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+threadgroup bfloat stages[SGS * Cols * Stage];
+const uint lane = thread_index_in_simdgroup;
+const uint tile = threadgroup_position_in_grid.y;
+int y_row = 0;
+int group = 0;
+short rows = 0;
+int tiles_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + int(lane);
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int n = (end - start + ROWS - 1) / ROWS;
+    int tiles_through = tiles_before + simd_prefix_inclusive_sum(n);
+    ushort owner = ushort(simd_sum(int(tiles_through <= int(tile))));
+    if (owner < 32) {
+        group = e + int(owner);
+        y_row = simd_shuffle(start, int(owner)) +
+            (int(tile) - simd_shuffle(tiles_through - n, int(owner))) * ROWS;
+        rows = short(min(ROWS, simd_shuffle(end, int(owner)) - y_row));
+        break;
+    }
+    tiles_before = simd_shuffle(tiles_through, 31);
+}
+if (rows == 0) return;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint col_tile = threadgroup_position_in_grid.x * SGS + sg;
+if (col_tile >= N / 32) return;
+threadgroup bfloat* stage = stages + sg * (Cols * Stage);
+device bfloat* xp = const_cast<device bfloat*>(x);
+if (rows <= 8) {
+    giga_moe_mpp_q4_run<8, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+} else if (rows <= 16) {
+    giga_moe_mpp_q4_run<16, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+} else if (ROWS > 24 && rows <= 24) {
+    giga_moe_mpp_q4_run<24, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+} else {
+    giga_moe_mpp_q4_run<ushort(ROWS), K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+}
+"#;
+
+// Exact pre-0.9.85 strided loader retained for regimes where coalesced loading
+// regressed or was neutral: Q8 2048 and all cold Q4 cells.
+pub(super) const MPP_Q8_STRIDED_HEADER: &str = r#"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 inline void giga_moe_mpp_q8_word(threadgroup bfloat* dst, uint word, float4 scale, float4 bias) {
@@ -2129,7 +2465,7 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q8_run(
 }
 "#;
 
-pub(super) const MPP_Q4_HEADER: &str = r#"
+pub(super) const MPP_Q4_STRIDED_HEADER: &str = r#"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 inline void giga_moe_mpp_q4_word(threadgroup bfloat* dst, uint word, float scale, float bias) {
@@ -2223,7 +2559,7 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
 }
 "#;
 
-pub(super) const MPP_Q8_OFFSET: &str = r#"
+pub(super) const MPP_Q8_STRIDED_OFFSET: &str = r#"
 // Scheduling and affine tile shape follow the offset-down kernel above; weight
 // dequantization stages bfloat values and feeds MPP matmul2d bfloat tensor
 // operations, which match MLX gather_qmm's large-M accumulation order bitwise.
@@ -2276,27 +2612,8 @@ if (rows <= 8) {
 }
 "#;
 
-pub(super) const ROUTED_SHARED_COMBINE: &str = r#"
-#pragma METAL fp math_mode(safe)
-// One thread per output column: exact sequential FP32 sum over the eight
-// routed expert rows (matching MLX's col_reduce_small order), BF16 cast, and
-// exact BF16 addition with the shared expert output.
-const uint col = thread_position_in_grid.x;
-if (col >= 2560u) return;
-float acc = 0.0f;
-#pragma unroll
-for (uint r = 0; r < 8u; ++r) {
-    const float x = float(experts[r * 2560u + col]);
-    const float w = weights[r];
-    const float product = x * w;
-    acc += product;
-}
-const bfloat routed = bfloat(acc);
-out[col] = routed + shared[col];
-"#;
-
-pub(super) const MPP_Q4_OFFSET: &str = r#"
-// Affine Q4 counterpart to MPP_Q8_OFFSET: each 32-bit word carries eight
+pub(super) const MPP_Q4_STRIDED_OFFSET: &str = r#"
+// Affine Q4 counterpart to MPP_Q8_STRIDED_OFFSET: each 32-bit word carries eight
 // nibbles staged with MLX's low-nibble scale and high-nibble scale/16 dequant.
 constexpr ushort Cols = 32;
 constexpr ushort KS = 64;

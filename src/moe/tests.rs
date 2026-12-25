@@ -732,7 +732,12 @@ fn assert_offset_pair_q6_matches_mlx(
     assert_same_bf16(&shared_up, &expected_up);
 }
 
-fn assert_mpp_offset_matches_mlx(linear: &GroupedLinear, ids: &[u32], combos: &[(i32, i32, bool)]) {
+fn assert_mpp_offset_matches_mlx(
+    linear: &GroupedLinear,
+    ids: &[u32],
+    combos: &[(i32, i32, bool)],
+    coalesced: bool,
+) {
     let rows = ids.len() as i32;
     let inputs = linear.weight.shape()[2] * 32 / i32::from(linear.bits);
     let values = (0..rows as usize * inputs as usize)
@@ -750,7 +755,7 @@ fn assert_mpp_offset_matches_mlx(linear: &GroupedLinear, ids: &[u32], combos: &[
         checked_fallback = true;
         let shared_offsets = if use_shared { Some(&offsets) } else { None };
         let actual = linear
-            .gather_mpp_offset(&x, &ids, tile_rows, sgs, shared_offsets)
+            .gather_mpp_offset(&x, &ids, tile_rows, sgs, shared_offsets, coalesced)
             .unwrap();
         assert_same_bf16(&actual, &expected);
     }
@@ -771,15 +776,28 @@ fn assert_mpp_offset_matrix(bits: u8) {
             .map(|row| ((row * 37 + row / 3) % 7) as u32)
             .collect::<Vec<_>>();
         ids.sort_unstable();
-        assert_mpp_offset_matches_mlx(&linear, &ids, &all_combos);
+        assert_mpp_offset_matches_mlx(&linear, &ids, &all_combos, true);
     }
     let mut ids = (0..65)
         .map(|row| ((row * 37 + row / 3) % 7) as u32)
         .collect::<Vec<_>>();
     ids.sort_unstable();
-    assert_mpp_offset_matches_mlx(&linear, &ids, &[(8, 1, true)]);
+    assert_mpp_offset_matches_mlx(&linear, &ids, &[(8, 1, true)], true);
+    assert_mpp_offset_matches_mlx(
+        &linear,
+        &ids,
+        &[(8, 1, true), (16, 2, true), (24, 4, true), (32, 4, true)],
+        false,
+    );
     let sparse = vec![3_u32; 33];
-    assert_mpp_offset_matches_mlx(&linear, &sparse, &[(8, 4, false), (32, 4, true)]);
+    assert_mpp_offset_matches_mlx(&linear, &sparse, &[(8, 4, false), (32, 4, true)], true);
+    let mut tiny: Vec<u32> = (0..7_u32)
+        .flat_map(|expert| std::iter::repeat_n(expert, expert as usize + 1))
+        .collect();
+    tiny.extend(std::iter::repeat_n(6_u32, 4));
+    tiny.sort_unstable();
+    assert_eq!(tiny.len(), 32);
+    assert_mpp_offset_matches_mlx(&linear, &tiny, &all_combos, true);
 }
 
 #[test]
@@ -791,7 +809,8 @@ fn expert_mpp_offset_matches_stock_bitwise() {
     ids.sort_unstable();
     for (rows, inputs) in [(2560, 768), (768, 2560)] {
         let linear = grouped_affine_linear_with_seed(65, rows, inputs, 8, 0);
-        assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)]);
+        assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)], true);
+        assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 4, true)], false);
     }
 }
 
@@ -803,7 +822,28 @@ fn expert_mpp_q4_offset_matches_stock_bitwise() {
         .map(|row| ((row * 37 + row / 5) % 65) as u32)
         .collect::<Vec<_>>();
     ids.sort_unstable();
-    assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)]);
+    assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)], true);
+    assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 4, true)], false);
+}
+
+#[test]
+fn mpp_coalesced_loader_gating_matches_qualified_regimes() {
+    for tokens in [128, 512] {
+        assert!(mpp_coalesced_loader(8, tokens, false));
+        assert!(mpp_coalesced_loader(8, tokens, true));
+    }
+    assert!(mpp_coalesced_loader(8, 1024, true));
+    assert!(!mpp_coalesced_loader(8, 1024, false));
+    assert!(!mpp_coalesced_loader(8, 2048, false));
+    assert!(!mpp_coalesced_loader(8, 2048, true));
+    assert!(mpp_coalesced_loader(4, 128, true));
+    assert!(!mpp_coalesced_loader(4, 128, false));
+    for tokens in [512, 1024, 2048] {
+        assert!(!mpp_coalesced_loader(4, tokens, true));
+        assert!(!mpp_coalesced_loader(4, tokens, false));
+    }
+    assert!(!mpp_coalesced_loader(6, 128, true));
+    assert!(!mpp_coalesced_loader(8, 64, false));
 }
 
 #[test]
@@ -2803,7 +2843,7 @@ fn expert_mpp_kernel_microbench() {
                 "mpp bm24 sgs4",
                 Box::new(|ids, offsets| {
                     linear
-                        .gather_mpp_offset(&x, ids, 24, 4, Some(offsets))
+                        .gather_mpp_offset(&x, ids, 24, 4, Some(offsets), true)
                         .unwrap()
                 }),
             ),
@@ -2811,7 +2851,7 @@ fn expert_mpp_kernel_microbench() {
                 "mpp bm32 sgs4",
                 Box::new(|ids, offsets| {
                     linear
-                        .gather_mpp_offset(&x, ids, 32, 4, Some(offsets))
+                        .gather_mpp_offset(&x, ids, 32, 4, Some(offsets), true)
                         .unwrap()
                 }),
             ),
@@ -2819,7 +2859,7 @@ fn expert_mpp_kernel_microbench() {
                 "mpp bm32 sgs2",
                 Box::new(|ids, offsets| {
                     linear
-                        .gather_mpp_offset(&x, ids, 32, 2, Some(offsets))
+                        .gather_mpp_offset(&x, ids, 32, 2, Some(offsets), true)
                         .unwrap()
                 }),
             ),
@@ -2827,7 +2867,7 @@ fn expert_mpp_kernel_microbench() {
                 "mpp bm32 sgs1",
                 Box::new(|ids, offsets| {
                     linear
-                        .gather_mpp_offset(&x, ids, 32, 1, Some(offsets))
+                        .gather_mpp_offset(&x, ids, 32, 1, Some(offsets), true)
                         .unwrap()
                 }),
             ),

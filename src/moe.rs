@@ -599,9 +599,18 @@ impl GroupedLinear {
         ids: &Array,
         tile_rows: i32,
         shared_offsets: Option<&Array>,
+        warm_prefill: bool,
     ) -> Result<Array> {
         let tokens = ids.shape()[0] / EXPERTS_PER_TOKEN as i32;
-        self.gather_mpp_offset(x, ids, tile_rows, mpp_sgs(tokens), shared_offsets)
+        let coalesced = mpp_coalesced_loader(self.bits, tokens, warm_prefill);
+        self.gather_mpp_offset(
+            x,
+            ids,
+            tile_rows,
+            mpp_sgs(tokens),
+            shared_offsets,
+            coalesced,
+        )
     }
 
     fn gather_mpp_offset(
@@ -611,6 +620,7 @@ impl GroupedLinear {
         tile_rows: i32,
         sgs: i32,
         shared_offsets: Option<&Array>,
+        coalesced: bool,
     ) -> Result<Array> {
         assert!(matches!(tile_rows, 8 | 16 | 24 | 32));
         assert!(matches!(sgs, 1 | 2 | 4));
@@ -643,26 +653,38 @@ impl GroupedLinear {
             None => expert_offsets(ids, experts)?,
         };
         thread_local! {
-            static KERNEL: RefCell<Option<(u8, MetalKernel)>> = const { RefCell::new(None) };
+            static KERNEL: RefCell<Option<(u8, bool, MetalKernel)>> = const { RefCell::new(None) };
         }
         KERNEL.with(|cached| {
             let mut cached = cached.borrow_mut();
-            if cached.as_ref().map(|(bits, _)| *bits) != Some(self.bits) {
-                let (name, header, source) = if self.bits == 4 {
-                    (
-                        "giga_moe_mpp_q4",
-                        metal::MPP_Q4_HEADER,
-                        metal::MPP_Q4_OFFSET,
-                    )
-                } else {
-                    (
-                        "giga_moe_mpp_q8",
-                        metal::MPP_Q8_HEADER,
-                        metal::MPP_Q8_OFFSET,
-                    )
+            if cached.as_ref().map(|(bits, variant, _)| (*bits, *variant))
+                != Some((self.bits, coalesced))
+            {
+                let (name, header, source) = match (self.bits, coalesced) {
+                    (4, true) => (
+                        "giga_moe_mpp_q4_coalesced",
+                        metal::MPP_Q4_COALESCED_HEADER,
+                        metal::MPP_Q4_COALESCED_OFFSET,
+                    ),
+                    (4, false) => (
+                        "giga_moe_mpp_q4_strided",
+                        metal::MPP_Q4_STRIDED_HEADER,
+                        metal::MPP_Q4_STRIDED_OFFSET,
+                    ),
+                    (_, true) => (
+                        "giga_moe_mpp_q8_coalesced",
+                        metal::MPP_Q8_COALESCED_HEADER,
+                        metal::MPP_Q8_COALESCED_OFFSET,
+                    ),
+                    _ => (
+                        "giga_moe_mpp_q8_strided",
+                        metal::MPP_Q8_STRIDED_HEADER,
+                        metal::MPP_Q8_STRIDED_OFFSET,
+                    ),
                 };
                 *cached = Some((
                     self.bits,
+                    coalesced,
                     MetalKernel::new(
                         name,
                         &["x", "w", "scales", "biases", "offsets"],
@@ -682,7 +704,7 @@ impl GroupedLinear {
                 // SAFETY: scheduled tiles cover every sorted row exactly once; each simdgroup
                 // stages weights for its own 32-column tile and clamps its input window inside
                 // the gathered activation rows, discarding partial-tile rows past the expert.
-                cached.as_ref().unwrap().1.apply(
+                cached.as_ref().unwrap().2.apply(
                     &[x, &self.weight, &self.scales, &self.biases, &offsets],
                     &[MetalKernelOutput {
                         shape: vec![rows, 1, outputs],
@@ -1561,6 +1583,17 @@ fn mpp_q8_enabled(tokens: i32) -> bool {
     )
 }
 
+// Coalesced adjacent-lane loading is qualified for Q8 128/512 warm and cold prefill,
+// Q8 warm 1024, and Q4 warm 128; Q8 cold 1024 (not repeatable), 2048, Q4 warm 512
+// (neutral/mixed), and other Q4 cells retain the strided loader.
+fn mpp_coalesced_loader(bits: u8, tokens: i32, warm_prefill: bool) -> bool {
+    match bits {
+        8 => matches!(tokens, 128 | 512) || (warm_prefill && tokens == 1024),
+        4 => warm_prefill && tokens == 128,
+        _ => false,
+    }
+}
+
 // Shared MPP schedule override (kept under the historical Q8 environment name).
 fn mpp_sgs(tokens: i32) -> i32 {
     static SGS: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
@@ -1920,12 +1953,14 @@ impl GroupedExperts {
                                 &ids,
                                 mpp_rows,
                                 Some(&offsets),
+                                warm_prefill,
                             )?,
                             self.up_proj.gather_mpp_offset_with_tile_rows(
                                 &gathered,
                                 &ids,
                                 mpp_rows,
                                 Some(&offsets),
+                                warm_prefill,
                             )?,
                         )
                     } else {
@@ -1986,6 +2021,7 @@ impl GroupedExperts {
                     &ids,
                     mpp_rows,
                     Some(&offsets),
+                    warm_prefill,
                 )?
             } else {
                 self.down_proj.gather_offset_down_with_tile_rows(
