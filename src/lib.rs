@@ -32,7 +32,7 @@ pub(crate) mod test_support {
     use half::bf16;
     use mlx_rs::{Array, Dtype};
 
-    use crate::engine::GigaChat4;
+    use crate::engine::{GenerationState, GigaChat4, LayerState};
     use crate::ops::Linear;
 
     pub static REAL_MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -68,6 +68,194 @@ pub(crate) mod test_support {
     pub(crate) fn dense(weights: &[f32], shape: &[i32]) -> Linear {
         Linear::Dense {
             weight: bf16_array(weights, shape),
+        }
+    }
+
+    fn assert_bf16_eq_bits(label: &str, actual: &Array, expected: &Array) {
+        let actual = actual.try_as_slice::<bf16>().unwrap();
+        let expected = expected.try_as_slice::<bf16>().unwrap();
+        let mut differing_bits = 0_u16;
+        let mut nonfinite = 0_u16;
+        for (&actual, &expected) in actual.iter().zip(expected) {
+            let bits = actual.to_bits();
+            differing_bits |= bits ^ expected.to_bits();
+            nonfinite |= u16::from((bits & 0x7fff) >= 0x7f80);
+        }
+        assert_eq!(nonfinite, 0, "{label} contains non-finite values");
+        if differing_bits != 0 {
+            let mut different = 0_usize;
+            let mut nonfinite = false;
+            let mut first = None;
+            let mut max_abs = 0.0_f32;
+            for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+                let actual_bits = actual.to_bits();
+                let expected_bits = expected.to_bits();
+                if actual_bits != expected_bits {
+                    different += 1;
+                    first.get_or_insert((index, actual_bits, expected_bits));
+                }
+                nonfinite |=
+                    ((actual_bits & 0x7fff) >= 0x7f80) | ((expected_bits & 0x7fff) >= 0x7f80);
+                max_abs = max_abs.max((actual.to_f32() - expected.to_f32()).abs());
+            }
+            assert!(!nonfinite, "{label} contains non-finite values");
+            let (index, actual_bits, expected_bits) = first.unwrap();
+            panic!(
+                "{label}: different={different}/{} first={index} ({actual_bits:#06x} vs {expected_bits:#06x}), max_abs={max_abs}",
+                actual.len()
+            );
+        }
+    }
+
+    fn assert_f32_eq_bits(label: &str, actual: &Array, expected: &Array) {
+        let actual = actual.try_as_slice::<f32>().unwrap();
+        let expected = expected.try_as_slice::<f32>().unwrap();
+        let mut differing_bits = 0_u32;
+        let mut nonfinite = 0_u32;
+        for (&actual, &expected) in actual.iter().zip(expected) {
+            let bits = actual.to_bits();
+            differing_bits |= bits ^ expected.to_bits();
+            nonfinite |= u32::from((bits & 0x7fff_ffff) >= 0x7f80_0000);
+        }
+        assert_eq!(nonfinite, 0, "{label} contains non-finite values");
+        if differing_bits != 0 {
+            let mut different = 0_usize;
+            let mut nonfinite = false;
+            let mut first = None;
+            let mut max_abs = 0.0_f32;
+            for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+                let actual_bits = actual.to_bits();
+                let expected_bits = expected.to_bits();
+                if actual_bits != expected_bits {
+                    different += 1;
+                    first.get_or_insert((index, actual_bits, expected_bits));
+                }
+                nonfinite |= ((actual_bits & 0x7fff_ffff) >= 0x7f80_0000)
+                    | ((expected_bits & 0x7fff_ffff) >= 0x7f80_0000);
+                max_abs = max_abs.max((actual - expected).abs());
+            }
+            assert!(!nonfinite, "{label} contains non-finite values");
+            let (index, actual_bits, expected_bits) = first.unwrap();
+            panic!(
+                "{label}: different={different}/{} first={index} ({actual_bits:#010x} vs {expected_bits:#010x}), max_abs={max_abs}",
+                actual.len()
+            );
+        }
+    }
+
+    pub(crate) fn assert_array_eq_bits(label: &str, actual: &Array, expected: &Array) {
+        assert_eq!(actual.shape(), expected.shape(), "{label} shape");
+        assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
+        match actual.dtype() {
+            Dtype::Bfloat16 => assert_bf16_eq_bits(label, actual, expected),
+            Dtype::Float32 => assert_f32_eq_bits(label, actual, expected),
+            Dtype::Uint32 => {
+                let actual = actual.try_as_slice::<u32>().unwrap();
+                let expected = expected.try_as_slice::<u32>().unwrap();
+                if actual != expected {
+                    let mut different = 0_usize;
+                    let mut first = None;
+                    for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+                        if actual != expected {
+                            different += 1;
+                            first.get_or_insert((index, actual, expected));
+                        }
+                    }
+                    let (index, actual_value, expected_value) = first.unwrap();
+                    panic!(
+                        "{label}: different={different}/{} first={index} ({actual_value:#x} vs {expected_value:#x})",
+                        actual.len()
+                    );
+                }
+            }
+            dtype => panic!("{label} unsupported test dtype {dtype:?}"),
+        }
+    }
+
+    fn state_arrays(state: &GenerationState) -> Vec<&Array> {
+        let mut arrays = Vec::new();
+        for layer in state.layers() {
+            match layer {
+                LayerState::GatedDeltaNet(state) => {
+                    arrays.push(&state.convolution_history);
+                    arrays.push(&state.recurrent_state);
+                }
+                LayerState::Mla(state) => {
+                    arrays.push(&state.keys);
+                    arrays.push(&state.values);
+                    arrays.push(&state.index_keys);
+                    if let Some(indices) = &state.last_selected_indices {
+                        arrays.push(indices);
+                    }
+                }
+            }
+        }
+        arrays
+    }
+
+    pub(crate) fn assert_generation_states_eq(
+        label: &str,
+        actual: &GenerationState,
+        expected: &GenerationState,
+    ) {
+        assert_eq!(actual.position(), expected.position(), "{label} position");
+        assert_eq!(
+            actual.layers().len(),
+            expected.layers().len(),
+            "{label} layer count"
+        );
+        let mut arrays = state_arrays(actual);
+        arrays.extend(state_arrays(expected));
+        mlx_rs::transforms::eval(arrays).unwrap();
+        for (layer, (actual, expected)) in actual.layers().iter().zip(expected.layers()).enumerate()
+        {
+            match (actual, expected) {
+                (LayerState::GatedDeltaNet(actual), LayerState::GatedDeltaNet(expected)) => {
+                    assert_array_eq_bits(
+                        &format!("{label} layer {layer} GDN convolution"),
+                        &actual.convolution_history,
+                        &expected.convolution_history,
+                    );
+                    assert_array_eq_bits(
+                        &format!("{label} layer {layer} GDN recurrent"),
+                        &actual.recurrent_state,
+                        &expected.recurrent_state,
+                    );
+                }
+                (LayerState::Mla(actual), LayerState::Mla(expected)) => {
+                    for (field, actual, expected) in [
+                        ("keys", &actual.keys, &expected.keys),
+                        ("values", &actual.values, &expected.values),
+                        ("index keys", &actual.index_keys, &expected.index_keys),
+                    ] {
+                        assert_array_eq_bits(
+                            &format!("{label} layer {layer} MLA {field}"),
+                            actual,
+                            expected,
+                        );
+                    }
+                    assert_eq!(
+                        actual.last_attention_mode, expected.last_attention_mode,
+                        "{label} layer {layer} MLA mode"
+                    );
+                    assert_eq!(
+                        actual.last_selected_indices.is_some(),
+                        expected.last_selected_indices.is_some(),
+                        "{label} layer {layer} MLA selected-index presence"
+                    );
+                    if let (Some(actual), Some(expected)) = (
+                        &actual.last_selected_indices,
+                        &expected.last_selected_indices,
+                    ) {
+                        assert_array_eq_bits(
+                            &format!("{label} layer {layer} MLA selected indices"),
+                            actual,
+                            expected,
+                        );
+                    }
+                }
+                _ => panic!("{label} layer {layer} state kind mismatch"),
+            }
         }
     }
 

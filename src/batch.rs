@@ -735,8 +735,7 @@ fn seconds(duration: Duration) -> f64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use half::bf16;
-    use mlx_rs::{Dtype, ops::indexing::TryIndexOp};
+    use mlx_rs::ops::indexing::TryIndexOp;
 
     use super::*;
 
@@ -1125,126 +1124,6 @@ pub(crate) mod tests {
         );
     }
 
-    fn compare_array(label: &str, actual: &Array, expected: &Array) {
-        assert_eq!(actual.shape(), expected.shape(), "{label} shape");
-        assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
-        match actual.dtype() {
-            Dtype::Bfloat16 => {
-                let actual_values = actual.to_vec_exact::<bf16>().unwrap();
-                let expected_values = expected.to_vec_exact::<bf16>().unwrap();
-                let mut different = 0_usize;
-                let mut max_abs = 0.0_f32;
-                for (&actual, &expected) in actual_values.iter().zip(&expected_values) {
-                    let actual_f32 = actual.to_f32();
-                    let expected_f32 = expected.to_f32();
-                    assert!(
-                        actual_f32.is_finite() && expected_f32.is_finite(),
-                        "{label} contains non-finite values"
-                    );
-                    if actual.to_bits() != expected.to_bits() {
-                        different += 1;
-                    }
-                    max_abs = max_abs.max((actual_f32 - expected_f32).abs());
-                }
-                assert_eq!(
-                    different,
-                    0,
-                    "{label}: different={different}/{}, max_abs={max_abs}",
-                    actual_values.len()
-                );
-            }
-            Dtype::Float32 => {
-                let actual_values = actual.to_vec_exact::<f32>().unwrap();
-                let expected_values = expected.to_vec_exact::<f32>().unwrap();
-                let mut different = 0_usize;
-                let mut max_abs = 0.0_f32;
-                for (&actual, &expected) in actual_values.iter().zip(&expected_values) {
-                    assert!(
-                        actual.is_finite() && expected.is_finite(),
-                        "{label} contains non-finite values"
-                    );
-                    if actual.to_bits() != expected.to_bits() {
-                        different += 1;
-                    }
-                    max_abs = max_abs.max((actual - expected).abs());
-                }
-                assert_eq!(
-                    different,
-                    0,
-                    "{label}: different={different}/{}, max_abs={max_abs}",
-                    actual_values.len()
-                );
-            }
-            Dtype::Uint32 => {
-                let actual_values = actual.to_vec_exact::<u32>().unwrap();
-                let expected_values = expected.to_vec_exact::<u32>().unwrap();
-                let different = actual_values
-                    .iter()
-                    .zip(&expected_values)
-                    .filter(|(actual, expected)| actual != expected)
-                    .count();
-                assert_eq!(
-                    different,
-                    0,
-                    "{label}: different={different}/{}",
-                    actual_values.len()
-                );
-            }
-            dtype => panic!("{label} unsupported test dtype {dtype:?}"),
-        }
-    }
-
-    fn compare_states(label: &str, actual: &GenerationState, expected: &GenerationState) {
-        use crate::engine::LayerState;
-
-        assert_eq!(actual.position(), expected.position(), "{label} position");
-        for (layer, (actual, expected)) in actual.layers().iter().zip(expected.layers()).enumerate()
-        {
-            match (actual, expected) {
-                (LayerState::GatedDeltaNet(actual), LayerState::GatedDeltaNet(expected)) => {
-                    compare_array(
-                        &format!("{label} layer {layer} GDN convolution"),
-                        &actual.convolution_history,
-                        &expected.convolution_history,
-                    );
-                    compare_array(
-                        &format!("{label} layer {layer} GDN recurrent"),
-                        &actual.recurrent_state,
-                        &expected.recurrent_state,
-                    );
-                }
-                (LayerState::Mla(actual), LayerState::Mla(expected)) => {
-                    for (field, actual, expected) in [
-                        ("keys", &actual.keys, &expected.keys),
-                        ("values", &actual.values, &expected.values),
-                        ("index keys", &actual.index_keys, &expected.index_keys),
-                    ] {
-                        compare_array(
-                            &format!("{label} layer {layer} MLA {field}"),
-                            actual,
-                            expected,
-                        );
-                    }
-                    assert_eq!(
-                        actual.last_selected_indices.is_some(),
-                        expected.last_selected_indices.is_some()
-                    );
-                    if let (Some(actual), Some(expected)) = (
-                        &actual.last_selected_indices,
-                        &expected.last_selected_indices,
-                    ) {
-                        compare_array(
-                            &format!("{label} layer {layer} MLA selected indices"),
-                            actual,
-                            expected,
-                        );
-                    }
-                }
-                _ => panic!("{label} layer {layer} state kind mismatch"),
-            }
-        }
-    }
-
     pub(crate) fn verify_batch_prefill_and_teacher_forced_decode(model: &GigaChat4) {
         let prompt = crate::test_support::REAL_PROMPT;
 
@@ -1262,12 +1141,12 @@ pub(crate) mod tests {
                 .prefill_batch(&[&prompt, &prompt], &mut states, 5)
                 .unwrap()
         };
-        compare_array(
+        crate::test_support::assert_array_eq_bits(
             "packed prefill row 0 logits",
             &packed_logits.try_index(0).unwrap(),
             &ordinary_logits,
         );
-        compare_states(
+        crate::test_support::assert_generation_states_eq(
             "packed prefill row 0",
             &packed_states[0],
             &ordinary_prefill_state,
@@ -1303,12 +1182,12 @@ pub(crate) mod tests {
                 .forward_batch_tokens_for_greedy(&[9375, 9375], &mut states)
                 .unwrap()
         };
-        compare_array(
+        crate::test_support::assert_array_eq_bits(
             "isolated batch decode row 0 logits",
             &isolated_next.try_index(0).unwrap(),
             &ordinary_next,
         );
-        compare_states(
+        crate::test_support::assert_generation_states_eq(
             "isolated batch decode row 0",
             &isolated_states[0],
             &ordinary_decode_state,
@@ -1334,12 +1213,12 @@ pub(crate) mod tests {
                 .forward_batch_tokens_for_greedy(&[9375, 9375], &mut states)
                 .unwrap()
         };
-        compare_array(
+        crate::test_support::assert_array_eq_bits(
             "packed-prefill batch decode row 0 logits",
             &packed_next.try_index(0).unwrap(),
             &ordinary_next,
         );
-        compare_states(
+        crate::test_support::assert_generation_states_eq(
             "packed-prefill batch decode row 0",
             &packed_states[0],
             &ordinary_decode_state,
@@ -1359,12 +1238,12 @@ pub(crate) mod tests {
                     .forward_batch_tokens_for_greedy(&[token, token], &mut states)
                     .unwrap()
             };
-            compare_array(
+            crate::test_support::assert_array_eq_bits(
                 &format!("teacher-forced step {step} logits"),
                 &packed_next.try_index(0).unwrap(),
                 &ordinary_next,
             );
-            compare_states(
+            crate::test_support::assert_generation_states_eq(
                 &format!("teacher-forced step {step} row 0"),
                 &packed_states[0],
                 &ordinary_decode_state,
@@ -1425,18 +1304,6 @@ pub(crate) mod tests {
                 (state, logits)
             })
             .collect::<Vec<_>>();
-        let ordinary_outputs = ordinary_states
-            .iter()
-            .map(|(state, logits)| {
-                let mut decode_state = state.clone();
-                crate::test_support::greedy_decode_from_prefill(
-                    model,
-                    logits,
-                    &mut decode_state,
-                    DECODE_STEPS,
-                )
-            })
-            .collect::<Vec<_>>();
         let mut packed_states = [
             model.initial_state().unwrap(),
             model.initial_state().unwrap(),
@@ -1446,17 +1313,22 @@ pub(crate) mod tests {
             let mut states = packed_states.iter_mut().collect::<Vec<_>>();
             model.prefill_batch(&prompts, &mut states, 1024).unwrap()
         };
+        let mut ordinary_outputs = Vec::with_capacity(prompts.len());
         for row in 0..prompts.len() {
-            compare_array(
+            crate::test_support::assert_array_eq_bits(
                 &format!("distinct 128 prefill row {row} logits"),
                 &packed_logits.try_index(row as i32).unwrap(),
                 &ordinary_states[row].1,
             );
-            compare_states(
+            crate::test_support::assert_generation_states_eq(
                 &format!("distinct 128 prefill row {row}"),
                 &packed_states[row],
                 &ordinary_states[row].0,
             );
+            let token = indexing::argmax(&ordinary_states[row].1, None)
+                .unwrap()
+                .item_exact::<u32>();
+            ordinary_outputs.push(vec![token]);
         }
 
         for step in 0..DECODE_STEPS {
@@ -1476,16 +1348,22 @@ pub(crate) mod tests {
                     .unwrap()
             };
             for row in 0..prompts.len() {
-                compare_array(
+                crate::test_support::assert_array_eq_bits(
                     &format!("distinct 128 teacher-forced step {step} row {row} logits"),
                     &packed_logits.try_index(row as i32).unwrap(),
                     &ordinary_logits[row],
                 );
-                compare_states(
+                crate::test_support::assert_generation_states_eq(
                     &format!("distinct 128 teacher-forced step {step} row {row}"),
                     &packed_states[row],
                     &ordinary_states[row].0,
                 );
+                if step + 1 < DECODE_STEPS {
+                    let token = indexing::argmax(&ordinary_logits[row], None)
+                        .unwrap()
+                        .item_exact::<u32>();
+                    ordinary_outputs[row].push(token);
+                }
             }
         }
 

@@ -1,5 +1,4 @@
 use half::bf16;
-use mlx_rs::Dtype;
 
 use super::*;
 use crate::test_support::bf16_array;
@@ -206,72 +205,6 @@ fn generation_state_preserves_layer_types_and_position() {
     assert_eq!(state.position(), 7);
 }
 
-fn compare_array_bits(label: &str, actual: &Array, expected: &Array) {
-    assert_eq!(actual.shape(), expected.shape(), "{label} shape");
-    assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
-    match actual.dtype() {
-        Dtype::Bfloat16 => assert_eq!(
-            actual.to_vec_exact::<bf16>().unwrap(),
-            expected.to_vec_exact::<bf16>().unwrap(),
-            "{label}"
-        ),
-        Dtype::Float32 => assert_eq!(
-            actual.to_vec_exact::<f32>().unwrap(),
-            expected.to_vec_exact::<f32>().unwrap(),
-            "{label}"
-        ),
-        Dtype::Uint32 => assert_eq!(
-            actual.to_vec_exact::<u32>().unwrap(),
-            expected.to_vec_exact::<u32>().unwrap(),
-            "{label}"
-        ),
-        dtype => panic!("unsupported test dtype {dtype:?} for {label}"),
-    }
-}
-
-fn compare_generation_states(actual: &GenerationState, expected: &GenerationState) {
-    assert_eq!(actual.position, expected.position);
-    for (layer, (actual, expected)) in actual.layers.iter().zip(&expected.layers).enumerate() {
-        match (actual, expected) {
-            (LayerState::GatedDeltaNet(actual), LayerState::GatedDeltaNet(expected)) => {
-                compare_array_bits(
-                    &format!("GDN convolution layer {layer}"),
-                    &actual.convolution_history,
-                    &expected.convolution_history,
-                );
-                compare_array_bits(
-                    &format!("GDN recurrence layer {layer}"),
-                    &actual.recurrent_state,
-                    &expected.recurrent_state,
-                );
-            }
-            (LayerState::Mla(actual), LayerState::Mla(expected)) => {
-                for (name, actual, expected) in [
-                    ("keys", &actual.keys, &expected.keys),
-                    ("values", &actual.values, &expected.values),
-                    ("index keys", &actual.index_keys, &expected.index_keys),
-                ] {
-                    compare_array_bits(&format!("MLA {name} layer {layer}"), actual, expected);
-                }
-                assert_eq!(actual.last_attention_mode, expected.last_attention_mode);
-                match (
-                    &actual.last_selected_indices,
-                    &expected.last_selected_indices,
-                ) {
-                    (Some(actual), Some(expected)) => compare_array_bits(
-                        &format!("MLA selection layer {layer}"),
-                        actual,
-                        expected,
-                    ),
-                    (None, None) => {}
-                    _ => panic!("MLA selection presence differs at layer {layer}"),
-                }
-            }
-            _ => panic!("state kind differs at layer {layer}"),
-        }
-    }
-}
-
 fn compare_bf16_within(label: &str, actual: &Array, expected: &Array, max_abs: f32) {
     assert_eq!(actual.shape(), expected.shape(), "{label} shape");
     let actual = actual.to_vec_exact::<bf16>().unwrap();
@@ -313,7 +246,11 @@ pub(crate) fn verify_final_moe_row_pruning(model: &GigaChat4) {
         greedy(&actual_logits).unwrap(),
         greedy(&expected_logits).unwrap()
     );
-    compare_generation_states(&actual_state, &expected_state);
+    crate::test_support::assert_generation_states_eq(
+        "final MoE row pruning",
+        &actual_state,
+        &expected_state,
+    );
 }
 
 #[test]
@@ -506,18 +443,26 @@ pub(crate) fn verify_nextn_pair_verification(model: &GigaChat4) {
         let expected_proposal_hidden = model
             .forward_hidden_token(proposal, &mut sequential_state)
             .unwrap();
-        compare_array_bits(
+        crate::test_support::assert_array_eq_bits(
             "paired anchor hidden",
             &anchor_hidden,
             &expected_anchor_hidden,
         );
-        compare_array_bits(
+        crate::test_support::assert_array_eq_bits(
             "paired proposal hidden",
             &proposal_hidden,
             &expected_proposal_hidden,
         );
-        compare_generation_states(&anchor_state, &expected_anchor_state);
-        compare_generation_states(&paired_state, &sequential_state);
+        crate::test_support::assert_generation_states_eq(
+            "paired anchor state",
+            &anchor_state,
+            &expected_anchor_state,
+        );
+        crate::test_support::assert_generation_states_eq(
+            "paired two-token state",
+            &paired_state,
+            &sequential_state,
+        );
         paired
     };
 
