@@ -285,6 +285,7 @@ const int tid = int(thread_index_in_threadgroup);
 const int simd_group = int(simdgroup_index_in_threadgroup);
 const int lane = int(thread_index_in_simdgroup);
 const int history = keys_shape[0];
+constexpr int NUM_SG = THREADS / 32;
 const int raw_blocks = (history + 31) / 32;
 const int active_blocks = raw_blocks < 32 ? raw_blocks : 32;
 threadgroup float probs[2048];
@@ -301,7 +302,7 @@ if (lane < 16) {
         query_high[i] = float(query[query_base + 128 + lane * 4 + i]);
     }
 }
-for (int s = simd_group; s < history; s += 8) {
+for (int s = simd_group; s < history; s += NUM_SG) {
     const int key_base = (s * 32 + head) * 192;
     float partial = 0.0f;
     for (int i = 0; i < 4; ++i) {
@@ -324,7 +325,7 @@ for (int s = simd_group; s < history; s += 8) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 const float negative_infinity = -metal::numeric_limits<float>::infinity();
-for (int block = simd_group; block < active_blocks; block += 8) {
+for (int block = simd_group; block < active_blocks; block += NUM_SG) {
     float total = negative_infinity;
     for (int s = block * 32 + lane; s < history; s += 1024) {
         total = giga_mla_max_op(probs[s], total);
@@ -339,13 +340,13 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 const float keep_max =
     lane < active_blocks ? block_partials[lane] : negative_infinity;
 const float maximum = giga_mla_simd_max(keep_max);
-for (int s = tid; s < history; s += 256) {
+for (int s = tid; s < history; s += THREADS) {
     const float shifted = probs[s] - maximum;
     probs[s] = metal::precise::exp(shifted);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-for (int block = simd_group; block < active_blocks; block += 8) {
+for (int block = simd_group; block < active_blocks; block += NUM_SG) {
     float total = 0.0f;
     for (int s = block * 32 + lane; s < history; s += 1024) {
         total = probs[s] + total;
@@ -358,21 +359,23 @@ for (int block = simd_group; block < active_blocks; block += 8) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const float keep_sum = lane < active_blocks ? block_partials[lane] : 0.0f;
 const float total = simd_sum(keep_sum);
-for (int s = tid; s < history; s += 256) {
+for (int s = tid; s < history; s += THREADS) {
     probs[s] = probs[s] / total;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 const int output_base = head * 128;
-float keep[16];
-for (int j = 0; j < 16; ++j) {
+constexpr int DIMS = 128 / NUM_SG;
+constexpr int CHUNK = DIMS < 8 ? DIMS : 8;
+float keep[DIMS];
+for (int j = 0; j < DIMS; ++j) {
     keep[j] = 0.0f;
 }
 for (int block = 0; block < active_blocks; ++block) {
-    for (int group = 0; group < 2; ++group) {
-        const int dim_base = simd_group * 16 + group * 8;
-        float accumulators[8];
-        for (int j = 0; j < 8; ++j) {
+    for (int group = 0; group < DIMS; group += CHUNK) {
+        const int dim_base = simd_group * DIMS + group;
+        float accumulators[CHUNK];
+        for (int j = 0; j < CHUNK; ++j) {
             accumulators[j] = 0.0f;
         }
         const int s0 = block * 32 + lane;
@@ -380,7 +383,7 @@ for (int block = 0; block < active_blocks; ++block) {
             if (s0 < history) {
                 const float probability = probs[s0];
                 const int value_base = (s0 * 32 + head) * 128 + dim_base;
-                for (int j = 0; j < 8; ++j) {
+                for (int j = 0; j < CHUNK; ++j) {
                     const float product =
                         probability * float(values[value_base + j]);
                     accumulators[j] = product + accumulators[j];
@@ -389,7 +392,7 @@ for (int block = 0; block < active_blocks; ++block) {
         } else {
             const float probability0 = probs[s0];
             const int value_base0 = (s0 * 32 + head) * 128 + dim_base;
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < CHUNK; ++j) {
                 const float product =
                     probability0 * float(values[value_base0 + j]);
                 accumulators[j] = product + accumulators[j];
@@ -398,25 +401,25 @@ for (int block = 0; block < active_blocks; ++block) {
             if (s1 < history) {
                 const float probability1 = probs[s1];
                 const int value_base1 = (s1 * 32 + head) * 128 + dim_base;
-                for (int j = 0; j < 8; ++j) {
+                for (int j = 0; j < CHUNK; ++j) {
                     const float product =
                         probability1 * float(values[value_base1 + j]);
                     accumulators[j] = product + accumulators[j];
                 }
             }
         }
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < CHUNK; ++j) {
             const float intermediate = simd_sum(accumulators[j]);
             if (lane == block) {
-                keep[group * 8 + j] = intermediate + 0.0f;
+                keep[group + j] = intermediate + 0.0f;
             }
         }
     }
 }
-for (int j = 0; j < 16; ++j) {
+for (int j = 0; j < DIMS; ++j) {
     const float result = simd_sum(keep[j]);
     if (lane == 0) {
-        out[output_base + simd_group * 16 + j] = result;
+        out[output_base + simd_group * DIMS + j] = result;
     }
 }
 "#;

@@ -1632,6 +1632,18 @@ fn mla_input_proj_policy_defaults_on_with_explicit_fallbacks() {
 }
 
 #[test]
+fn mla_decode_attention_threads_policy_defaults_split_with_overrides() {
+    use super::kernels::decode_attention_threads_policy;
+    for value in [None, Some(""), Some("default"), Some("on"), Some("unknown")] {
+        assert_eq!(decode_attention_threads_policy(value), (256, 512));
+    }
+    assert_eq!(decode_attention_threads_policy(Some("256")), (256, 256));
+    assert_eq!(decode_attention_threads_policy(Some("legacy")), (256, 256));
+    assert_eq!(decode_attention_threads_policy(Some("512")), (256, 512));
+    assert_eq!(decode_attention_threads_policy(Some("1024")), (256, 1024));
+}
+
+#[test]
 fn mla_packed_input_projection_matches_stock_bitwise() {
     let config = MlaConfig {
         hidden_size: 2560,
