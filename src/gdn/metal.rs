@@ -508,6 +508,60 @@ if (token == tokens - 1) {
 }
 "#;
 
+pub(super) const DIRECT_CONVOLUTION_CHUNK_QKVZ_VEC4: &str = r#"
+#pragma METAL fp math_mode(safe)
+constexpr int KEY_WIDTH = H * D;
+constexpr int QKVZ_HEAD = 2 * D * (1 + R);
+const uint channel = thread_position_in_grid.x * 4;
+const int token = thread_position_in_grid.y;
+const int tokens = qkvz_shape[0];
+const int qkvz_width = qkvz_shape[1];
+const int channels = history_in_shape[1];
+int column;
+if (channel < KEY_WIDTH) {
+    column = (channel / D) * QKVZ_HEAD + channel % D;
+} else if (channel < 2 * KEY_WIDTH) {
+    int key = channel - KEY_WIDTH;
+    column = (key / D) * QKVZ_HEAD + D + key % D;
+} else {
+    int value = channel - 2 * KEY_WIDTH;
+    column = (value / (D * R)) * QKVZ_HEAD + 2 * D + value % (D * R);
+}
+device const bfloat4* weight_vectors = (device const bfloat4*)(weight + channel * 4);
+bfloat4 w0 = weight_vectors[0];
+bfloat4 w1 = weight_vectors[1];
+bfloat4 w2 = weight_vectors[2];
+bfloat4 w3 = weight_vectors[3];
+bfloat4 x = bfloat4(bfloat(0.0f));
+for (int tap = 0; tap < 4; ++tap) {
+    int source = token + tap;
+    device const bfloat4* input = source < 3
+        ? (device const bfloat4*)(history_in + source * channels + channel)
+        : (device const bfloat4*)(qkvz + (source - 3) * qkvz_width + column);
+    bfloat4 value = *input;
+    bfloat4 taps = { w0[tap], w1[tap], w2[tap], w3[tap] };
+    bfloat4 product = value * taps;
+    x = product + x;
+}
+bfloat4 result;
+for (int lane = 0; lane < 4; ++lane) {
+    bfloat value = x[lane];
+    bfloat y = bfloat(1.0f) / (bfloat(1.0f) + metal::exp(metal::abs(value)));
+    bfloat sigmoid = value < 0 ? y : bfloat(1.0f) - y;
+    result[lane] = value * sigmoid;
+}
+*(device bfloat4*)(conv + token * channels + channel) = result;
+if (token == tokens - 1) {
+    for (int row = 0; row < 3; ++row) {
+        int source = tokens + row;
+        device const bfloat4* input = source < 3
+            ? (device const bfloat4*)(history_in + source * channels + channel)
+            : (device const bfloat4*)(qkvz + (source - 3) * qkvz_width + column);
+        *(device bfloat4*)(history_out + row * channels + channel) = *input;
+    }
+}
+"#;
+
 pub(super) const PREFILL_PROLOGUE: &str = r#"
 #pragma METAL fp math_mode(safe)
 constexpr int Hk = 16;

@@ -277,6 +277,20 @@ pub(super) fn direct_convolution_chunk_qkvz(
     conv1d_weight: &Array,
     shape: &GatedDeltaNetShape,
 ) -> Result<(Array, Array)> {
+    let vectorized = shape.mixed_size() % 4 == 0
+        && shape.qkvz_size() % 4 == 0
+        && shape.head_dim % 4 == 0
+        && (shape.head_dim * shape.head_repeat()) % 4 == 0;
+    direct_convolution_chunk_qkvz_impl(history, qkvz, conv1d_weight, shape, vectorized)
+}
+
+pub(super) fn direct_convolution_chunk_qkvz_impl(
+    history: &Array,
+    qkvz: &Array,
+    conv1d_weight: &Array,
+    shape: &GatedDeltaNetShape,
+    vectorized: bool,
+) -> Result<(Array, Array)> {
     let tokens = qkvz.shape()[0];
     let channels = shape.mixed_size();
     assert!(tokens > 0);
@@ -286,11 +300,25 @@ pub(super) fn direct_convolution_chunk_qkvz(
     assert_eq!(history.dtype(), Dtype::Bfloat16);
     assert_eq!(conv1d_weight.shape(), [channels, 1, GDN_CONV_KERNEL_SIZE]);
     assert_eq!(conv1d_weight.dtype(), Dtype::Bfloat16);
+    let vectorized = vectorized
+        && channels % 4 == 0
+        && shape.qkvz_size() % 4 == 0
+        && shape.head_dim % 4 == 0
+        && (shape.head_dim * shape.head_repeat()) % 4 == 0;
+    let channel_groups = if vectorized { channels / 4 } else { channels };
     let kernel = MetalKernel::new(
-        "giga_gdn_direct_convolution_chunk_qkvz",
+        if vectorized {
+            "giga_gdn_direct_convolution_chunk_qkvz_vec4"
+        } else {
+            "giga_gdn_direct_convolution_chunk_qkvz"
+        },
         &["history_in", "qkvz", "weight"],
         &["conv", "history_out"],
-        metal::DIRECT_CONVOLUTION_CHUNK_QKVZ,
+        if vectorized {
+            metal::DIRECT_CONVOLUTION_CHUNK_QKVZ_VEC4
+        } else {
+            metal::DIRECT_CONVOLUTION_CHUNK_QKVZ
+        },
         MetalKernelOptions {
             ensure_row_contiguous: true,
             ..Default::default()
@@ -310,8 +338,8 @@ pub(super) fn direct_convolution_chunk_qkvz(
                     dtype: Dtype::Bfloat16,
                 },
             ],
-            (channels, tokens, 1),
-            (channels.min(32), 1, 1),
+            (channel_groups, tokens, 1),
+            (channel_groups.min(32), 1, 1),
             fast::MetalKernelApplyOptions {
                 template_args: vec![
                     ("D".into(), TemplateArg::Int(shape.head_dim)),

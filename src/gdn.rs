@@ -2,9 +2,36 @@ mod kernels;
 mod metal;
 
 use kernels::{
-    direct_convolution_chunk_impl, direct_convolution_chunk_qkvz, direct_convolution_step,
-    fused_decode_head, metal_gated_output_norm,
+    direct_convolution_chunk_impl, direct_convolution_chunk_qkvz,
+    direct_convolution_chunk_qkvz_impl, direct_convolution_step, fused_decode_head,
+    metal_gated_output_norm,
 };
+
+/// Compiles the mapped vectorized GDN prefill convolution before the first prompt.
+pub(crate) fn prewarm_mapped_convolution() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let shape = GatedDeltaNetShape::GIGACHAT4;
+        let Ok(history) =
+            Array::zeros::<half::bf16>(&[GDN_CONV_KERNEL_SIZE - 1, shape.mixed_size()])
+        else {
+            return;
+        };
+        let Ok(qkvz) = Array::zeros::<half::bf16>(&[1, shape.qkvz_size()]) else {
+            return;
+        };
+        let Ok(weights) =
+            Array::zeros::<half::bf16>(&[shape.mixed_size(), 1, GDN_CONV_KERNEL_SIZE])
+        else {
+            return;
+        };
+        if let Ok((conv, history)) =
+            direct_convolution_chunk_qkvz_impl(&history, &qkvz, &weights, &shape, true)
+        {
+            let _ = transforms::eval([&conv, &history]);
+        }
+    });
+}
 
 use std::cell::Cell;
 
@@ -780,11 +807,11 @@ fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize, warm_prefill:
     static AUTOMATIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let forced = *MAPPED.get_or_init(|| std::env::var("GIGA_GDN_CONV").as_deref() == Ok("mapped"));
     let automatic = *AUTOMATIC.get_or_init(|| std::env::var_os("GIGA_GDN_CONV").is_none());
-    forced || (automatic && mapped_cold_default(tokens, prompt_tokens, warm_prefill))
+    forced || (automatic && mapped_prefill_default(tokens, prompt_tokens, warm_prefill))
 }
 
-fn mapped_cold_default(tokens: usize, prompt_tokens: usize, warm_prefill: bool) -> bool {
-    !warm_prefill && tokens == prompt_tokens && matches!(tokens, 19 | 512)
+fn mapped_prefill_default(tokens: usize, prompt_tokens: usize, _warm_prefill: bool) -> bool {
+    tokens <= DIRECT_CONVOLUTION_MAX_TOKENS && prompt_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
 }
 
 fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool {

@@ -515,21 +515,35 @@ fn direct_convolution_dispatch_excludes_decode_long_prompts_and_legacy_fallback(
 }
 
 #[test]
-fn mapped_convolution_default_is_cold_single_chunk_19_or_512_only() {
-    assert!(mapped_cold_default(19, 19, false));
-    assert!(mapped_cold_default(512, 512, false));
+fn mapped_convolution_default_covers_all_direct_prefill_regimes() {
     for (tokens, prompt_tokens, warm_prefill) in [
+        (19, 19, false),
         (19, 19, true),
-        (512, 512, true),
-        (18, 18, false),
-        (20, 20, false),
-        (511, 511, false),
-        (513, 513, false),
-        (19, 38, false),
-        (512, 1024, false),
         (128, 128, false),
+        (128, 128, true),
+        (512, 512, false),
+        (512, 512, true),
+        (512, 1024, false),
+        (1024, 1024, true),
+        (1, 1, false),
+        (1024, 1024, false),
     ] {
-        assert!(!mapped_cold_default(tokens, prompt_tokens, warm_prefill));
+        assert!(
+            mapped_prefill_default(tokens, prompt_tokens, warm_prefill),
+            "tokens {tokens}, prompt {prompt_tokens}, warm {warm_prefill}"
+        );
+    }
+    for (tokens, prompt_tokens, warm_prefill) in [
+        (1025, 1025, false),
+        (1025, 1025, true),
+        (512, 2048, false),
+        (1024, 2048, true),
+        (2048, 2048, false),
+    ] {
+        assert!(
+            !mapped_prefill_default(tokens, prompt_tokens, warm_prefill),
+            "tokens {tokens}, prompt {prompt_tokens}, warm {warm_prefill}"
+        );
     }
 }
 
@@ -778,18 +792,22 @@ fn direct_qkvz_convolution_matches_mixed_layout_bitwise() {
         let qkvz = bf16_array(&qkvz_values, &[tokens, shape.qkvz_size()]);
         let (expected_conv, expected_history) =
             direct_convolution_chunk(&history, &mixed, &weights).unwrap();
-        let (actual_conv, actual_history) =
-            direct_convolution_chunk_qkvz(&history, &qkvz, &weights, &shape).unwrap();
-        assert_eq!(
-            actual_conv.to_vec_exact::<bf16>().unwrap(),
-            expected_conv.to_vec_exact::<bf16>().unwrap(),
-            "convolution output for {tokens} tokens"
-        );
-        assert_eq!(
-            actual_history.to_vec_exact::<bf16>().unwrap(),
-            expected_history.to_vec_exact::<bf16>().unwrap(),
-            "history for {tokens} tokens"
-        );
+        for vectorized in [false, true] {
+            let (actual_conv, actual_history) = super::kernels::direct_convolution_chunk_qkvz_impl(
+                &history, &qkvz, &weights, &shape, vectorized,
+            )
+            .unwrap();
+            assert_eq!(
+                actual_conv.to_vec_exact::<bf16>().unwrap(),
+                expected_conv.to_vec_exact::<bf16>().unwrap(),
+                "vectorized={vectorized} convolution output for {tokens} tokens"
+            );
+            assert_eq!(
+                actual_history.to_vec_exact::<bf16>().unwrap(),
+                expected_history.to_vec_exact::<bf16>().unwrap(),
+                "vectorized={vectorized} history for {tokens} tokens"
+            );
+        }
     }
 }
 

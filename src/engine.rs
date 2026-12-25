@@ -703,6 +703,12 @@ impl GigaChat4 {
         } else if quantization_bits == 8 {
             crate::ops::prewarm_mpp_q8_dense();
         }
+        if layers
+            .iter()
+            .any(|layer| matches!(layer.attention, Attention::GatedDeltaNet(_)))
+        {
+            crate::gdn::prewarm_mapped_convolution();
+        }
         Ok(Self {
             package,
             embeddings,
