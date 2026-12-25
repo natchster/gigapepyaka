@@ -698,6 +698,9 @@ impl GigaChat4 {
         if clear_cache_after_load_enabled() {
             mlx_rs::memory::clear_cache()?;
         }
+        if quantization_bits == 4 {
+            crate::ops::prewarm_mpp_q4_dense();
+        }
         Ok(Self {
             package,
             embeddings,
