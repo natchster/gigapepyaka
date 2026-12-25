@@ -1,25 +1,28 @@
 pub(super) const MPP_Q8_DENSE_HEADER: &str = r#"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
-inline void giga_qmm_mpp_word(threadgroup bfloat* dst, uint word, float4 scale, float4 bias) {
+inline void giga_qmm_mpp_q8_word(threadgroup bfloat* dst, uint word, float4 scale, float4 bias) {
     float4 values = fma(float4(as_type<uchar4>(word)), scale, bias);
     *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) = metal::vec<bfloat, 4>(values);
 }
-template <ushort RowTile, int K, int N>
-__attribute__((always_inline)) inline void giga_qmm_mpp_run(
+template <ushort RowTile>
+__attribute__((always_inline)) inline void giga_qmm_mpp_q8_run(
     device bfloat* xp,
     device const uint* w,
     device const bfloat* scales,
     device const bfloat* biases,
     device bfloat* out,
     threadgroup bfloat* stage,
+    int K,
+    int N,
     int column,
     int col_tile,
     int y_row,
     int rows,
     uint lane) {
     constexpr ushort Cols = 32;
-    constexpr ushort KS = 32;
+    constexpr ushort KS = 64;
+    constexpr ushort Stage = KS + 4;
     int base_row = y_row + rows - int(RowTile);
     if (base_row < 0) base_row = 0;
     auto a = tensor(xp + size_t(base_row) * K,
@@ -28,49 +31,58 @@ __attribute__((always_inline)) inline void giga_qmm_mpp_run(
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<1>> op;
     tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
-        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
-    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(
-        stage + Cols * KS, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
     auto b0 = bt0.slice<KS, Cols>(0, 0);
-    auto b1 = bt1.slice<KS, Cols>(0, 0);
     auto a0 = a.template slice<KS, RowTile>(0, 0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
 #pragma unroll
     for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
-    constexpr int groups = K / 64;
+    const int groups = K / 64;
     device const uint4* w_vec = reinterpret_cast<device const uint4*>(
         w + size_t(column) * (K / 4));
     device const bfloat* scale_row = scales + size_t(column) * groups;
     device const bfloat* bias_row = biases + size_t(column) * groups;
-    constexpr int steps = K / 32;
-    uint4 cur_lo = w_vec[0];
-    uint4 cur_hi = w_vec[1];
+    const int steps = groups;
+    uint4 cur0 = w_vec[0];
+    uint4 cur1 = w_vec[1];
+    uint4 cur2 = w_vec[2];
+    uint4 cur3 = w_vec[3];
     float cur_scale = float(scale_row[0]);
     float cur_bias = float(bias_row[0]);
 #pragma unroll 1
     for (int step = 0; step < steps; ++step) {
-        threadgroup bfloat* dst = stage + (step & 1) * (Cols * KS) + lane * KS;
+        threadgroup bfloat* dst = stage + lane * Stage;
         float4 scale4 = float4(cur_scale);
         float4 bias4 = float4(cur_bias);
-        giga_qmm_mpp_word(dst + 0, cur_lo.x, scale4, bias4);
-        giga_qmm_mpp_word(dst + 4, cur_lo.y, scale4, bias4);
-        giga_qmm_mpp_word(dst + 8, cur_lo.z, scale4, bias4);
-        giga_qmm_mpp_word(dst + 12, cur_lo.w, scale4, bias4);
-        giga_qmm_mpp_word(dst + 16, cur_hi.x, scale4, bias4);
-        giga_qmm_mpp_word(dst + 20, cur_hi.y, scale4, bias4);
-        giga_qmm_mpp_word(dst + 24, cur_hi.z, scale4, bias4);
-        giga_qmm_mpp_word(dst + 28, cur_hi.w, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 0, cur0.x, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 4, cur0.y, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 8, cur0.z, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 12, cur0.w, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 16, cur1.x, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 20, cur1.y, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 24, cur1.z, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 28, cur1.w, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 32, cur2.x, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 36, cur2.y, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 40, cur2.z, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 44, cur2.w, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 48, cur3.x, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 52, cur3.y, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 56, cur3.z, scale4, bias4);
+        giga_qmm_mpp_q8_word(dst + 60, cur3.w, scale4, bias4);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (step + 1 < steps) {
             const int next = step + 1;
-            cur_lo = w_vec[next * 2];
-            cur_hi = w_vec[next * 2 + 1];
-            cur_scale = float(scale_row[next >> 1]);
-            cur_bias = float(bias_row[next >> 1]);
+            cur0 = w_vec[next * 4];
+            cur1 = w_vec[next * 4 + 1];
+            cur2 = w_vec[next * 4 + 2];
+            cur3 = w_vec[next * 4 + 3];
+            cur_scale = float(scale_row[next]);
+            cur_bias = float(bias_row[next]);
         }
         auto as = a.template slice<KS, RowTile>(step * KS, 0);
-        if (step & 1) op.run(as, b1, acc);
-        else op.run(as, b0, acc);
+        op.run(as, b0, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int shift = y_row - base_row;
 #pragma unroll
@@ -88,20 +100,24 @@ __attribute__((always_inline)) inline void giga_qmm_mpp_run(
 
 pub(super) const MPP_Q8_DENSE: &str = r#"
 constexpr ushort Cols = 32;
-constexpr ushort KS = 32;
-threadgroup bfloat stages[SGS * 2 * Cols * KS];
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+const int M = int(x_shape[0]);
+const int K = int(x_shape[1]);
+const int N = int(w_shape[0]);
+threadgroup bfloat stages[SGS * Cols * Stage];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint col_tile = threadgroup_position_in_grid.x * SGS + sg;
-if (col_tile >= N / 32) return;
+if (col_tile >= uint(N / 32)) return;
 const int y_row = int(threadgroup_position_in_grid.y) * int(RowTile);
 if (y_row >= M) return;
 const int rows = min(int(RowTile), M - y_row);
 const uint column = col_tile * 32 + lane;
-threadgroup bfloat* stage = stages + sg * (2 * Cols * KS);
+threadgroup bfloat* stage = stages + sg * (Cols * Stage);
 device bfloat* xp = const_cast<device bfloat*>(x);
-giga_qmm_mpp_run<RowTile, K, N>(
-    xp, w, scales, biases, out, stage, int(column), int(col_tile), y_row, rows, lane);
+giga_qmm_mpp_q8_run<RowTile>(
+    xp, w, scales, biases, out, stage, K, N, int(column), int(col_tile), y_row, rows, lane);
 "#;
 
 pub(super) const MPP_Q4_DENSE_HEADER: &str = r#"

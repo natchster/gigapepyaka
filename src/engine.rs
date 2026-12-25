@@ -700,6 +700,8 @@ impl GigaChat4 {
         }
         if quantization_bits == 4 {
             crate::ops::prewarm_mpp_q4_dense();
+        } else if quantization_bits == 8 {
+            crate::ops::prewarm_mpp_q8_dense();
         }
         Ok(Self {
             package,

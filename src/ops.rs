@@ -124,7 +124,7 @@ impl Linear {
             let inputs = x.shape().last().copied().unwrap_or(0);
             let rows = (x.size() / inputs.max(1) as usize) as i32;
             let outputs = weight.shape()[0];
-            if dense_mpp_q8_eligible(rows, inputs, outputs, tile_rows) {
+            if x.ndim() == 2 && dense_mpp_q8_eligible(rows, inputs, outputs, tile_rows) {
                 return mpp_q8_dense_matmul(x, weight, scales, biases, tile_rows, sgs);
             }
         }
@@ -578,14 +578,16 @@ pub(crate) fn pack_dense_qmv_affine(
     Ok(Some((packed, splits)))
 }
 
+fn mpp_q8_dense_policy(value: Option<&str>) -> bool {
+    default_on_policy(
+        value,
+        &["off", "0", "false", "none", "stock", "legacy", "mlx"],
+    )
+}
+
 fn mpp_q8_dense_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("GIGA_MPP_Q8").as_deref(),
-            Ok("1" | "on" | "true" | "all")
-        )
-    })
+    *ENABLED.get_or_init(|| mpp_q8_dense_policy(std::env::var("GIGA_MPP_Q8").ok().as_deref()))
 }
 
 fn dense_mpp_q8_eligible(rows: i32, inputs: i32, outputs: i32, tile_rows: i32) -> bool {
@@ -612,7 +614,7 @@ fn mpp_q8_dense_sgs() -> i32 {
             .ok()
             .and_then(|value| value.parse::<i32>().ok())
             .filter(|sgs| matches!(sgs, 1 | 2 | 4))
-            .unwrap_or(4)
+            .unwrap_or(2)
     })
 }
 
@@ -629,8 +631,8 @@ pub(crate) fn mpp_q8_dense_matmul(
     }
     let inputs = x.shape().last().copied().unwrap_or(0);
     let outputs = weight.shape()[0];
-    let rows = x.size() as i32 / inputs.max(1);
-    if x.ndim() < 1
+    let rows = x.shape()[0];
+    if x.ndim() != 2
         || x.dtype() != Dtype::Bfloat16
         || weight.ndim() != 2
         || weight.dtype() != Dtype::Uint32
@@ -646,11 +648,9 @@ pub(crate) fn mpp_q8_dense_matmul(
         || rows < tile_rows
     {
         return Err(Exception::custom(
-            "dense MPP Q8 matmul requires aligned affine Q8 shapes and BF16 rows",
+            "dense MPP Q8 matmul requires aligned affine Q8 shapes and 2D BF16 rows",
         ));
     }
-    let mut shape = x.shape().to_vec();
-    *shape.last_mut().unwrap() = outputs;
     let tiles = (rows + tile_rows - 1) / tile_rows;
     let column_groups = ((outputs / 32) + sgs - 1) / sgs;
     thread_local! {
@@ -660,7 +660,7 @@ pub(crate) fn mpp_q8_dense_matmul(
         &KERNEL,
         || {
             fast::MetalKernel::new(
-                "giga_qmm_mpp",
+                "giga_qmm_mpp_q8",
                 &["x", "w", "scales", "biases"],
                 &["out"],
                 metal::MPP_Q8_DENSE,
@@ -678,7 +678,7 @@ pub(crate) fn mpp_q8_dense_matmul(
                 kernel.apply(
                     &[x, weight, scales, biases],
                     &[fast::MetalKernelOutput {
-                        shape,
+                        shape: vec![rows, outputs],
                         dtype: Dtype::Bfloat16,
                     }],
                     (column_groups * 32 * sgs, tiles, 1),
@@ -687,9 +687,6 @@ pub(crate) fn mpp_q8_dense_matmul(
                         template_args: vec![
                             ("RowTile".into(), fast::TemplateArg::Int(tile_rows)),
                             ("SGS".into(), fast::TemplateArg::Int(sgs)),
-                            ("K".into(), fast::TemplateArg::Int(inputs)),
-                            ("N".into(), fast::TemplateArg::Int(outputs)),
-                            ("M".into(), fast::TemplateArg::Int(rows)),
                         ],
                         ..Default::default()
                     },
@@ -842,6 +839,28 @@ pub(crate) fn prewarm_mpp_q4_dense() {
         };
         let weight = Array::from_slice(&[0u32; 32 * 8], &[32, 8]);
         if let Ok(out) = mpp_q4_dense_matmul(&x, &weight, &scales, &biases, tile_rows, sgs) {
+            let _ = transforms::eval([&out]);
+        }
+    });
+}
+
+pub(crate) fn prewarm_mpp_q8_dense() {
+    if !mpp_q8_dense_enabled() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let tile_rows = mpp_q8_dense_tile_rows();
+        let sgs = mpp_q8_dense_sgs();
+        let (Ok(x), Ok(scales), Ok(biases)) = (
+            ops::zeros_dtype(&[tile_rows, 64], Dtype::Bfloat16),
+            ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
+            ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
+        ) else {
+            return;
+        };
+        let weight = Array::from_slice(&[0u32; 32 * 16], &[32, 16]);
+        if let Ok(out) = mpp_q8_dense_matmul(&x, &weight, &scales, &biases, tile_rows, sgs) {
             let _ = transforms::eval([&out]);
         }
     });
@@ -2394,7 +2413,7 @@ mod tests {
                     assert_eq!(
                         bf16::from_f32(actual).to_bits(),
                         bf16::from_f32(expected).to_bits(),
-                        "bitwise mismatch rows={rows} inputs={inputs} outputs={outputs} tile={tile_rows} sgs={sgs} element={index}: got {actual}, expected {expected}"
+                        "bitwise Q8 KS64 mismatch rows={rows} inputs={inputs} outputs={outputs} tile={tile_rows} sgs={sgs} element={index}: got {actual}, expected {expected}"
                     );
                 }
             }
@@ -2649,8 +2668,8 @@ mod tests {
             for m in [512, 1024, 2048] {
                 let x = bf16_array(&synthetic_bf16(99, (m * k) as usize, 1.0), &[m, k]);
                 let flops = 2.0 * m as f64 * n as f64 * k as f64;
-                let mut stock_times = Vec::new();
-                let mut mpp_times = Vec::new();
+                let variants = [(32, 4), (32, 2), (16, 2), (24, 2)];
+                let mut times: Vec<Vec<f64>> = vec![Vec::new(); variants.len() + 1];
                 for _ in 0..2 {
                     ops::quantized_matmul(
                         &x,
@@ -2667,10 +2686,12 @@ mod tests {
                     .unwrap()
                     .eval()
                     .unwrap();
-                    mpp_q8_dense_matmul(&x, &weight, &scales, &biases, 32, 4)
-                        .unwrap()
-                        .eval()
-                        .unwrap();
+                    for &(bm, sgs) in &variants {
+                        mpp_q8_dense_matmul(&x, &weight, &scales, &biases, bm, sgs)
+                            .unwrap()
+                            .eval()
+                            .unwrap();
+                    }
                 }
                 for _ in 0..5 {
                     let start = Instant::now();
@@ -2689,31 +2710,37 @@ mod tests {
                     .unwrap()
                     .eval()
                     .unwrap();
-                    stock_times.push(start.elapsed().as_secs_f64());
-                    let start = Instant::now();
-                    mpp_q8_dense_matmul(&x, &weight, &scales, &biases, 32, 4)
-                        .unwrap()
-                        .eval()
-                        .unwrap();
-                    mpp_times.push(start.elapsed().as_secs_f64());
+                    times[0].push(start.elapsed().as_secs_f64());
+                    for (slot, &(bm, sgs)) in variants.iter().enumerate() {
+                        let start = Instant::now();
+                        mpp_q8_dense_matmul(&x, &weight, &scales, &biases, bm, sgs)
+                            .unwrap()
+                            .eval()
+                            .unwrap();
+                        times[slot + 1].push(start.elapsed().as_secs_f64());
+                    }
                 }
-                stock_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                mpp_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                let stock = stock_times[2];
-                let mpp = mpp_times[2];
-                eprintln!(
-                    "{name} M={m} N={n} K={k}: stock {:.3} ms ({:.2} TFLOP/s), mpp {:.3} ms ({:.2} TFLOP/s)",
-                    stock * 1e3,
-                    flops / stock / 1e12,
-                    mpp * 1e3,
-                    flops / mpp / 1e12
-                );
+                let mut line = format!("{name} M={m} N={n} K={k}:");
+                let mut labels = vec!["stock".to_string()];
+                labels.extend(variants.iter().map(|(bm, sgs)| format!("bm{bm}s{sgs}")));
+                for (slot, label) in labels.iter().enumerate() {
+                    times[slot].sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let t = times[slot][2];
+                    line.push_str(&format!(
+                        " {label} {:.3}ms/{:.2}TF",
+                        t * 1e3,
+                        flops / t / 1e12
+                    ));
+                }
+                eprintln!("{line}");
             }
         }
     }
 
     #[test]
     fn dense_mpp_q8_eligibility_covers_large_only_shapes() {
+        assert_default_on_metal_policy(mpp_q8_dense_policy);
+        assert!(!mpp_q8_dense_policy(Some("none")));
         assert!(dense_mpp_q8_eligible(512, 2560, 12288, 32));
         assert!(dense_mpp_q8_eligible(512, 512, 8192, 32));
         assert!(dense_mpp_q8_eligible(2048, 2560, 8192, 32));
@@ -2727,9 +2754,6 @@ mod tests {
 
     #[test]
     fn dense_mpp_q8_matches_stock_quantized_matmul_bitwise() {
-        // Keep grid tiles >= 512 so stock selects affine_qmm_t rather than split-K.
-        // Cover every tile size once and every SGS on a compact shape, then use a
-        // representative full-shape combination to avoid redundant Metal JITs.
         assert_bitwise_q8_dense(65, 128, 5472, &[8, 16, 24, 32, 48], &[4]);
         assert_bitwise_q8_dense(33, 64, 8192, &[32], &[1, 2]);
         assert_bitwise_q8_dense(512, 128, 1024, &[8], &[4]);
@@ -2737,6 +2761,8 @@ mod tests {
         assert_bitwise_q8_dense(512, 2560, 768, &[32], &[4]);
         assert_bitwise_q8_dense(512, 768, 2560, &[32], &[4]);
         assert_bitwise_q8_dense(1024, 1024, 2560, &[16, 24, 48], &[4]);
+        assert_bitwise_q8_dense(512, 2560, 12288, &[32], &[2]);
+        assert_bitwise_q8_dense(32, 64, 32, &[32], &[2]);
         let shaped = bf16_array(&synthetic_bf16(77, 65 * 8 * 128, 1.0), &[65, 8, 128]);
         let weights = bf16_array(&synthetic_bf16(88, 1024 * 128, 0.25), &[1024, 128]);
         let (weight, scales, biases) = ops::quantize(
@@ -2749,30 +2775,7 @@ mod tests {
         )
         .unwrap();
         let biases = biases.unwrap();
-        let expected = ops::quantized_matmul(
-            &shaped,
-            &weight,
-            &scales,
-            Some(&biases),
-            QuantizedMatmulOptions {
-                mode: QuantizationMode::Affine,
-                group_size: Some(64),
-                bits: Some(8),
-                transpose: true,
-            },
-        )
-        .unwrap();
-        let actual = mpp_q8_dense_matmul(&shaped, &weight, &scales, &biases, 32, 4).unwrap();
-        assert_eq!(actual.shape(), [65, 8, 1024]);
-        let actual = actual.to_vec_cast::<f32>().unwrap();
-        let expected = expected.to_vec_cast::<f32>().unwrap();
-        for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(
-                bf16::from_f32(actual).to_bits(),
-                bf16::from_f32(expected).to_bits(),
-                "batched mismatch element={index}: got {actual}, expected {expected}"
-            );
-        }
+        assert!(mpp_q8_dense_matmul(&shaped, &weight, &scales, &biases, 32, 4).is_err());
     }
 
     #[test]
