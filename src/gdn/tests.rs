@@ -2275,20 +2275,8 @@ fn shared_chunked_recurrence_matches_legacy_bitwise() {
     for tokens in [1, 2, 7, 8, 9, 17, 129] {
         let input = prepared_gigachat_prefill(tokens, "normal", true);
         let beta = nn::sigmoid(&input.b).unwrap();
-        let legacy = chunked_recurrent_prefill_with_beta_variant(
-            &input.initial,
-            &input.q,
-            &input.k,
-            &input.v,
-            &beta,
-            &input.log_decay,
-            &GatedDeltaNetShape::GIGACHAT4,
-            false,
-            4,
-        )
-        .unwrap();
-        for sgs in [2, 4, 8, 16] {
-            let shared = chunked_recurrent_prefill_with_beta_variant(
+        let run = |shared, sgs| {
+            chunked_recurrent_prefill_with_beta_variant(
                 &input.initial,
                 &input.q,
                 &input.k,
@@ -2296,10 +2284,14 @@ fn shared_chunked_recurrence_matches_legacy_bitwise() {
                 &beta,
                 &input.log_decay,
                 &GatedDeltaNetShape::GIGACHAT4,
-                true,
+                shared,
                 sgs,
             )
-            .unwrap();
+            .unwrap()
+        };
+        let legacy = run(false, 4);
+        for sgs in [2, 4, 8, 16] {
+            let shared = run(true, sgs);
             let context = format!("tokens {tokens}, SGS {sgs}");
             assert_exact_f32(&shared.0, &legacy.0, &format!("{context}: state"));
             assert_exact_f32(&shared.1, &legacy.1, &format!("{context}: output"));

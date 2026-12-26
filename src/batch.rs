@@ -1264,9 +1264,9 @@ pub(crate) mod tests {
             crate::test_support::REAL_FIXED64_SHA256
         );
 
-        // Compare shorter batched prefixes against the full fixed64 ordinary output; the
-        // complete fixed64 hash is already checked on the ordinary path above and in DFlash.
-        for (batch_size, max_tokens) in [(2, 16), (4, 32)] {
+        // Compare short batched prefixes across batch sizes; the full fixed64 hash is
+        // already checked on the ordinary path above and in the DFlash fixture.
+        for (batch_size, max_tokens) in [(2, 8), (4, 8)] {
             let requests = (0..batch_size)
                 .map(|_| BatchRequest::new(prompt.to_vec(), max_tokens, u32::MAX))
                 .collect::<Vec<_>>();

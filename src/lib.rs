@@ -71,84 +71,106 @@ pub(crate) mod test_support {
         }
     }
 
-    fn assert_bf16_eq_bits(label: &str, actual: &Array, expected: &Array) {
-        let actual = actual.try_as_slice::<bf16>().unwrap();
-        let expected = expected.try_as_slice::<bf16>().unwrap();
-        let mut differing_bits = 0_u16;
-        let mut nonfinite = 0_u16;
-        for (&actual, &expected) in actual.iter().zip(expected) {
-            let bits = actual.to_bits();
-            differing_bits |= bits ^ expected.to_bits();
-            nonfinite |= u16::from((bits & 0x7fff) >= 0x7f80);
+    trait ExactBits: Copy {
+        const HEX_WIDTH: usize;
+        fn bits(self) -> u32;
+        fn is_nonfinite(self) -> bool;
+        fn distance(self, other: Self) -> f32;
+    }
+
+    impl ExactBits for bf16 {
+        const HEX_WIDTH: usize = 6;
+
+        fn bits(self) -> u32 {
+            u32::from(self.to_bits())
         }
-        assert_eq!(nonfinite, 0, "{label} contains non-finite values");
+
+        fn is_nonfinite(self) -> bool {
+            (self.to_bits() & 0x7fff) >= 0x7f80
+        }
+
+        fn distance(self, other: Self) -> f32 {
+            (self.to_f32() - other.to_f32()).abs()
+        }
+    }
+
+    impl ExactBits for f32 {
+        const HEX_WIDTH: usize = 10;
+
+        fn bits(self) -> u32 {
+            self.to_bits()
+        }
+
+        fn is_nonfinite(self) -> bool {
+            (self.to_bits() & 0x7fff_ffff) >= 0x7f80_0000
+        }
+
+        fn distance(self, other: Self) -> f32 {
+            (self - other).abs()
+        }
+    }
+
+    fn assert_exact_eq_bits<T: ExactBits + mlx_rs::ArrayElement>(
+        label: &str,
+        actual: &Array,
+        expected: &Array,
+    ) {
+        let actual = actual.try_as_slice::<T>().unwrap();
+        let expected = expected.try_as_slice::<T>().unwrap();
+        let mut differing_bits = 0_u32;
+        let mut nonfinite = false;
+        for (&actual, &expected) in actual.iter().zip(expected) {
+            differing_bits |= actual.bits() ^ expected.bits();
+            nonfinite |= actual.is_nonfinite();
+        }
+        assert!(!nonfinite, "{label} contains non-finite values");
         if differing_bits != 0 {
             let mut different = 0_usize;
             let mut nonfinite = false;
             let mut first = None;
             let mut max_abs = 0.0_f32;
             for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-                let actual_bits = actual.to_bits();
-                let expected_bits = expected.to_bits();
+                let actual_bits = actual.bits();
+                let expected_bits = expected.bits();
                 if actual_bits != expected_bits {
                     different += 1;
                     first.get_or_insert((index, actual_bits, expected_bits));
                 }
-                nonfinite |=
-                    ((actual_bits & 0x7fff) >= 0x7f80) | ((expected_bits & 0x7fff) >= 0x7f80);
-                max_abs = max_abs.max((actual.to_f32() - expected.to_f32()).abs());
+                nonfinite |= actual.is_nonfinite() | expected.is_nonfinite();
+                max_abs = max_abs.max(actual.distance(expected));
             }
             assert!(!nonfinite, "{label} contains non-finite values");
             let (index, actual_bits, expected_bits) = first.unwrap();
             panic!(
-                "{label}: different={different}/{} first={index} ({actual_bits:#06x} vs {expected_bits:#06x}), max_abs={max_abs}",
-                actual.len()
+                "{label}: different={different}/{} first={index} ({actual_bits:#0width$x} vs {expected_bits:#0width$x}), max_abs={max_abs}",
+                actual.len(),
+                width = T::HEX_WIDTH
             );
         }
     }
 
-    fn assert_f32_eq_bits(label: &str, actual: &Array, expected: &Array) {
-        let actual = actual.try_as_slice::<f32>().unwrap();
-        let expected = expected.try_as_slice::<f32>().unwrap();
-        let mut differing_bits = 0_u32;
-        let mut nonfinite = 0_u32;
-        for (&actual, &expected) in actual.iter().zip(expected) {
-            let bits = actual.to_bits();
-            differing_bits |= bits ^ expected.to_bits();
-            nonfinite |= u32::from((bits & 0x7fff_ffff) >= 0x7f80_0000);
-        }
-        assert_eq!(nonfinite, 0, "{label} contains non-finite values");
-        if differing_bits != 0 {
-            let mut different = 0_usize;
-            let mut nonfinite = false;
-            let mut first = None;
-            let mut max_abs = 0.0_f32;
-            for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
-                let actual_bits = actual.to_bits();
-                let expected_bits = expected.to_bits();
-                if actual_bits != expected_bits {
-                    different += 1;
-                    first.get_or_insert((index, actual_bits, expected_bits));
-                }
-                nonfinite |= ((actual_bits & 0x7fff_ffff) >= 0x7f80_0000)
-                    | ((expected_bits & 0x7fff_ffff) >= 0x7f80_0000);
-                max_abs = max_abs.max((actual - expected).abs());
-            }
-            assert!(!nonfinite, "{label} contains non-finite values");
-            let (index, actual_bits, expected_bits) = first.unwrap();
-            panic!(
-                "{label}: different={different}/{} first={index} ({actual_bits:#010x} vs {expected_bits:#010x}), max_abs={max_abs}",
-                actual.len()
-            );
-        }
+    #[test]
+    #[should_panic(expected = "different=1/2 first=1")]
+    fn exact_bit_assertion_reports_first_mismatch() {
+        let actual = bf16_array(&[1.0, 2.0], &[2]);
+        let expected = bf16_array(&[1.0, 3.0], &[2]);
+        assert_array_eq_bits("unit bf16", &actual, &expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "unit f32 contains non-finite values")]
+    fn exact_bit_assertion_rejects_nonfinite_values() {
+        let actual = Array::from_slice(&[1.0_f32], &[1]);
+        let expected = Array::from_slice(&[f32::INFINITY], &[1]);
+        assert_array_eq_bits("unit f32", &actual, &expected);
     }
 
     pub(crate) fn assert_array_eq_bits(label: &str, actual: &Array, expected: &Array) {
         assert_eq!(actual.shape(), expected.shape(), "{label} shape");
         assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
         match actual.dtype() {
-            Dtype::Bfloat16 => assert_bf16_eq_bits(label, actual, expected),
-            Dtype::Float32 => assert_f32_eq_bits(label, actual, expected),
+            Dtype::Bfloat16 => assert_exact_eq_bits::<bf16>(label, actual, expected),
+            Dtype::Float32 => assert_exact_eq_bits::<f32>(label, actual, expected),
             Dtype::Uint32 => {
                 let actual = actual.try_as_slice::<u32>().unwrap();
                 let expected = expected.try_as_slice::<u32>().unwrap();
