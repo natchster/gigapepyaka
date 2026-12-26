@@ -708,6 +708,7 @@ impl GigaChat4 {
             .any(|layer| matches!(layer.attention, Attention::GatedDeltaNet(_)))
         {
             crate::gdn::prewarm_mapped_convolution();
+            crate::gdn::prewarm_chunked_recurrence();
         }
         Ok(Self {
             package,

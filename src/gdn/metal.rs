@@ -1037,3 +1037,248 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8: &str = r#"
 #undef GIGA_SUB
 #undef GIGA_AT
 "#;
+
+pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Copyright © 2024 Apple Inc. MIT license.
+// Non-NAX C=8 WY algorithm from MLX PR #4020, commit 1b49f198.
+// Shared-work variant: one threadgroup holds SGS adjacent value slices. The
+// threadgroup computes KKt/Tinv (simdgroup 0), QKt (simdgroup 1), and the
+// sixteen W tiles (split across all simdgroups) once instead of redundantly
+// in every value-slice simdgroup. Per-slice WS/U/delta/output/state arithmetic
+// keeps the original operation and accumulation order.
+#define GIGA_AT(TILE, IDX) TILE.thread_elements()[IDX]
+#define GIGA_SUB(TILE0, TILE1, TILE2)                    \
+    {                                                    \
+        GIGA_AT(TILE0, 0) = GIGA_AT(TILE1, 0) - GIGA_AT(TILE2, 0); \
+        GIGA_AT(TILE0, 1) = GIGA_AT(TILE1, 1) - GIGA_AT(TILE2, 1); \
+    }
+#define GIGA_FMA(TILE0, S, TILE1, TILE2)                          \
+    {                                                             \
+        GIGA_AT(TILE0, 0) = S * GIGA_AT(TILE1, 0) + GIGA_AT(TILE2, 0); \
+        GIGA_AT(TILE0, 1) = S * GIGA_AT(TILE1, 1) + GIGA_AT(TILE2, 1); \
+    }
+#define GIGA_SCALE(TILE0, S)              \
+    {                                     \
+        GIGA_AT(TILE0, 0) *= S;           \
+        GIGA_AT(TILE0, 1) *= S;           \
+    }
+#define GIGA_SCALE2(TILE0, S0, S1)        \
+    {                                     \
+        GIGA_AT(TILE0, 0) *= S0;          \
+        GIGA_AT(TILE0, 1) *= S1;          \
+    }
+#define GIGA_SCALE_TRI(TILE0, S0, S1)                    \
+    {                                                    \
+        GIGA_AT(TILE0, 0) *= fn > fm ? 0.0f : S0;        \
+        GIGA_AT(TILE0, 1) *= fn + 1 > fm ? 0.0f : S1;    \
+    }
+#define GIGA_SCALE_TRIEQ(TILE0, S0, S1)                  \
+    {                                                    \
+        GIGA_AT(TILE0, 0) *= fn >= fm ? 0.0f : S0;       \
+        GIGA_AT(TILE0, 1) *= fn + 1 >= fm ? 0.0f : S1;   \
+    }
+#define GIGA_LOAD_M(M, SRC, LD, B)                                      \
+    if constexpr (B) {                                                   \
+        GIGA_AT(M, 0) = static_cast<float>(                              \
+            fm < valid_rows ? (SRC)[fm * (LD) + fn] : 0.0f);             \
+        GIGA_AT(M, 1) = static_cast<float>(                              \
+            fm < valid_rows ? (SRC)[fm * (LD) + fn + 1] : 0.0f);         \
+    } else {                                                             \
+        GIGA_AT(M, 0) = static_cast<float>((SRC)[fm * (LD) + fn]);       \
+        GIGA_AT(M, 1) = static_cast<float>((SRC)[fm * (LD) + fn + 1]);   \
+    }
+#define GIGA_LOAD_MT(M, SRC, LD, B)                                     \
+    if constexpr (B) {                                                   \
+        GIGA_AT(M, 0) = static_cast<float>(                              \
+            fn < valid_rows ? (SRC)[fn * (LD) + fm] : 0.0f);             \
+        GIGA_AT(M, 1) = static_cast<float>(                              \
+            fn + 1 < valid_rows ? (SRC)[(fn + 1) * (LD) + fm] : 0.0f);   \
+    } else {                                                             \
+        GIGA_AT(M, 0) = static_cast<float>((SRC)[fn * (LD) + fm]);       \
+        GIGA_AT(M, 1) = static_cast<float>((SRC)[(fn + 1) * (LD) + fm]); \
+    }
+#define GIGA_PROCESS_CHUNK(B, VALID, SLOT)                                         \
+    {                                                                              \
+        const short valid_rows = VALID;                                             \
+        float g_val = thread_index_in_simdgroup < static_cast<uint>(valid_rows)     \
+            ? log_decay_[thread_index_in_simdgroup * Hv]                            \
+            : 0.0f;                                                                \
+        float gamma_val = simd_prefix_inclusive_sum(g_val);                         \
+        if (thread_index_in_simdgroup < C) {                                        \
+            gamma[thread_index_in_simdgroup] = gamma_val;                           \
+        }                                                                          \
+        simdgroup_barrier(mem_flags::mem_threadgroup);                              \
+        float gamma_fm = metal::fast::exp(gamma[fm]);                               \
+        float gamma_fmdfn = metal::fast::exp(                                       \
+            metal::min(gamma[fm] - gamma[fn], 0.0f));                               \
+        float gamma_fmdfn1 = metal::fast::exp(                                      \
+            metal::min(gamma[fm] - gamma[fn + 1], 0.0f));                           \
+        float gamma_Cdfn = metal::fast::exp(gamma[C - 1] - gamma[fn]);              \
+        float gamma_Cdfn1 = metal::fast::exp(gamma[C - 1] - gamma[fn + 1]);         \
+        float gamma_C = metal::fast::exp(gamma[C - 1]);                             \
+        float beta_fm = fm < valid_rows                                             \
+            ? static_cast<float>(beta_[fm * Hv])                                    \
+            : 0.0f;                                                                 \
+        simdgroup_float8x8 K_tile, KT_tile, Q_tile, V_tile, W_tile, U_tile, WS_tile; \
+        simdgroup_float8x8 delta_tile, tmp_tile, QKt_tile, out_tile, KD_tile;       \
+        const uint sg = thread_position_in_threadgroup.y;                           \
+        if (sg == 0) {                                                              \
+            simdgroup_float8x8 KKt_tile =                                           \
+                make_filled_simdgroup_matrix<float, 8>(0.0f);                       \
+            _Pragma("unroll")                                                       \
+            for (int kk = 0; kk < Dk; kk += 8) {                                    \
+                GIGA_LOAD_M(K_tile, k_ + kk, Dk * Hv, B)                            \
+                GIGA_LOAD_MT(KT_tile, k_ + kk, Dk * Hv, B)                          \
+                simdgroup_multiply_accumulate(KKt_tile, K_tile, KT_tile, KKt_tile); \
+            }                                                                       \
+            simdgroup_float8x8 KKtK_tile = KKt_tile;                                \
+            GIGA_SCALE_TRIEQ(KKtK_tile, beta_fm, beta_fm)                           \
+            simdgroup_float8x8 P;                                                   \
+            GIGA_AT(P, 0) = GIGA_AT(KKtK_tile, 0);                                  \
+            GIGA_AT(P, 1) = GIGA_AT(KKtK_tile, 1);                                  \
+            simdgroup_float8x8 Tinv_shared_mat;                                     \
+            GIGA_SUB(Tinv_shared_mat, I_tile, KKtK_tile)                            \
+            _Pragma("unroll")                                                       \
+            for (int step = 1; (1 << step) < C; ++step) {                           \
+                simdgroup_multiply(P, P, P);                                        \
+                simdgroup_multiply_accumulate(                                      \
+                    Tinv_shared_mat, Tinv_shared_mat, P, Tinv_shared_mat);          \
+            }                                                                       \
+            shared_tinv[lane * 2 + 0] = GIGA_AT(Tinv_shared_mat, 0);               \
+            shared_tinv[lane * 2 + 1] = GIGA_AT(Tinv_shared_mat, 1);               \
+        }                                                                          \
+        if (sg == 1) {                                                              \
+            QKt_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                \
+            _Pragma("unroll")                                                       \
+            for (int kk = 0; kk < Dk; kk += 8) {                                    \
+                GIGA_LOAD_M(Q_tile, q_ + kk, Hv * Dk, B)                            \
+                GIGA_LOAD_MT(K_tile, k_ + kk, Hv * Dk, B)                           \
+                simdgroup_multiply_accumulate(QKt_tile, Q_tile, K_tile, QKt_tile);  \
+            }                                                                       \
+            GIGA_SCALE_TRI(QKt_tile, gamma_fmdfn, gamma_fmdfn1)                     \
+            shared_qkt[(SLOT) * 64 + lane * 2 + 0] = GIGA_AT(QKt_tile, 0);          \
+            shared_qkt[(SLOT) * 64 + lane * 2 + 1] = GIGA_AT(QKt_tile, 1);          \
+        }                                                                          \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                            \
+        simdgroup_float8x8 Tinv;                                                    \
+        GIGA_AT(Tinv, 0) = shared_tinv[lane * 2 + 0];                               \
+        GIGA_AT(Tinv, 1) = shared_tinv[lane * 2 + 1];                               \
+        const int tiles_per_sg = (Dk / 8) / SGS;                                    \
+        const int tile_base = int(sg) * tiles_per_sg;                               \
+        for (int ti = 0; ti < tiles_per_sg; ++ti) {                                 \
+            const int tile_idx = tile_base + ti;                                    \
+            const int kk = tile_idx * 8;                                            \
+            GIGA_LOAD_M(K_tile, k_ + kk, Dk * Hv, B)                                \
+            GIGA_SCALE(K_tile, beta_fm)                                             \
+            simdgroup_multiply(W_tile, Tinv, K_tile);                               \
+            GIGA_SCALE(W_tile, gamma_fm)                                            \
+            shared_w[tile_idx * 64 + lane * 2 + 0] = GIGA_AT(W_tile, 0);            \
+            shared_w[tile_idx * 64 + lane * 2 + 1] = GIGA_AT(W_tile, 1);            \
+        }                                                                          \
+        GIGA_SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)                             \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                            \
+        WS_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                     \
+        _Pragma("unroll")                                                           \
+        for (int kk = 0; kk < Dk; kk += 8) {                                        \
+            GIGA_AT(W_tile, 0) = shared_w[(kk / 8) * 64 + lane * 2 + 0];            \
+            GIGA_AT(W_tile, 1) = shared_w[(kk / 8) * 64 + lane * 2 + 1];            \
+            simdgroup_multiply_accumulate(WS_tile, W_tile, S_tile[kk / 8], WS_tile); \
+        }                                                                          \
+        GIGA_LOAD_M(V_tile, v_, Dv * Hv, B)                                         \
+        GIGA_SCALE(V_tile, beta_fm)                                                 \
+        simdgroup_multiply(U_tile, Tinv, V_tile);                                   \
+        GIGA_SUB(delta_tile, U_tile, WS_tile)                                       \
+        tmp_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                    \
+        _Pragma("unroll")                                                           \
+        for (int kk = 0; kk < Dk; kk += 8) {                                        \
+            GIGA_LOAD_M(Q_tile, q_ + kk, Hv * Dk, B)                                \
+            GIGA_SCALE(Q_tile, gamma_fm)                                            \
+            simdgroup_multiply_accumulate(tmp_tile, Q_tile, S_tile[kk / 8], tmp_tile); \
+        }                                                                          \
+        GIGA_AT(QKt_tile, 0) = shared_qkt[(SLOT) * 64 + lane * 2 + 0];              \
+        GIGA_AT(QKt_tile, 1) = shared_qkt[(SLOT) * 64 + lane * 2 + 1];              \
+        simdgroup_multiply_accumulate(out_tile, QKt_tile, delta_tile, tmp_tile);    \
+        if (fm < valid_rows) {                                                       \
+            y_[fm * Hv * Dv + fn] = GIGA_AT(out_tile, 0) / metal::sqrt(float(Dk));  \
+            y_[fm * Hv * Dv + fn + 1] =                                             \
+                GIGA_AT(out_tile, 1) / metal::sqrt(float(Dk));                      \
+        }                                                                          \
+        _Pragma("unroll")                                                           \
+        for (int kk = 0; kk < Dk; kk += 8) {                                        \
+            GIGA_LOAD_MT(K_tile, k_ + kk, Hv * Dk, B)                               \
+            GIGA_SCALE2(K_tile, gamma_Cdfn, gamma_Cdfn1)                            \
+            simdgroup_multiply(KD_tile, K_tile, delta_tile);                        \
+            GIGA_FMA(S_tile[kk / 8], gamma_C, S_tile[kk / 8], KD_tile)              \
+        }                                                                          \
+    }
+
+    constexpr int Dk = 128;
+    constexpr int Dv = 128;
+    constexpr int Hv = 32;
+    constexpr int C = 8;
+    const int T = q_shape[0];
+    const int hv_idx = thread_position_in_grid.z;
+    const short qid = thread_index_in_simdgroup / 4;
+    const short fm = (qid & 4) + ((thread_index_in_simdgroup / 2) % 4);
+    const short fn = (qid & 2) * 2 + (thread_index_in_simdgroup % 2) * 2;
+    const int dv_idx = thread_position_in_grid.y * C;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg_id = thread_position_in_threadgroup.y;
+
+    auto q_ = q + hv_idx * Dk;
+    auto k_ = k + hv_idx * Dk;
+    auto v_ = v + hv_idx * Dv + dv_idx;
+    auto y_ = out + hv_idx * Dv + dv_idx;
+    auto beta_ = beta + hv_idx;
+    auto log_decay_ = log_decay + hv_idx;
+    auto i_state = state_in + hv_idx * Dk * Dv + dv_idx;
+    auto o_state = state_out + hv_idx * Dk * Dv + dv_idx;
+
+    simdgroup_float8x8 S_tile[Dk / 8];
+    threadgroup float shared_tinv[64];
+    threadgroup float shared_qkt[2 * 64];
+    threadgroup float shared_w[(Dk / 8) * 64];
+    threadgroup float gamma_all[C * SGS];
+    threadgroup float* gamma = gamma_all + sg_id * C;
+    simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    GIGA_AT(I_tile, 0) = fm == fn ? 1.0f : 0.0f;
+    GIGA_AT(I_tile, 1) = fm == fn + 1 ? 1.0f : 0.0f;
+
+    _Pragma("unroll")
+    for (int kk = 0; kk < Dk; kk += 8) {
+        simdgroup_load(S_tile[kk / 8], i_state + kk * Dv, Dv);
+    }
+
+    int t = 0;
+    int qslot = 0;
+    _Pragma("unroll")
+    for (; t + C <= T; t += C) {
+        GIGA_PROCESS_CHUNK(false, C, qslot)
+        qslot ^= 1;
+        q_ += C * Hv * Dk;
+        k_ += C * Hv * Dk;
+        v_ += C * Hv * Dv;
+        beta_ += C * Hv;
+        log_decay_ += C * Hv;
+        y_ += C * Hv * Dv;
+    }
+    if (t < T) {
+        GIGA_PROCESS_CHUNK(true, short(T - t), qslot)
+    }
+
+    _Pragma("unroll")
+    for (int kk = 0; kk < Dk; kk += 8) {
+        simdgroup_store(S_tile[kk / 8], o_state + kk * Dv, Dv);
+    }
+#undef GIGA_PROCESS_CHUNK
+#undef GIGA_LOAD_MT
+#undef GIGA_LOAD_M
+#undef GIGA_SCALE_TRIEQ
+#undef GIGA_SCALE_TRI
+#undef GIGA_SCALE2
+#undef GIGA_SCALE
+#undef GIGA_FMA
+#undef GIGA_SUB
+#undef GIGA_AT
+"#;

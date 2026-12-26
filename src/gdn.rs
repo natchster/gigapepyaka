@@ -6,6 +6,48 @@ use kernels::{
     fused_decode_head, metal_gated_output_norm,
 };
 
+/// Compiles the shared-work C=8 GDN recurrence before the first prompt.
+pub(crate) fn prewarm_chunked_recurrence() {
+    if !chunked_recurrence_shared_enabled() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let sgs = chunked_recurrence_sgs();
+        let Ok(state) = Array::zeros::<f32>(&[32, 128, 128]) else {
+            return;
+        };
+        let Ok(q) = Array::zeros::<f32>(&[1, 32, 128]) else {
+            return;
+        };
+        let Ok(k) = Array::zeros::<f32>(&[1, 32, 128]) else {
+            return;
+        };
+        let Ok(v) = Array::zeros::<half::bf16>(&[1, 32 * 128]) else {
+            return;
+        };
+        let Ok(beta) = Array::zeros::<half::bf16>(&[1, 32]) else {
+            return;
+        };
+        let Ok(log_decay) = Array::zeros::<f32>(&[1, 32]) else {
+            return;
+        };
+        if let Ok((state, out)) = chunked_recurrent_prefill_with_beta_variant(
+            &state,
+            &q,
+            &k,
+            &v,
+            &beta,
+            &log_decay,
+            &GatedDeltaNetShape::GIGACHAT4,
+            true,
+            sgs,
+        ) {
+            let _ = transforms::eval([&state, &out]);
+        }
+    });
+}
+
 /// Compiles the mapped vectorized GDN prefill convolution before the first prompt.
 pub(crate) fn prewarm_mapped_convolution() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1835,6 +1877,34 @@ fn chunked_recurrent_prefill(
     chunked_recurrent_prefill_with_beta(state, q, k, v, &beta, log_decay, shape)
 }
 
+fn chunked_recurrence_shared_policy(value: Option<&str>) -> bool {
+    !matches!(value, Some("legacy" | "original" | "off" | "0" | "false"))
+}
+
+fn chunked_recurrence_shared_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        chunked_recurrence_shared_policy(std::env::var("GIGA_GDN_RECURRENCE").ok().as_deref())
+    })
+}
+
+fn chunked_recurrence_sgs_policy(value: Option<&str>) -> i32 {
+    match value {
+        Some("2") => 2,
+        Some("4") => 4,
+        Some("8") => 8,
+        Some("16") => 16,
+        _ => 16,
+    }
+}
+
+fn chunked_recurrence_sgs() -> i32 {
+    static SGS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SGS.get_or_init(|| {
+        chunked_recurrence_sgs_policy(std::env::var("GIGA_GDN_RECURRENCE_SGS").ok().as_deref())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chunked_recurrent_prefill_with_beta(
     state: &Array,
@@ -1844,6 +1914,31 @@ fn chunked_recurrent_prefill_with_beta(
     beta: &Array,
     log_decay: &Array,
     shape: &GatedDeltaNetShape,
+) -> Result<(Array, Array)> {
+    chunked_recurrent_prefill_with_beta_variant(
+        state,
+        q,
+        k,
+        v,
+        beta,
+        log_decay,
+        shape,
+        chunked_recurrence_shared_enabled(),
+        chunked_recurrence_sgs(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunked_recurrent_prefill_with_beta_variant(
+    state: &Array,
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    beta: &Array,
+    log_decay: &Array,
+    shape: &GatedDeltaNetShape,
+    shared: bool,
+    sgs: i32,
 ) -> Result<(Array, Array)> {
     assert_eq!(*shape, GatedDeltaNetShape::GIGACHAT4);
     let tokens = q.shape()[0];
@@ -1860,41 +1955,80 @@ fn chunked_recurrent_prefill_with_beta(
     assert_eq!(beta.dtype(), Dtype::Bfloat16);
     assert_eq!(log_decay.shape(), [tokens, 32]);
     assert_eq!(log_decay.dtype(), Dtype::Float32);
+    let sgs = if shared {
+        assert!(matches!(sgs, 2 | 4 | 8 | 16));
+        sgs
+    } else {
+        4
+    };
     let profile = std::env::var_os("GIGA_PROFILE_GDN").is_some();
     if profile {
         transforms::eval([state, q, k, v, beta, log_decay])?;
     }
-    let kernel = MetalKernel::new(
-        "giga_gdn_chunked_recurrent_prefill_c8",
-        &["state_in", "q", "k", "v", "beta", "log_decay"],
-        &["state_out", "out"],
-        metal::CHUNKED_RECURRENT_PREFILL_C8,
-        MetalKernelOptions {
-            ensure_row_contiguous: true,
-            ..Default::default()
-        },
-    )?;
-    let mut outputs = unsafe {
-        // SAFETY: each simdgroup owns disjoint value rows; lanes write disjoint output columns.
-        kernel.apply(
-            &[state, q, k, v, beta, log_decay],
-            &[
-                MetalKernelOutput {
-                    shape: vec![32, 128, 128],
-                    dtype: Dtype::Float32,
+    thread_local! {
+        static KERNEL: std::cell::RefCell<Option<(bool, i32, MetalKernel)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let (state, out) = KERNEL.with(|cached| -> Result<(Array, Array)> {
+        let mut cached = cached.borrow_mut();
+        if cached.as_ref().map(|(variant, sgs, _)| (*variant, *sgs)) != Some((shared, sgs)) {
+            let (name, source) = if shared {
+                (
+                    "giga_gdn_chunked_recurrent_prefill_c8_shared",
+                    metal::CHUNKED_RECURRENT_PREFILL_C8_SHARED,
+                )
+            } else {
+                (
+                    "giga_gdn_chunked_recurrent_prefill_c8",
+                    metal::CHUNKED_RECURRENT_PREFILL_C8,
+                )
+            };
+            *cached = Some((
+                shared,
+                sgs,
+                MetalKernel::new(
+                    name,
+                    &["state_in", "q", "k", "v", "beta", "log_decay"],
+                    &["state_out", "out"],
+                    source,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )?,
+            ));
+        }
+        let mut outputs = unsafe {
+            // SAFETY: each value slice owns disjoint state/output columns; shared tiles synchronize
+            // through threadgroup memory before any simdgroup consumes them.
+            cached.as_ref().unwrap().2.apply(
+                &[state, q, k, v, beta, log_decay],
+                &[
+                    MetalKernelOutput {
+                        shape: vec![32, 128, 128],
+                        dtype: Dtype::Float32,
+                    },
+                    MetalKernelOutput {
+                        shape: vec![tokens, 32, 128],
+                        dtype: Dtype::Float32,
+                    },
+                ],
+                (32, 16, 32),
+                if shared { (32, sgs, 1) } else { (32, 4, 1) },
+                fast::MetalKernelApplyOptions {
+                    template_args: if shared {
+                        vec![("SGS".into(), TemplateArg::Int(sgs))]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
                 },
-                MetalKernelOutput {
-                    shape: vec![tokens, 32, 128],
-                    dtype: Dtype::Float32,
-                },
-            ],
-            (32, 16, 32),
-            (32, 4, 1),
-            Default::default(),
-        )?
-    };
-    let out = outputs.remove(1);
-    let state = outputs.remove(0);
+            )?
+        };
+        let out = outputs.remove(1);
+        let state = outputs.remove(0);
+        Ok((state, out))
+    })?;
     if profile {
         let start = std::time::Instant::now();
         transforms::eval([&state, &out])?;

@@ -2271,6 +2271,61 @@ fn assert_chunked_matches_serial(input: &PreparedPrefill, context: &str) {
 }
 
 #[test]
+fn shared_chunked_recurrence_matches_legacy_bitwise() {
+    for tokens in [1, 2, 7, 8, 9, 17, 129] {
+        let input = prepared_gigachat_prefill(tokens, "normal", true);
+        let beta = nn::sigmoid(&input.b).unwrap();
+        let legacy = chunked_recurrent_prefill_with_beta_variant(
+            &input.initial,
+            &input.q,
+            &input.k,
+            &input.v,
+            &beta,
+            &input.log_decay,
+            &GatedDeltaNetShape::GIGACHAT4,
+            false,
+            4,
+        )
+        .unwrap();
+        for sgs in [2, 4, 8, 16] {
+            let shared = chunked_recurrent_prefill_with_beta_variant(
+                &input.initial,
+                &input.q,
+                &input.k,
+                &input.v,
+                &beta,
+                &input.log_decay,
+                &GatedDeltaNetShape::GIGACHAT4,
+                true,
+                sgs,
+            )
+            .unwrap();
+            let context = format!("tokens {tokens}, SGS {sgs}");
+            assert_exact_f32(&shared.0, &legacy.0, &format!("{context}: state"));
+            assert_exact_f32(&shared.1, &legacy.1, &format!("{context}: output"));
+        }
+    }
+}
+
+#[test]
+fn chunked_recurrence_shared_policy_defaults_and_overrides() {
+    assert!(chunked_recurrence_shared_policy(None));
+    assert!(chunked_recurrence_shared_policy(Some("shared")));
+    assert!(chunked_recurrence_shared_policy(Some("8")));
+    for legacy in ["legacy", "original", "off", "0", "false"] {
+        assert!(!chunked_recurrence_shared_policy(Some(legacy)));
+    }
+    assert_eq!(chunked_recurrence_sgs_policy(None), 16);
+    assert_eq!(chunked_recurrence_sgs_policy(Some("4")), 4);
+    for invalid in ["1", "3", "32", "legacy", "8 "] {
+        assert_eq!(chunked_recurrence_sgs_policy(Some(invalid)), 16);
+    }
+    for sgs in [2, 4, 8, 16] {
+        assert_eq!(chunked_recurrence_sgs_policy(Some(&sgs.to_string())), sgs);
+    }
+}
+
+#[test]
 fn chunked_prefill_without_decay_isolates_the_wy_update() {
     let mut input = prepared_gigachat_prefill(2, "normal", false);
     input.log_decay = Array::zeros::<f32>(&[2, 32]).unwrap();
