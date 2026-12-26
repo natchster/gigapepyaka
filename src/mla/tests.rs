@@ -1380,6 +1380,25 @@ fn dense_prefill_matches_every_decode_row_and_final_history() {
 }
 
 #[test]
+fn dense_prefill_from_nonzero_prefix_matches_decode() {
+    let mut config = mini_config();
+    config.index_topk = 32;
+    let mla = Mla::new(config, mini_weights(&config, true)).unwrap();
+    let tokens = test_tokens(9);
+
+    assert_prefill_partitions_match_decode(&mla, &tokens[..3], &tokens[3..], &[&[6]]);
+
+    let mut state = MlaState::new(&mla.config).unwrap();
+    repeated_decode(&mla, &tokens[..3], &mut state);
+    let output = mla
+        .prefill_chunk(&token_batch(&tokens[3..]), &mut state)
+        .unwrap();
+    assert_eq!(output.shape(), [6, 4]);
+    assert_eq!(state.last_attention_mode, Some(AttentionMode::Dense));
+    assert!(state.last_selected_indices.is_none());
+}
+
+#[test]
 fn mixed_dense_sparse_prefill_matches_decode_with_miniature_top_k() {
     let mla = mini_mla(true);
     let tokens = test_tokens(7);

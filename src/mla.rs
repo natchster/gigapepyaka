@@ -905,100 +905,105 @@ impl Mla {
         } else {
             None
         };
-        let (attended, last_mode, last_selected) =
-            if dense_tokens < tokens && applerum_prefill_enabled() {
-                let sparse_tokens = tokens - dense_tokens;
-                let mut blocks = Vec::new();
-                if let Some(dense) = dense {
-                    blocks.push(dense);
+        let (attended, last_mode, last_selected) = if dense_tokens == tokens {
+            (
+                dense.expect("dense attention output for fully dense tokens"),
+                AttentionMode::Dense,
+                None,
+            )
+        } else if dense_tokens < tokens && applerum_prefill_enabled() {
+            let sparse_tokens = tokens - dense_tokens;
+            let mut blocks = Vec::new();
+            if let Some(dense) = dense {
+                blocks.push(dense);
+            }
+            let mut last_selected = None;
+            for block_start in (0..sparse_tokens).step_by(256) {
+                let block_stop = (block_start + 256).min(sparse_tokens);
+                let (index_query, index_weights) = sparse_index.as_ref().unwrap();
+                if batched_dsa_topk_enabled() {
+                    let (mask, last) = batched_sparse_mask(
+                        &index_keys,
+                        index_query,
+                        index_weights,
+                        dense_tokens,
+                        block_start,
+                        block_stop,
+                        position,
+                        history_len,
+                        self.config.index_topk,
+                        1.0 / (self.config.index_head_dim as f32).sqrt(),
+                    )?;
+                    let queries =
+                        q.try_index((dense_tokens + block_start)..(dense_tokens + block_stop))?;
+                    blocks.push(applerum_attention(&keys, &values, &queries, &mask, scale)?);
+                    last_selected = Some(last);
+                    continue;
                 }
-                let mut last_selected = None;
-                for block_start in (0..sparse_tokens).step_by(256) {
-                    let block_stop = (block_start + 256).min(sparse_tokens);
+                let mut masks = Vec::with_capacity((block_stop - block_start) as usize);
+                for sparse_token in block_start..block_stop {
+                    let token = dense_tokens + sparse_token;
+                    let inclusive_history = position + token + 1;
+                    let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
+                    let selected = sparse_indices_from_index_scaled(
+                        &prefix_index_keys,
+                        &index_query.try_index(sparse_token)?,
+                        &index_weights.try_index(sparse_token)?,
+                        self.config.index_topk,
+                        1.0 / (self.config.index_head_dim as f32).sqrt(),
+                    )?;
+                    let mask = ops::zeros_dtype(&[history_len], Dtype::Bool)?;
+                    masks.push(mask.put_along_axis(&selected, array!(true), 0)?);
+                    last_selected = Some(selected);
+                }
+                let mask = ops::stack(&masks, 0)?;
+                let queries =
+                    q.try_index((dense_tokens + block_start)..(dense_tokens + block_stop))?;
+                blocks.push(applerum_attention(&keys, &values, &queries, &mask, scale)?);
+            }
+            (
+                ops::concatenate(&blocks, 0)?,
+                AttentionMode::Sparse,
+                last_selected,
+            )
+        } else {
+            let mut attended = Vec::with_capacity(tokens as usize);
+            let mut last_mode = AttentionMode::Dense;
+            let mut last_selected = None;
+            for token in 0..tokens {
+                let inclusive_history = position + token + 1;
+                if inclusive_history > self.config.index_topk {
+                    let prefix_keys = keys.try_index(0..inclusive_history)?;
+                    let prefix_values = values.try_index(0..inclusive_history)?;
+                    let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
+                    let sparse_token = token - dense_tokens;
                     let (index_query, index_weights) = sparse_index.as_ref().unwrap();
-                    if batched_dsa_topk_enabled() {
-                        let (mask, last) = batched_sparse_mask(
-                            &index_keys,
-                            index_query,
-                            index_weights,
-                            dense_tokens,
-                            block_start,
-                            block_stop,
-                            position,
-                            history_len,
-                            self.config.index_topk,
-                            1.0 / (self.config.index_head_dim as f32).sqrt(),
-                        )?;
-                        let queries =
-                            q.try_index((dense_tokens + block_start)..(dense_tokens + block_stop))?;
-                        blocks.push(applerum_attention(&keys, &values, &queries, &mask, scale)?);
-                        last_selected = Some(last);
-                        continue;
-                    }
-                    let mut masks = Vec::with_capacity((block_stop - block_start) as usize);
-                    for sparse_token in block_start..block_stop {
-                        let token = dense_tokens + sparse_token;
-                        let inclusive_history = position + token + 1;
-                        let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
-                        let selected = sparse_indices_from_index_scaled(
+                    let (selected_keys, selected_values, selected_indices) =
+                        sparse_history_from_index(
+                            &prefix_keys,
+                            &prefix_values,
                             &prefix_index_keys,
                             &index_query.try_index(sparse_token)?,
                             &index_weights.try_index(sparse_token)?,
                             self.config.index_topk,
-                            1.0 / (self.config.index_head_dim as f32).sqrt(),
                         )?;
-                        let mask = ops::zeros_dtype(&[history_len], Dtype::Bool)?;
-                        masks.push(mask.put_along_axis(&selected, array!(true), 0)?);
-                        last_selected = Some(selected);
-                    }
-                    let mask = ops::stack(&masks, 0)?;
-                    let queries =
-                        q.try_index((dense_tokens + block_start)..(dense_tokens + block_stop))?;
-                    blocks.push(applerum_attention(&keys, &values, &queries, &mask, scale)?);
+                    attended.push(prefill_attention_with_backend(
+                        &selected_keys,
+                        &selected_values,
+                        &q.try_index(token)?,
+                        scale,
+                        self.attention_backend,
+                    )?);
+                    last_mode = AttentionMode::Sparse;
+                    last_selected = Some(selected_indices);
+                } else {
+                    attended.push(dense.as_ref().unwrap().try_index(token)?);
+                    last_mode = AttentionMode::Dense;
+                    last_selected = None;
                 }
-                (
-                    ops::concatenate(&blocks, 0)?,
-                    AttentionMode::Sparse,
-                    last_selected,
-                )
-            } else {
-                let mut attended = Vec::with_capacity(tokens as usize);
-                let mut last_mode = AttentionMode::Dense;
-                let mut last_selected = None;
-                for token in 0..tokens {
-                    let inclusive_history = position + token + 1;
-                    if inclusive_history > self.config.index_topk {
-                        let prefix_keys = keys.try_index(0..inclusive_history)?;
-                        let prefix_values = values.try_index(0..inclusive_history)?;
-                        let prefix_index_keys = index_keys.try_index(0..inclusive_history)?;
-                        let sparse_token = token - dense_tokens;
-                        let (index_query, index_weights) = sparse_index.as_ref().unwrap();
-                        let (selected_keys, selected_values, selected_indices) =
-                            sparse_history_from_index(
-                                &prefix_keys,
-                                &prefix_values,
-                                &prefix_index_keys,
-                                &index_query.try_index(sparse_token)?,
-                                &index_weights.try_index(sparse_token)?,
-                                self.config.index_topk,
-                            )?;
-                        attended.push(prefill_attention_with_backend(
-                            &selected_keys,
-                            &selected_values,
-                            &q.try_index(token)?,
-                            scale,
-                            self.attention_backend,
-                        )?);
-                        last_mode = AttentionMode::Sparse;
-                        last_selected = Some(selected_indices);
-                    } else {
-                        attended.push(dense.as_ref().unwrap().try_index(token)?);
-                        last_mode = AttentionMode::Dense;
-                        last_selected = None;
-                    }
-                }
-                (ops::stack(&attended, 0)?, last_mode, last_selected)
-            };
+            }
+            (ops::stack(&attended, 0)?, last_mode, last_selected)
+        };
         let output = self.gated_output(x, &attended)?;
 
         debug_assert_eq!(history_len, position + tokens);
