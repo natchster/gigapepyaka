@@ -959,6 +959,68 @@ fn dsa_selection_preserves_argpartition_top_k_semantics() {
 }
 
 #[test]
+fn dense_metal_attention_policy_defaults_on_with_stock_fallback() {
+    crate::test_support::assert_default_on_metal_policy(kernels::dense_metal_policy);
+    assert!(!kernels::dense_metal_policy(Some("none")));
+}
+
+#[test]
+fn dense_metal_attention_eligibility_matches_chunk_layout() {
+    let query = ops::zeros_dtype(&[512, 32, 192], Dtype::Bfloat16).unwrap();
+    let keys = ops::zeros_dtype(&[512, 32, 192], Dtype::Bfloat16).unwrap();
+    let values = ops::zeros_dtype(&[512, 32, 128], Dtype::Bfloat16).unwrap();
+    assert!(kernels::dense_attention_eligible(&keys, &values, &query));
+    for small in [64, 128, 256] {
+        let small_query = ops::zeros_dtype(&[small, 32, 192], Dtype::Bfloat16).unwrap();
+        let small_keys = ops::zeros_dtype(&[small, 32, 192], Dtype::Bfloat16).unwrap();
+        let small_values = ops::zeros_dtype(&[small, 32, 128], Dtype::Bfloat16).unwrap();
+        assert!(kernels::dense_qk_eligible(
+            &small_keys,
+            &small_values,
+            &small_query
+        ));
+        assert!(!kernels::dense_attention_eligible(
+            &small_keys,
+            &small_values,
+            &small_query
+        ));
+    }
+    let short_query = ops::zeros_dtype(&[511, 32, 192], Dtype::Bfloat16).unwrap();
+    assert!(!kernels::dense_attention_eligible(
+        &keys,
+        &values,
+        &short_query
+    ));
+    let short_keys = ops::zeros_dtype(&[160, 32, 192], Dtype::Bfloat16).unwrap();
+    let short_values = ops::zeros_dtype(&[160, 32, 128], Dtype::Bfloat16).unwrap();
+    assert!(!kernels::dense_attention_eligible(
+        &short_keys,
+        &short_values,
+        &query
+    ));
+    let float_query = ops::zeros_dtype(&[512, 32, 192], Dtype::Float32).unwrap();
+    assert!(!kernels::dense_attention_eligible(
+        &keys,
+        &values,
+        &float_query
+    ));
+    let boundary_keys = ops::zeros_dtype(&[2048, 32, 192], Dtype::Bfloat16).unwrap();
+    let boundary_values = ops::zeros_dtype(&[2048, 32, 128], Dtype::Bfloat16).unwrap();
+    assert!(kernels::dense_attention_eligible(
+        &boundary_keys,
+        &boundary_values,
+        &query
+    ));
+    let over_keys = ops::zeros_dtype(&[2112, 32, 192], Dtype::Bfloat16).unwrap();
+    let over_values = ops::zeros_dtype(&[2112, 32, 128], Dtype::Bfloat16).unwrap();
+    assert!(!kernels::dense_attention_eligible(
+        &over_keys,
+        &over_values,
+        &query
+    ));
+}
+
+#[test]
 fn history_capacity_policy_defaults_early_with_late_fallback() {
     assert!(history_capacity_policy(None));
     for value in ["early", "on", "1", "true"] {
@@ -1761,4 +1823,229 @@ fn mla_packed_input_projection_matches_stock_bitwise() {
         }
     }
     assert!(mini_mla(true).packed_input_projection.is_none());
+}
+
+#[test]
+fn metal_dense_qk_matches_legacy_masked_scores_bitwise() {
+    const HEADS: usize = 32;
+    const QK: usize = 192;
+    let scale = attention_scale(HEADS as i32, QK as i32);
+    for (prefix, tokens, history) in [(0, 64, 64), (3, 64, 64), (64, 128, 192), (0, 128, 128)] {
+        let queries_data = (0..tokens * HEADS * QK)
+            .map(|index| ((index * 7 + 3) % 23) as f32 * 0.0625 - 0.5)
+            .collect::<Vec<_>>();
+        let keys_data = (0..history * HEADS * QK)
+            .map(|index| ((index * 5 + 2) % 19) as f32 * 0.0625 - 0.5)
+            .collect::<Vec<_>>();
+        let queries = bf16_array(&queries_data, &[tokens as i32, HEADS as i32, QK as i32]);
+        let keys = bf16_array(&keys_data, &[history as i32, HEADS as i32, QK as i32]);
+        let queries_f32 = queries
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .transpose_axes(&[1, 0, 2])
+            .unwrap();
+        let keys_f32 = keys
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .transpose_axes(&[1, 2, 0])
+            .unwrap();
+        let scores = queries_f32
+            .matmul(keys_f32)
+            .unwrap()
+            .multiply(array!(scale))
+            .unwrap();
+        let mask = ops::tril(
+            ops::ones_dtype(&[tokens as i32, history as i32], Dtype::Float32).unwrap(),
+            prefix,
+        )
+        .unwrap();
+        let expected = ops::select(
+            mask.expand_dims(0).unwrap(),
+            scores,
+            array!(f32::NEG_INFINITY),
+        )
+        .unwrap();
+        let actual = kernels::dense_qk_full(&queries, &keys, scale, prefix).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+        let actual = values(&actual);
+        let expected = values(&expected);
+        let mismatches = actual
+            .iter()
+            .zip(&expected)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            mismatches,
+            0,
+            "prefix {prefix} tokens {tokens} history {history}: {mismatches} mismatches; first actual/expected {:?}",
+            actual
+                .iter()
+                .zip(&expected)
+                .find(|(a, b)| a.to_bits() != b.to_bits())
+        );
+    }
+}
+
+#[test]
+fn metal_dense_qk_with_stock_softmax_pv_matches_legacy_attention_bitwise() {
+    const HEADS: usize = 32;
+    const QK: usize = 192;
+    const VDIM: usize = 128;
+    let scale = attention_scale(HEADS as i32, QK as i32);
+    for (prefix, tokens, history) in [(0, 64, 64), (3, 64, 64), (64, 128, 192), (0, 128, 128)] {
+        let queries = bf16_array(
+            &(0..tokens * HEADS * QK)
+                .map(|index| ((index * 7 + 3) % 23) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[tokens as i32, HEADS as i32, QK as i32],
+        );
+        let keys = bf16_array(
+            &(0..history * HEADS * QK)
+                .map(|index| ((index * 5 + 2) % 19) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[history as i32, HEADS as i32, QK as i32],
+        );
+        let history_values = bf16_array(
+            &(0..history * HEADS * VDIM)
+                .map(|index| ((index * 3 + 1) % 17) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[history as i32, HEADS as i32, VDIM as i32],
+        );
+        let expected =
+            causal_attention_legacy(&keys, &history_values, &queries, prefix, scale).unwrap();
+        let scores = kernels::dense_qk_full(&queries, &keys, scale, prefix).unwrap();
+        let probabilities = ops::softmax_axis(&scores, -1, None).unwrap();
+        let values_transposed = history_values
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .transpose_axes(&[1, 0, 2])
+            .unwrap();
+        let actual = probabilities
+            .matmul(values_transposed)
+            .unwrap()
+            .transpose_axes(&[1, 0, 2])
+            .unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+        let actual = values(&actual);
+        let expected = values(&expected);
+        let mismatches = actual
+            .iter()
+            .zip(&expected)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            mismatches,
+            0,
+            "prefix {prefix} tokens {tokens} history {history}: {mismatches} mismatches; first actual/expected {:?}",
+            actual
+                .iter()
+                .zip(&expected)
+                .find(|(a, b)| a.to_bits() != b.to_bits())
+        );
+    }
+}
+
+#[test]
+fn metal_dense_softmax_matches_stock_bitwise() {
+    for (prefix, tokens, history) in [
+        (0, 64, 64),
+        (3, 64, 64),
+        (64, 64, 192),
+        (0, 64, 128),
+        (7, 64, 512),
+        (0, 64, 1024),
+        (1920, 64, 2048),
+        (0, 64, 2048),
+    ] {
+        let scores_data = (0..32 * tokens * history)
+            .map(|index| ((index * 13 + 5) % 29) as f32 * 0.125 - 1.5)
+            .collect::<Vec<_>>();
+        let scores = Array::from_slice(&scores_data, &[32, tokens as i32, history as i32]);
+        let mask = ops::tril(
+            ops::ones_dtype(&[tokens as i32, history as i32], Dtype::Float32).unwrap(),
+            prefix,
+        )
+        .unwrap();
+        let masked = ops::select(
+            mask.expand_dims(0).unwrap(),
+            &scores,
+            array!(f32::NEG_INFINITY),
+        )
+        .unwrap();
+        let expected = ops::softmax_axis(&masked, -1, None).unwrap();
+        let actual = kernels::dense_softmax(&scores, prefix).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+        let actual = values(&actual);
+        let expected = values(&expected);
+        let mut allowed_count = 0;
+        let mut mismatches = 0;
+        let mut first = None;
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            let row = (index / history) % tokens;
+            let col = index % history;
+            if col > prefix.max(0) as usize + row {
+                continue;
+            }
+            allowed_count += 1;
+            if actual.to_bits() != expected.to_bits() {
+                mismatches += 1;
+                if first.is_none() {
+                    first = Some((*actual, *expected));
+                }
+            }
+        }
+        assert!(allowed_count > 0);
+        assert_eq!(
+            mismatches, 0,
+            "prefix {prefix} tokens {tokens} history {history}: {mismatches} mismatches; first actual/expected {first:?}"
+        );
+    }
+}
+
+#[test]
+fn metal_dense_causal_attention_path_matches_legacy_bitwise() {
+    const HEADS: usize = 32;
+    const QK: usize = 192;
+    const VDIM: usize = 128;
+    let scale = attention_scale(HEADS as i32, QK as i32);
+    for (prefix, tokens, history) in [(0, 512, 512), (512, 512, 1024), (1536, 512, 2048)] {
+        let queries = bf16_array(
+            &(0..tokens * HEADS * QK)
+                .map(|index| ((index * 7 + 3) % 23) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[tokens as i32, HEADS as i32, QK as i32],
+        );
+        let keys = bf16_array(
+            &(0..history * HEADS * QK)
+                .map(|index| ((index * 5 + 2) % 19) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[history as i32, HEADS as i32, QK as i32],
+        );
+        let history_values = bf16_array(
+            &(0..history * HEADS * VDIM)
+                .map(|index| ((index * 3 + 1) % 17) as f32 * 0.0625 - 0.5)
+                .collect::<Vec<_>>(),
+            &[history as i32, HEADS as i32, VDIM as i32],
+        );
+        let expected =
+            causal_attention_legacy(&keys, &history_values, &queries, prefix, scale).unwrap();
+        let actual = causal_attention(&keys, &history_values, &queries, prefix, scale).unwrap();
+        assert_eq!(actual.shape(), expected.shape());
+        let actual = values(&actual);
+        let expected = values(&expected);
+        let mismatches = actual
+            .iter()
+            .zip(&expected)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            mismatches,
+            0,
+            "prefix {prefix} tokens {tokens} history {history}: {mismatches} mismatches; first actual/expected {:?}",
+            actual
+                .iter()
+                .zip(&expected)
+                .find(|(a, b)| a.to_bits() != b.to_bits())
+        );
+    }
 }

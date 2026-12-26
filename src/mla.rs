@@ -22,6 +22,11 @@ const HISTORY_CAPACITY_STEP: i32 = 256;
 const HISTORY_CAPACITY_THRESHOLD: i32 = 2048;
 static MLA_PROFILE_CALL: AtomicU64 = AtomicU64::new(0);
 
+/// Compiles the default dense MLA prefill attention kernels before the first prompt.
+pub(crate) fn prewarm_dense_attention() {
+    kernels::prewarm_dense_attention();
+}
+
 fn profile_mla_phase(call: Option<u64>, phase: &str, value: &Array, start: Instant) -> Result<()> {
     if let Some(call) = call {
         transforms::eval([value])?;
@@ -1598,6 +1603,21 @@ fn causal_attention_with_backend(
 }
 
 fn causal_attention(
+    keys: &Array,
+    values: &Array,
+    queries: &Array,
+    position: i32,
+    scale: f32,
+) -> Result<Array> {
+    if kernels::dense_metal_enabled() && kernels::dense_attention_eligible(keys, values, queries) {
+        let scores = kernels::dense_qk(queries, keys, scale, position)?;
+        let probabilities = kernels::dense_softmax(&scores, position)?;
+        return kernels::dense_pv(&probabilities, values, position);
+    }
+    causal_attention_legacy(keys, values, queries, position, scale)
+}
+
+fn causal_attention_legacy(
     keys: &Array,
     values: &Array,
     queries: &Array,

@@ -695,6 +695,12 @@ impl GigaChat4 {
                 transforms::eval(grouped.iter())?;
             }
         }
+        if layers
+            .iter()
+            .any(|layer| matches!(layer.attention, Attention::Mla(_)))
+        {
+            crate::mla::prewarm_dense_attention();
+        }
         if clear_cache_after_load_enabled() {
             mlx_rs::memory::clear_cache()?;
         }

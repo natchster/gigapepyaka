@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use mlx_rs::{
     Array, Dtype, array,
     error::Result,
-    fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput},
+    fast::{self, MetalKernel, MetalKernelOptions, MetalKernelOutput, TemplateArg},
 };
 
 use super::metal;
@@ -123,4 +123,217 @@ pub(super) fn decode_attention(
             )
         })
     }
+}
+
+pub(super) fn dense_metal_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+pub(super) fn dense_metal_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| dense_metal_policy(std::env::var("GIGA_MLA_DENSE_METAL").ok().as_deref()))
+}
+
+/// Compiles the dense prefill QK/softmax/PV kernels before the first prompt.
+pub(crate) fn prewarm_dense_attention() {
+    if !dense_metal_enabled() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(queries) = Array::zeros::<half::bf16>(&[64, 32, 192]) else {
+            return;
+        };
+        let Ok(keys) = Array::zeros::<half::bf16>(&[64, 32, 192]) else {
+            return;
+        };
+        let Ok(values) = Array::zeros::<half::bf16>(&[64, 32, 128]) else {
+            return;
+        };
+        let Ok(scores) = dense_qk(&queries, &keys, 1.0, 0) else {
+            return;
+        };
+        let Ok(probabilities) = dense_softmax(&scores, 0) else {
+            return;
+        };
+        if let Ok(out) = dense_pv(&probabilities, &values, 0) {
+            let _ = mlx_rs::transforms::eval([&out]);
+        }
+    });
+}
+
+pub(super) fn dense_qk_eligible(keys: &Array, values: &Array, queries: &Array) -> bool {
+    if keys.ndim() != 3 || values.ndim() != 3 || queries.ndim() != 3 {
+        return false;
+    }
+    let history = keys.shape()[0];
+    let tokens = queries.shape()[0];
+    keys.shape() == [history, 32, 192]
+        && values.shape() == [history, 32, 128]
+        && queries.shape() == [tokens, 32, 192]
+        && tokens > 0
+        && history > 0
+        && tokens % 64 == 0
+        && history % 64 == 0
+        && keys.dtype() == Dtype::Bfloat16
+        && values.dtype() == Dtype::Bfloat16
+        && queries.dtype() == Dtype::Bfloat16
+}
+
+fn dense_qk_mode(
+    queries: &Array,
+    keys: &Array,
+    scale: f32,
+    position: i32,
+    skip_upper: bool,
+) -> Result<Array> {
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    let tokens = queries.shape()[0];
+    let history = keys.shape()[0];
+    let scale_array = array!(scale);
+    let position_array = array!(position);
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_mla_dense_qk",
+                &["queries", "keys", "scale", "position"],
+                &["out"],
+                metal::DENSE_QK,
+                MetalKernelOptions {
+                    header: metal::DENSE_QK_HEADER.to_string(),
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: eligible 64x64 tiles cover every unmasked [head,row,col]
+            // score of the [32,tokens,history] FP32 output. In skip_upper mode
+            // fully masked tiles are untouched and callers never read them; in
+            // full mode every output element is initialized, with -inf masked.
+            cached.as_ref().unwrap().apply(
+                &[queries, keys, &scale_array, &position_array],
+                &[MetalKernelOutput {
+                    shape: vec![32, tokens, history],
+                    dtype: Dtype::Float32,
+                }],
+                (history / 64 * 128, tokens / 64, 32),
+                (128, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![("SKIP_UPPER".into(), TemplateArg::Bool(skip_upper))],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
+
+pub(super) fn dense_qk(queries: &Array, keys: &Array, scale: f32, position: i32) -> Result<Array> {
+    dense_qk_mode(queries, keys, scale, position, true)
+}
+
+#[cfg(test)]
+pub(super) fn dense_qk_full(
+    queries: &Array,
+    keys: &Array,
+    scale: f32,
+    position: i32,
+) -> Result<Array> {
+    dense_qk_mode(queries, keys, scale, position, false)
+}
+
+pub(super) fn dense_attention_eligible(keys: &Array, values: &Array, queries: &Array) -> bool {
+    dense_qk_eligible(keys, values, queries) && keys.shape()[0] <= 2048 && queries.shape()[0] >= 512
+}
+
+pub(super) fn dense_softmax(scores: &Array, position: i32) -> Result<Array> {
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    let tokens = scores.shape()[1];
+    let history = scores.shape()[2];
+    let threads = 32 * ((history + 127) / 128);
+    let position_array = array!(position);
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_mla_dense_softmax",
+                &["scores", "position"],
+                &["out"],
+                metal::DENSE_SOFTMAX,
+                MetalKernelOptions {
+                    header: metal::DENSE_QK_HEADER.to_string(),
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: one threadgroup of 32*ceil(history/128) threads owns one
+            // [head,row] softmax row of the [32,tokens,history] FP32 input and
+            // writes that same row to the output; masked entries are never read.
+            cached.as_ref().unwrap().apply(
+                &[scores, &position_array],
+                &[MetalKernelOutput {
+                    shape: vec![32, tokens, history],
+                    dtype: Dtype::Float32,
+                }],
+                (32 * tokens * threads, 1, 1),
+                (threads, 1, 1),
+                fast::MetalKernelApplyOptions::default(),
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
+
+pub(super) fn dense_pv(probabilities: &Array, values: &Array, position: i32) -> Result<Array> {
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    let tokens = probabilities.shape()[1];
+    let position_array = array!(position);
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(MetalKernel::new(
+                "giga_mla_dense_pv",
+                &["probs", "values", "position"],
+                &["out"],
+                metal::DENSE_PV,
+                MetalKernelOptions {
+                    header: metal::DENSE_QK_HEADER.to_string(),
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: each 64x128 output tile covers the full 128-wide value
+            // row and writes all tokens*32*128 elements of the [tokens,32,128]
+            // FP32 output from the [32,tokens,history] FP32 probabilities and
+            // [history,32,128] BF16 values; masked probability entries are
+            // replaced with zero and fully masked K fragments are skipped.
+            cached.as_ref().unwrap().apply(
+                &[probabilities, values, &position_array],
+                &[MetalKernelOutput {
+                    shape: vec![tokens, 32, 128],
+                    dtype: Dtype::Float32,
+                }],
+                (256, tokens / 64, 32),
+                (256, 1, 1),
+                fast::MetalKernelApplyOptions::default(),
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
 }

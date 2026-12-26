@@ -423,3 +423,349 @@ for (int j = 0; j < DIMS; ++j) {
     }
 }
 "#;
+
+pub(super) const DENSE_QK_HEADER: &str = r#"#pragma METAL fp math_mode(safe)
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline short2 giga_mla_frag_coord(uint lane) {
+    const ushort qid = ushort(lane / 4u);
+    const short fm = short((qid & 4u) + ((lane / 2u) % 4u));
+    const short fn = short((qid & 2u) * 2u + (lane % 2u) * 2u);
+    return short2(fn, fm);
+}
+
+inline void giga_mla_mma_accum(
+    thread metal::vec<float, 2>& acc,
+    const thread metal::vec<float, 2>& a,
+    const thread metal::vec<float, 2>& b
+) {
+    metal::simdgroup_matrix<float, 8, 8> a_mat;
+    metal::simdgroup_matrix<float, 8, 8> b_mat;
+    metal::simdgroup_matrix<float, 8, 8> c_mat;
+    metal::simdgroup_matrix<float, 8, 8> d_mat;
+    reinterpret_cast<thread metal::vec<float, 2>&>(a_mat.thread_elements()) = a;
+    reinterpret_cast<thread metal::vec<float, 2>&>(b_mat.thread_elements()) = b;
+    reinterpret_cast<thread metal::vec<float, 2>&>(c_mat.thread_elements()) = acc;
+    metal::simdgroup_multiply_accumulate(d_mat, a_mat, b_mat, c_mat);
+    acc = reinterpret_cast<thread metal::vec<float, 2>&>(d_mat.thread_elements());
+}
+"#;
+
+pub(super) const DENSE_QK: &str = r#"
+const int n_tile = int(threadgroup_position_in_grid.x);
+const int m_tile = int(threadgroup_position_in_grid.y);
+const int head = int(threadgroup_position_in_grid.z);
+const int tokens = int(queries_shape[0]);
+const int history = int(keys_shape[0]);
+const int tid = int(thread_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int sg = int(simdgroup_index_in_threadgroup);
+threadgroup float As[64 * 20];
+threadgroup float Bs[64 * 20];
+const int load_row = tid / 2;
+const int load_half = tid % 2;
+const int m0 = m_tile * 64;
+const int n0 = n_tile * 64;
+const int position_value = int(position);
+if (SKIP_UPPER && n0 > position_value + m0 + 63) {
+    return;
+}
+const short2 coord = giga_mla_frag_coord(uint(lane));
+const int fm = int(coord.y);
+const int fn = int(coord.x);
+const int tm = 8 * (sg / 2);
+const int tn = 8 * (sg % 2);
+using frag_t = metal::vec<float, 2>;
+thread frag_t acc[16];
+for (int i = 0; i < 16; ++i) {
+    acc[i] = frag_t(0.0f);
+}
+for (int k_tile = 0; k_tile < 12; ++k_tile) {
+    const int k0 = k_tile * 16;
+    const int k_load = k0 + load_half * 8;
+    const int q_base = ((m0 + load_row) * 32 + head) * 192 + k_load;
+    const int k_base = ((n0 + load_row) * 32 + head) * 192 + k_load;
+    for (int i = 0; i < 8; ++i) {
+        As[load_row * 20 + load_half * 8 + i] = float(queries[q_base + i]);
+        Bs[load_row * 20 + load_half * 8 + i] = float(keys[k_base + i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kh = 0; kh < 2; ++kh) {
+        const int kb = kh * 8;
+        frag_t afrag[4];
+        frag_t bfrag[4];
+        for (int i = 0; i < 4; ++i) {
+            const int row = tm + fm + i * 16;
+            afrag[i] = frag_t(As[row * 20 + kb + fn], As[row * 20 + kb + fn + 1]);
+        }
+        for (int j = 0; j < 4; ++j) {
+            const int nrow = tn + fn + j * 16;
+            bfrag[j] = frag_t(Bs[nrow * 20 + kb + fm], Bs[(nrow + 1) * 20 + kb + fm]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                giga_mla_mma_accum(acc[i * 4 + j], afrag[i], bfrag[j]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+const float scale_value = scale;
+if (!SKIP_UPPER) {
+    const float neg_inf = -metal::numeric_limits<float>::infinity();
+    for (int i = 0; i < 4; ++i) {
+        const int row_local = tm + fm + i * 16;
+        const int global_row = m0 + row_local;
+        const int allowed_col = position_value + global_row;
+        for (int j = 0; j < 4; ++j) {
+            const int col_base = n0 + tn + fn + j * 16;
+            for (int e = 0; e < 2; ++e) {
+                const int global_col = col_base + e;
+                float value = acc[i * 4 + j][e] * scale_value;
+                if (global_col > allowed_col) {
+                    value = neg_inf;
+                }
+                out[(size_t(head) * size_t(tokens) + size_t(global_row)) * size_t(history) + size_t(global_col)] = value;
+            }
+        }
+    }
+} else if (n0 + 63 <= position_value + m0) {
+    for (int i = 0; i < 4; ++i) {
+        const int row_local = tm + fm + i * 16;
+        const int global_row = m0 + row_local;
+        for (int j = 0; j < 4; ++j) {
+            const int col_base = n0 + tn + fn + j * 16;
+            for (int e = 0; e < 2; ++e) {
+                const int global_col = col_base + e;
+                out[(size_t(head) * size_t(tokens) + size_t(global_row)) * size_t(history) + size_t(global_col)] = acc[i * 4 + j][e] * scale_value;
+            }
+        }
+    }
+} else {
+    for (int i = 0; i < 4; ++i) {
+        const int row_local = tm + fm + i * 16;
+        const int global_row = m0 + row_local;
+        const int allowed_col = position_value + global_row;
+        for (int j = 0; j < 4; ++j) {
+            const int col_base = n0 + tn + fn + j * 16;
+            for (int e = 0; e < 2; ++e) {
+                const int global_col = col_base + e;
+                if (global_col <= allowed_col) {
+                    out[(size_t(head) * size_t(tokens) + size_t(global_row)) * size_t(history) + size_t(global_col)] = acc[i * 4 + j][e] * scale_value;
+                }
+            }
+        }
+    }
+}
+"#;
+
+pub(super) const DENSE_SOFTMAX: &str = r#"
+const int gid = int(threadgroup_position_in_grid.x);
+const int lid = int(thread_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int sg = int(simdgroup_index_in_threadgroup);
+const int tokens = int(scores_shape[1]);
+const int history = int(scores_shape[2]);
+const int head = gid / tokens;
+const int row = gid % tokens;
+const int allowed_col = int(position) + row;
+const int gc = lid * 4;
+threadgroup float local_max[32];
+threadgroup float local_normalizer[32];
+float ld[4];
+const float neg_inf = -metal::numeric_limits<float>::infinity();
+const size_t input_base =
+    (size_t(head) * size_t(tokens) + size_t(row)) * size_t(history);
+const bool lane_full = gc + 4 <= history;
+if (lane_full && gc + 3 <= allowed_col) {
+    const device float4* src =
+        reinterpret_cast<const device float4*>(scores + input_base + size_t(gc));
+    const float4 values4 = src[0];
+    ld[0] = values4.x;
+    ld[1] = values4.y;
+    ld[2] = values4.z;
+    ld[3] = values4.w;
+} else {
+    for (int i = 0; i < 4; ++i) {
+        const int col = gc + i;
+        ld[i] = (col < history && col <= allowed_col)
+            ? scores[input_base + size_t(col)]
+            : neg_inf;
+    }
+}
+if (sg == 0) {
+    local_max[lane] = neg_inf;
+    local_normalizer[lane] = 0.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float maxval = -metal::numeric_limits<float>::max();
+for (int i = 0; i < 4; ++i) {
+    maxval = (maxval < ld[i]) ? ld[i] : maxval;
+}
+maxval = simd_max(maxval);
+if (lane == 0) {
+    local_max[sg] = maxval;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0) {
+    maxval = simd_max(local_max[lane]);
+    if (lane == 0) {
+        local_max[0] = maxval;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+maxval = local_max[0];
+float normalizer = 0.0f;
+for (int i = 0; i < 4; ++i) {
+    const int col = gc + i;
+    const float exp_x = (col < history && col <= allowed_col)
+        ? fast::exp(ld[i] - maxval)
+        : 0.0f;
+    ld[i] = exp_x;
+    normalizer += exp_x;
+}
+normalizer = simd_sum(normalizer);
+if (lane == 0) {
+    local_normalizer[sg] = normalizer;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0) {
+    normalizer = simd_sum(local_normalizer[lane]);
+    if (lane == 0) {
+        local_normalizer[0] = normalizer;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+normalizer = 1.0f / local_normalizer[0];
+if (lane_full && gc + 3 <= allowed_col) {
+    const float4 result = float4(
+        ld[0] * normalizer,
+        ld[1] * normalizer,
+        ld[2] * normalizer,
+        ld[3] * normalizer
+    );
+    *reinterpret_cast<device float4*>(out + input_base + size_t(gc)) = result;
+} else {
+    for (int i = 0; i < 4; ++i) {
+        const int col = gc + i;
+        if (col < history && col <= allowed_col) {
+            out[input_base + size_t(col)] = ld[i] * normalizer;
+        }
+    }
+}
+"#;
+
+pub(super) const DENSE_PV: &str = r#"
+const int m_tile = int(threadgroup_position_in_grid.y);
+const int head = int(threadgroup_position_in_grid.z);
+const int tokens = int(probs_shape[1]);
+const int history = int(probs_shape[2]);
+const int tid = int(thread_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int sg = int(simdgroup_index_in_threadgroup);
+threadgroup float As[64 * 20];
+threadgroup float Bs[16 * 132];
+const int m0 = m_tile * 64;
+const int position_value = int(position);
+const short2 coord = giga_mla_frag_coord(uint(lane));
+const int fm = int(coord.y);
+const int fn = int(coord.x);
+const int tm = 8 * (sg / 4);
+const int tn = 8 * (sg % 4);
+using frag_t = metal::vec<float, 2>;
+thread frag_t acc[16];
+for (int i = 0; i < 16; ++i) {
+    acc[i] = frag_t(0.0f);
+}
+int k_tiles = (position_value + m0 + 63) / 16 + 1;
+if (k_tiles > history / 16) {
+    k_tiles = history / 16;
+}
+for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
+    const int k0 = k_tile * 16;
+    {
+        const int load_row = tid / 4;
+        const int load_quarter = tid % 4;
+        const int row_global = m0 + load_row;
+        const int allowed_col = position_value + row_global;
+        const int col_base = k0 + load_quarter * 4;
+        const size_t p_base =
+            (size_t(head) * size_t(tokens) + size_t(row_global)) *
+                size_t(history) +
+            size_t(col_base);
+        threadgroup float* dst = As + load_row * 20 + load_quarter * 4;
+        if (col_base + 3 <= allowed_col) {
+            const float4 values4 =
+                *reinterpret_cast<const device float4*>(probs + p_base);
+            *reinterpret_cast<threadgroup float4*>(dst) = values4;
+        } else if (col_base > allowed_col) {
+            *reinterpret_cast<threadgroup float4*>(dst) = float4(0.0f);
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                dst[i] = col_base + i <= allowed_col ? probs[p_base + size_t(i)] : 0.0f;
+            }
+        }
+    }
+    {
+        const int brow = tid / 16;
+        const int bgroup = tid % 16;
+        const int k_global = k0 + brow;
+        const int n_col = bgroup * 8;
+        const size_t v_base =
+            (size_t(k_global) * 32 + size_t(head)) * 128 + size_t(n_col);
+        threadgroup float* dst = Bs + brow * 132 + n_col;
+        const device bfloat* src = values + v_base;
+        const float4 lo = float4(
+            float(src[0]), float(src[1]), float(src[2]), float(src[3])
+        );
+        const float4 hi = float4(
+            float(src[4]), float(src[5]), float(src[6]), float(src[7])
+        );
+        *reinterpret_cast<threadgroup float4*>(dst) = lo;
+        *reinterpret_cast<threadgroup float4*>(dst + 4) = hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kh = 0; kh < 2; ++kh) {
+        const int kb = kh * 8;
+        const int k_start = k0 + kb;
+        frag_t afrag[4];
+        frag_t bfrag[4];
+        for (int i = 0; i < 4; ++i) {
+            const int row = tm + fm + i * 16;
+            afrag[i] = frag_t(
+                As[row * 20 + kb + fn],
+                As[row * 20 + kb + fn + 1]
+            );
+        }
+        for (int j = 0; j < 4; ++j) {
+            const int ncol = tn + fn + j * 32;
+            bfrag[j] = frag_t(
+                Bs[(kb + fm) * 132 + ncol],
+                Bs[(kb + fm) * 132 + ncol + 1]
+            );
+        }
+        for (int i = 0; i < 4; ++i) {
+            const int allowed_max = position_value + m0 + tm + i * 16 + 7;
+            if (k_start <= allowed_max) {
+                for (int j = 0; j < 4; ++j) {
+                    giga_mla_mma_accum(acc[i * 4 + j], afrag[i], bfrag[j]);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+for (int i = 0; i < 4; ++i) {
+    const int row = m0 + tm + fm + i * 16;
+    for (int j = 0; j < 4; ++j) {
+        const int col = tn + fn + j * 32;
+        for (int e = 0; e < 2; ++e) {
+            out[(size_t(row) * 32 + size_t(head)) * 128 + size_t(col + e)] =
+                acc[i * 4 + j][e];
+        }
+    }
+}
+"#;
