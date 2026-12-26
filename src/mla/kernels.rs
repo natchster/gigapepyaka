@@ -184,6 +184,20 @@ pub(super) fn dense_qk_eligible(keys: &Array, values: &Array, queries: &Array) -
         && queries.dtype() == Dtype::Bfloat16
 }
 
+fn dense_kernel(name: &str, inputs: &[&str], source: &str) -> Result<MetalKernel> {
+    MetalKernel::new(
+        name,
+        inputs,
+        &["out"],
+        source,
+        MetalKernelOptions {
+            header: metal::DENSE_HEADER.to_string(),
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )
+}
+
 fn dense_qk_mode(
     queries: &Array,
     keys: &Array,
@@ -201,16 +215,10 @@ fn dense_qk_mode(
     KERNEL.with(|cached| {
         let mut cached = cached.borrow_mut();
         if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+            *cached = Some(dense_kernel(
                 "giga_mla_dense_qk",
                 &["queries", "keys", "scale", "position"],
-                &["out"],
                 metal::DENSE_QK,
-                MetalKernelOptions {
-                    header: metal::DENSE_QK_HEADER.to_string(),
-                    ensure_row_contiguous: true,
-                    ..Default::default()
-                },
             )?);
         }
         let mut outputs = unsafe {
@@ -265,16 +273,10 @@ pub(super) fn dense_softmax(scores: &Array, position: i32) -> Result<Array> {
     KERNEL.with(|cached| {
         let mut cached = cached.borrow_mut();
         if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+            *cached = Some(dense_kernel(
                 "giga_mla_dense_softmax",
                 &["scores", "position"],
-                &["out"],
                 metal::DENSE_SOFTMAX,
-                MetalKernelOptions {
-                    header: metal::DENSE_QK_HEADER.to_string(),
-                    ensure_row_contiguous: true,
-                    ..Default::default()
-                },
             )?);
         }
         let mut outputs = unsafe {
@@ -305,16 +307,10 @@ pub(super) fn dense_pv(probabilities: &Array, values: &Array, position: i32) -> 
     KERNEL.with(|cached| {
         let mut cached = cached.borrow_mut();
         if cached.is_none() {
-            *cached = Some(MetalKernel::new(
+            *cached = Some(dense_kernel(
                 "giga_mla_dense_pv",
                 &["probs", "values", "position"],
-                &["out"],
                 metal::DENSE_PV,
-                MetalKernelOptions {
-                    header: metal::DENSE_QK_HEADER.to_string(),
-                    ensure_row_contiguous: true,
-                    ..Default::default()
-                },
             )?);
         }
         let mut outputs = unsafe {

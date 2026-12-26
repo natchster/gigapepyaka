@@ -115,6 +115,8 @@ pub(crate) mod test_support {
         actual: &Array,
         expected: &Array,
     ) {
+        let actual = actual.contiguous().unwrap();
+        let expected = expected.contiguous().unwrap();
         let actual = actual.try_as_slice::<T>().unwrap();
         let expected = expected.try_as_slice::<T>().unwrap();
         let mut differing_bits = 0_u32;
@@ -165,6 +167,15 @@ pub(crate) mod test_support {
         assert_array_eq_bits("unit f32", &actual, &expected);
     }
 
+    #[test]
+    fn exact_bit_assertion_accepts_noncontiguous_views() {
+        let base = bf16_array(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+        let transposed = base.transpose().unwrap();
+        assert!(transposed.try_as_slice::<bf16>().is_err());
+        let expected = bf16_array(&[1.0, 3.0, 2.0, 4.0], &[2, 2]);
+        assert_array_eq_bits("transposed bf16", &transposed, &expected);
+    }
+
     pub(crate) fn assert_array_eq_bits(label: &str, actual: &Array, expected: &Array) {
         assert_eq!(actual.shape(), expected.shape(), "{label} shape");
         assert_eq!(actual.dtype(), expected.dtype(), "{label} dtype");
@@ -172,6 +183,8 @@ pub(crate) mod test_support {
             Dtype::Bfloat16 => assert_exact_eq_bits::<bf16>(label, actual, expected),
             Dtype::Float32 => assert_exact_eq_bits::<f32>(label, actual, expected),
             Dtype::Uint32 => {
+                let actual = actual.contiguous().unwrap();
+                let expected = expected.contiguous().unwrap();
                 let actual = actual.try_as_slice::<u32>().unwrap();
                 let expected = expected.try_as_slice::<u32>().unwrap();
                 if actual != expected {

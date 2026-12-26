@@ -1686,21 +1686,10 @@ fn metal_decode_attention_matches_legacy_stock_for_boundary_histories() {
             let actual =
                 kernels::decode_attention(&keys_prefix, &values_prefix, &query, scale).unwrap();
             let expected = attention(&keys_prefix, &values_prefix, &query, scale).unwrap();
-            let actual = values(&actual);
-            let expected = values(&expected);
-            let mismatches = actual
-                .iter()
-                .zip(&expected)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            assert_eq!(
-                mismatches,
-                0,
-                "scale {scale} history {history}: {mismatches} bitwise mismatches; first actual/expected {:?}",
-                actual
-                    .iter()
-                    .zip(&expected)
-                    .find(|(a, b)| a.to_bits() != b.to_bits())
+            crate::test_support::assert_array_eq_bits(
+                &format!("decode attention scale {scale} history {history}"),
+                &actual,
+                &expected,
             );
         }
     }
@@ -1925,22 +1914,12 @@ fn metal_dense_qk_with_stock_softmax_pv_matches_legacy_attention_bitwise() {
             .unwrap()
             .transpose_axes(&[1, 0, 2])
             .unwrap();
-        assert_eq!(actual.shape(), expected.shape());
-        let actual = values(&actual);
-        let expected = values(&expected);
-        let mismatches = actual
-            .iter()
-            .zip(&expected)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        assert_eq!(
-            mismatches,
-            0,
-            "prefix {prefix} tokens {tokens} history {history}: {mismatches} mismatches; first actual/expected {:?}",
-            actual
-                .iter()
-                .zip(&expected)
-                .find(|(a, b)| a.to_bits() != b.to_bits())
+        crate::test_support::assert_array_eq_bits(
+            &format!(
+                "dense qk with stock softmax/pv prefix {prefix} tokens {tokens} history {history}"
+            ),
+            &actual,
+            &expected,
         );
     }
 }
@@ -2030,22 +2009,10 @@ fn metal_dense_causal_attention_path_matches_legacy_bitwise() {
         let expected =
             causal_attention_legacy(&keys, &history_values, &queries, prefix, scale).unwrap();
         let actual = causal_attention(&keys, &history_values, &queries, prefix, scale).unwrap();
-        assert_eq!(actual.shape(), expected.shape());
-        let actual = values(&actual);
-        let expected = values(&expected);
-        let mismatches = actual
-            .iter()
-            .zip(&expected)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        assert_eq!(
-            mismatches,
-            0,
-            "prefix {prefix} tokens {tokens} history {history}: {mismatches} mismatches; first actual/expected {:?}",
-            actual
-                .iter()
-                .zip(&expected)
-                .find(|(a, b)| a.to_bits() != b.to_bits())
+        crate::test_support::assert_array_eq_bits(
+            &format!("dense causal attention prefix {prefix} tokens {tokens} history {history}"),
+            &actual,
+            &expected,
         );
     }
 }

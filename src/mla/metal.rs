@@ -424,7 +424,7 @@ for (int j = 0; j < DIMS; ++j) {
 }
 "#;
 
-pub(super) const DENSE_QK_HEADER: &str = r#"#pragma METAL fp math_mode(safe)
+pub(super) const DENSE_HEADER: &str = r#"#pragma METAL fp math_mode(safe)
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
