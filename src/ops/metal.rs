@@ -462,6 +462,209 @@ if (tid == 0u) {
 }
 "#;
 
+pub(super) const GATED_NORM_MULTIROW_HEADER: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Exact fused multi-row GatedNorm low-rank MLP and epilogue. Replicates
+// MLX 0.32.2 steel split-K BF16 matmul accumulation order for the
+// [rows, GN_WIDTH] -> [rows, 16] up projection, BF16 SiLU, regular BF16
+// K=16 down projection, FP32 gate sigmoid, BF16 scaling, and optional
+// BF16 residual addition. The normalized input is produced by stock
+// RMSNorm before this kernel.
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline short2 giga_gn_frag_coord(uint lane) {
+    const ushort qid = ushort(lane / 4u);
+    const short fm = short((qid & 4u) + ((lane / 2u) % 4u));
+    const short fn = short((qid & 2u) * 2u + (lane % 2u) * 2u);
+    return short2(fn, fm);
+}
+
+inline void giga_gn_mma(
+    thread metal::vec<float, 2>& acc,
+    bfloat a0,
+    bfloat a1,
+    bfloat b0,
+    bfloat b1
+) {
+    metal::simdgroup_matrix<bfloat, 8, 8> a_mat;
+    metal::simdgroup_matrix<bfloat, 8, 8> b_mat;
+    metal::simdgroup_matrix<float, 8, 8> c_mat;
+    metal::simdgroup_matrix<float, 8, 8> d_mat;
+    a_mat.thread_elements()[0] = a0;
+    a_mat.thread_elements()[1] = a1;
+    b_mat.thread_elements()[0] = b0;
+    b_mat.thread_elements()[1] = b1;
+    c_mat.thread_elements()[0] = acc[0];
+    c_mat.thread_elements()[1] = acc[1];
+    metal::simdgroup_multiply_accumulate(d_mat, a_mat, b_mat, c_mat);
+    acc[0] = d_mat.thread_elements()[0];
+    acc[1] = d_mat.thread_elements()[1];
+}
+"#;
+
+pub(super) const GATED_NORM_MULTIROW: &str = r#"
+constexpr int BK_ITERS = (GN_WIDTH / 16) / GN_PARTITIONS;
+constexpr int PART_SIZE = BK_ITERS * 16;
+constexpr int RMS_GROUPS = GN_WIDTH / 128;
+const int tokens = int(x_shape[0]);
+const int row_base = int(threadgroup_position_in_grid.x) * 8;
+const int tid = int(thread_index_in_threadgroup);
+const int warp = tid / 32;
+const int lane = tid % 32;
+const short2 coord = giga_gn_frag_coord(uint(lane));
+const int fm = int(coord.y);
+const int fn = int(coord.x);
+using frag_t = metal::vec<float, 2>;
+threadgroup float local_sums[8 * 32];
+threadgroup float inv_rms[8];
+threadgroup float partials[GN_PARTITIONS * 128];
+threadgroup bfloat hidden_shared[8 * 20];
+
+if (tid < 8 * 32) {
+    local_sums[tid] = 0.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Exact MLX rms_single_row reduction tree: each logical RMS thread reads
+// four contiguous values and sums their squares; warp sums reduce the 32
+// threads per 128-element group, then a warp sums the 20 group values
+// padded with zeros to 32 lanes.
+for (int task = warp; task < 8 * RMS_GROUPS; task += GN_WARPS) {
+    const int row_local = task / RMS_GROUPS;
+    const int group = task % RMS_GROUPS;
+    const int row = row_base + row_local;
+    const int base = (group * 32 + lane) * 4;
+    float acc = 0.0f;
+    if (row < tokens) {
+        const bfloat4 xv = *(const device bfloat4*)(x + size_t(row) * size_t(GN_WIDTH) + size_t(base));
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float xf = float(xv[i]);
+            acc += xf * xf;
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        local_sums[row_local * 32 + group] = acc;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (warp < 8) {
+    const int row_local = warp;
+    const float total = simd_sum(local_sums[row_local * 32 + lane]);
+    if (lane == 0) {
+        inv_rms[row_local] = metal::precise::rsqrt(total / float(GN_WIDTH) + 1e-6f);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Up projection: each job computes one split-K partition for both 8-column
+// hidden halves of the 8-row tile, loading each input value once.
+const int up_row = row_base + fm;
+const bool up_row_ok = up_row < tokens;
+const float up_inv = inv_rms[fm];
+const size_t up_row_base = size_t(up_row) * size_t(GN_WIDTH);
+for (int p = warp; p < GN_PARTITIONS; p += GN_WARPS) {
+    frag_t acc0 = frag_t(0.0f);
+    frag_t acc1 = frag_t(0.0f);
+    const int part_k = p * PART_SIZE;
+    for (int it = 0; it < BK_ITERS; ++it) {
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int k0 = part_k + it * 16 + sub * 8;
+            bfloat a0 = bfloat(0.0f);
+            bfloat a1 = bfloat(0.0f);
+            if (up_row_ok) {
+                const bfloat2 xv = *(const device bfloat2*)(x + up_row_base + size_t(k0 + fn));
+                const bfloat2 wv = *(const device bfloat2*)(norm_weight + k0 + fn);
+                a0 = wv[0] * static_cast<bfloat>(float(xv[0]) * up_inv);
+                a1 = wv[1] * static_cast<bfloat>(float(xv[1]) * up_inv);
+            }
+            const size_t wbase0 = size_t(fn) * size_t(GN_WIDTH) + size_t(k0 + fm);
+            const size_t wbase1 = size_t(8 + fn) * size_t(GN_WIDTH) + size_t(k0 + fm);
+            giga_gn_mma(
+                acc0, a0, a1,
+                up_weight[wbase0], up_weight[wbase0 + size_t(GN_WIDTH)]);
+            giga_gn_mma(
+                acc1, a0, a1,
+                up_weight[wbase1], up_weight[wbase1 + size_t(GN_WIDTH)]);
+        }
+    }
+    const int element0 = fm * 16 + fn;
+    partials[p * 128 + element0] = acc0[0];
+    partials[p * 128 + element0 + 1] = acc0[1];
+    const int element1 = fm * 16 + 8 + fn;
+    partials[p * 128 + element1] = acc1[0];
+    partials[p * 128 + element1 + 1] = acc1[1];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Reduce split-K partials in MLX's sequential partition order and apply
+// the BF16 SiLU expression.
+if (tid < 128) {
+    float total = 0.0f;
+    for (int p = 0; p < GN_PARTITIONS; ++p) {
+        total += partials[p * 128 + tid];
+    }
+    const bfloat h = bfloat(total);
+    auto sy = 1 / (1 + metal::exp(metal::abs(h)));
+    const bfloat sig = h < 0 ? sy : 1 - sy;
+    const int row_local = tid / 16;
+    const int col = tid % 16;
+    hidden_shared[row_local * 20 + col] = h * sig;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Down projection: distribute the width-column tiles over all warps and
+// compute the 8-row by 8-column output tile with two sequential K=8 MMAs.
+const int down_row = row_base + fm;
+const bool down_row_ok = down_row < tokens;
+const float down_inv = inv_rms[fm];
+for (int tile = warp; tile < GN_WIDTH / 8; tile += GN_WARPS) {
+    const int n0 = tile * 8;
+    const size_t nrow = size_t(n0 + fn) * 16;
+    const bfloat b00 = down_weight[nrow + size_t(fm)];
+    const bfloat b01 = down_weight[nrow + 16 + size_t(fm)];
+    const bfloat b10 = down_weight[nrow + 8 + size_t(fm)];
+    const bfloat b11 = down_weight[nrow + 16 + 8 + size_t(fm)];
+    const int shared_base = fm * 20 + fn;
+    const bfloat a00 = hidden_shared[shared_base];
+    const bfloat a01 = hidden_shared[shared_base + 1];
+    const bfloat a10 = hidden_shared[shared_base + 8];
+    const bfloat a11 = hidden_shared[shared_base + 9];
+    frag_t acc = frag_t(0.0f);
+    giga_gn_mma(acc, a00, a01, b00, b01);
+    giga_gn_mma(acc, a10, a11, b10, b11);
+    if (down_row_ok) {
+        const size_t out_base = size_t(down_row) * size_t(GN_WIDTH) + size_t(n0 + fn);
+        const bfloat2 xv = *(const device bfloat2*)(x + out_base);
+        const bfloat2 wv = *(const device bfloat2*)(norm_weight + n0 + fn);
+        const bfloat norm0 = wv[0] * static_cast<bfloat>(float(xv[0]) * down_inv);
+        const bfloat norm1 = wv[1] * static_cast<bfloat>(float(xv[1]) * down_inv);
+        const bfloat down0 = bfloat(acc[0]);
+        const float gf0 = float(down0);
+        const float y0 = 1.0f / (1.0f + metal::exp(metal::abs(gf0)));
+        const float sf0 = (gf0 < 0.0f) ? y0 : 1.0f - y0;
+        const bfloat gate0 = bfloat(sf0);
+        bfloat gated0 = (norm0 * bfloat(2.0f)) * gate0;
+        const bfloat down1 = bfloat(acc[1]);
+        const float gf1 = float(down1);
+        const float y1 = 1.0f / (1.0f + metal::exp(metal::abs(gf1)));
+        const float sf1 = (gf1 < 0.0f) ? y1 : 1.0f - y1;
+        const bfloat gate1 = bfloat(sf1);
+        bfloat gated1 = (norm1 * bfloat(2.0f)) * gate1;
+        if (GN_ADD_RESIDUAL) {
+            const bfloat2 rv = *(const device bfloat2*)(residual + out_base);
+            gated0 = rv[0] + gated0;
+            gated1 = rv[1] + gated1;
+        }
+        *(device bfloat2*)(out + out_base) = bfloat2(gated0, gated1);
+    }
+}
+"#;
 pub(super) const DENSE_QMV: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Exact affine M=1 dense QMV replicating MLX qmv_fast arithmetic.

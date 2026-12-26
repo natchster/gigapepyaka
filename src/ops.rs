@@ -866,6 +866,49 @@ pub(crate) fn prewarm_mpp_q8_dense() {
     });
 }
 
+pub(crate) fn prewarm_gated_norm() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let (Ok(norm), Ok(up), Ok(down)) = (
+            ops::zeros_dtype(&[GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
+            ops::zeros_dtype(&[16, GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
+            ops::zeros_dtype(&[GATED_NORM_MULTIROW_WIDTH, 16], Dtype::Bfloat16),
+        ) else {
+            return;
+        };
+        for tokens in [128, 2048] {
+            let (Ok(x), Ok(residual)) = (
+                ops::zeros_dtype(&[tokens, GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
+                ops::zeros_dtype(&[tokens, GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
+            ) else {
+                continue;
+            };
+            if let Ok(out) = compiled_gated_norm(&x, &norm, &up, &down) {
+                let _ = transforms::eval([&out]);
+            }
+            if let Ok(out) = compiled_gated_norm_residual(&x, &norm, &up, &down, &residual) {
+                let _ = transforms::eval([&out]);
+            }
+        }
+        if !gated_norm_metal_enabled() || !gated_norm_multirow_enabled() {
+            return;
+        }
+        for tokens in [512, 1024] {
+            let (Ok(x), Ok(residual)) = (
+                ops::zeros_dtype(&[tokens, GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
+                ops::zeros_dtype(&[tokens, GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
+            ) else {
+                continue;
+            };
+            for residual_input in [None, Some(&residual)] {
+                if let Ok(out) = gated_norm_multirow_mlp(&x, &norm, &up, &down, residual_input) {
+                    let _ = transforms::eval([&out]);
+                }
+            }
+        }
+    });
+}
+
 /// RMS normalization followed by GigaChat's low-rank multiplicative gate.
 #[derive(Debug, Clone)]
 pub struct GatedNorm {
@@ -887,6 +930,12 @@ impl GatedNorm {
                 && gated_norm_metal_eligible(x, &self.weight, up_weight, down_weight)
             {
                 return gated_norm_metal(x, &self.weight, up_weight, down_weight, None);
+            }
+            if gated_norm_metal_enabled()
+                && gated_norm_multirow_enabled()
+                && gated_norm_multirow_eligible(x, &self.weight, up_weight, down_weight)
+            {
+                return gated_norm_multirow_mlp(x, &self.weight, up_weight, down_weight, None);
             }
             return compiled_gated_norm(x, &self.weight, up_weight, down_weight);
         }
@@ -922,6 +971,27 @@ impl GatedNorm {
                 down_weight,
                 None,
             )?);
+        }
+        if let (
+            Linear::Dense { weight: up_weight },
+            Linear::Dense {
+                weight: down_weight,
+            },
+        ) = (&self.gate_up_projection, &self.gate_down_projection)
+            && forced != Some(false)
+            && gated_norm_metal_enabled()
+            && gated_norm_multirow_enabled()
+            && gated_norm_multirow_eligible(x, &self.weight, up_weight, down_weight)
+            && residual.dtype() == Dtype::Bfloat16
+            && residual.shape() == x.shape()
+        {
+            return gated_norm_multirow_mlp(
+                x,
+                &self.weight,
+                up_weight,
+                down_weight,
+                Some(residual),
+            );
         }
         if !forced.unwrap_or_else(|| residual_norm_default(x.ndim(), x.shape()[0])) {
             return residual.add(self.forward(x)?);
@@ -1192,6 +1262,131 @@ fn gated_norm_metal(
         width,
         residual.is_some(),
         &output_shape,
+    )
+}
+
+const GATED_NORM_MULTIROW_WIDTH: i32 = 2560;
+
+fn gated_norm_multirow_policy(value: Option<&str>) -> bool {
+    default_on_policy(
+        value,
+        &[
+            "off", "0", "false", "none", "stock", "legacy", "compiled", "mlx",
+        ],
+    )
+}
+
+fn gated_norm_multirow_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        gated_norm_multirow_policy(std::env::var("GIGA_GATED_NORM_MULTIROW").ok().as_deref())
+    })
+}
+
+fn gated_norm_multirow_partitions(tokens: i32) -> Option<i32> {
+    if !(16..=GATED_NORM_MULTIROW_WIDTH).contains(&tokens) {
+        return None;
+    }
+    // MLX splits K by next_power_of_2((K / 16) / ceil(M / 32)), clamped to 2..=32.
+    let tile_m = (tokens + 31) / 32;
+    let k_tiles = GATED_NORM_MULTIROW_WIDTH / 16;
+    let raw = k_tiles / tile_m;
+    if raw == 0 {
+        return None;
+    }
+    let partitions = (raw as u32).next_power_of_two().clamp(2, 32) as i32;
+    if k_tiles % partitions != 0 {
+        return None;
+    }
+    Some(partitions)
+}
+
+fn gated_norm_multirow_eligible(
+    x: &Array,
+    norm_weight: &Array,
+    up_weight: &Array,
+    down_weight: &Array,
+) -> bool {
+    let [tokens, width] = x.shape() else {
+        return false;
+    };
+    *width == GATED_NORM_MULTIROW_WIDTH
+        && (512..=1024).contains(tokens)
+        && gated_norm_multirow_partitions(*tokens).is_some()
+        && x.dtype() == Dtype::Bfloat16
+        && norm_weight.dtype() == Dtype::Bfloat16
+        && norm_weight.shape() == [GATED_NORM_MULTIROW_WIDTH]
+        && up_weight.dtype() == Dtype::Bfloat16
+        && up_weight.shape() == [16, GATED_NORM_MULTIROW_WIDTH]
+        && down_weight.dtype() == Dtype::Bfloat16
+        && down_weight.shape() == [GATED_NORM_MULTIROW_WIDTH, 16]
+}
+
+fn gated_norm_multirow_mlp(
+    x: &Array,
+    norm_weight: &Array,
+    up_weight: &Array,
+    down_weight: &Array,
+    residual: Option<&Array>,
+) -> Result<Array> {
+    let shape = x.shape();
+    let tokens = shape[0];
+    let partitions = gated_norm_multirow_partitions(tokens)
+        .ok_or_else(|| Exception::custom("unsupported multi-row GatedNorm shape"))?;
+    let add_residual = residual.is_some();
+    let residual_input = residual.unwrap_or(x);
+    let warps = partitions.clamp(8, 32);
+    thread_local! {
+        static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+    }
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            fast::MetalKernel::new(
+                "giga_gated_norm_multirow",
+                &["x", "norm_weight", "up_weight", "down_weight", "residual"],
+                &["out"],
+                metal::GATED_NORM_MULTIROW,
+                fast::MetalKernelOptions {
+                    header: metal::GATED_NORM_MULTIROW_HEADER.to_string(),
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )
+        },
+        |kernel| {
+            let mut outputs = unsafe {
+                // SAFETY: each threadgroup owns disjoint 8-row output blocks;
+                // the up projection and down projection both use disjoint
+                // column tiles and the shared RMS/hidden tiles are synchronized
+                // by threadgroup barriers between phases.
+                kernel.apply(
+                    &[x, norm_weight, up_weight, down_weight, residual_input],
+                    &[fast::MetalKernelOutput {
+                        shape: shape.to_vec(),
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (((tokens + 7) / 8) * warps * 32, 1, 1),
+                    (warps * 32, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            (
+                                "GN_WIDTH".into(),
+                                fast::TemplateArg::Int(GATED_NORM_MULTIROW_WIDTH),
+                            ),
+                            ("GN_PARTITIONS".into(), fast::TemplateArg::Int(partitions)),
+                            ("GN_WARPS".into(), fast::TemplateArg::Int(warps)),
+                            (
+                                "GN_ADD_RESIDUAL".into(),
+                                fast::TemplateArg::Bool(add_residual),
+                            ),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs.remove(0))
+        },
     )
 }
 
@@ -2216,6 +2411,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gated_norm_multirow_matches_compiled_graph_bitwise() {
+        const HIDDEN: usize = 2560;
+        const RANK: usize = 16;
+        let mut seed = 0x1357_9bdfu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
+        };
+        let norm_weight: Vec<f32> = (0..HIDDEN).map(|_| 0.5 + next()).collect();
+        let up: Vec<f32> = (0..RANK * HIDDEN).map(|_| next() * 0.05).collect();
+        let down: Vec<f32> = (0..HIDDEN * RANK).map(|_| next() * 0.25).collect();
+        let nw = bf16_array(&norm_weight, &[HIDDEN as i32]);
+        let up_w = bf16_array(&up, &[RANK as i32, HIDDEN as i32]);
+        let down_w = bf16_array(&down, &[HIDDEN as i32, RANK as i32]);
+        for tokens in [16usize, 65, 128, 512, 1024, 2048] {
+            let x_values: Vec<f32> = (0..tokens * HIDDEN).map(|_| next() * 3.0).collect();
+            let residual_values: Vec<f32> = (0..tokens * HIDDEN).map(|_| next() * 2.0).collect();
+            let shape = [tokens as i32, HIDDEN as i32];
+            let x = bf16_array(&x_values, &shape);
+            let residual = bf16_array(&residual_values, &shape);
+            let expected = compiled_gated_norm(&x, &nw, &up_w, &down_w).unwrap();
+            let actual = gated_norm_multirow_mlp(&x, &nw, &up_w, &down_w, None).unwrap();
+            assert_eq!(actual.shape(), expected.shape());
+            assert_eq!(
+                actual.to_vec_exact::<bf16>().unwrap(),
+                expected.to_vec_exact::<bf16>().unwrap(),
+                "tokens={tokens}"
+            );
+            let expected_res =
+                compiled_gated_norm_residual(&x, &nw, &up_w, &down_w, &residual).unwrap();
+            let actual_res =
+                gated_norm_multirow_mlp(&x, &nw, &up_w, &down_w, Some(&residual)).unwrap();
+            assert_eq!(
+                actual_res.to_vec_exact::<bf16>().unwrap(),
+                expected_res.to_vec_exact::<bf16>().unwrap(),
+                "residual tokens={tokens}"
+            );
+        }
+    }
+
+    #[test]
+    fn gated_norm_multirow_policy_defaults_on_with_explicit_fallbacks() {
+        assert!(gated_norm_multirow_policy(None));
+        for value in [
+            "off", "0", "false", "none", "stock", "legacy", "compiled", "mlx",
+        ] {
+            assert!(!gated_norm_multirow_policy(Some(value)), "value={value}");
+        }
+        for value in ["on", "1", "true", "metal", "fused", "force"] {
+            assert!(gated_norm_multirow_policy(Some(value)), "value={value}");
+        }
+    }
+
+    #[test]
+    fn gated_norm_multirow_eligibility_is_512_to_1024_bf16_rank16() {
+        const W: usize = 2560;
+        let nw = bf16_array(&vec![1.0; W], &[W as i32]);
+        let up = bf16_array(&vec![0.1; 16 * W], &[16, W as i32]);
+        let down = bf16_array(&vec![0.1; W * 16], &[W as i32, 16]);
+        for tokens in [512usize, 1024] {
+            let x = bf16_array(&vec![0.5; tokens * W], &[tokens as i32, W as i32]);
+            assert!(
+                gated_norm_multirow_eligible(&x, &nw, &up, &down),
+                "tokens={tokens}"
+            );
+        }
+        for tokens in [16usize, 128, 511, 1025, 2048] {
+            let x = bf16_array(&vec![0.5; tokens * W], &[tokens as i32, W as i32]);
+            assert!(
+                !gated_norm_multirow_eligible(&x, &nw, &up, &down),
+                "tokens={tokens}"
+            );
+        }
+        let x = bf16_array(&vec![0.5; 512 * W], &[512, W as i32]);
+        let fp32_x = x.as_dtype(Dtype::Float32).unwrap();
+        let wrong_up = bf16_array(&vec![0.1; 8 * W], &[8, W as i32]);
+        assert!(!gated_norm_multirow_eligible(&fp32_x, &nw, &up, &down));
+        assert!(!gated_norm_multirow_eligible(&x, &nw, &wrong_up, &down));
+        let narrow = bf16_array(&vec![0.5; 512 * 512], &[512, 512]);
+        let narrow_nw = bf16_array(&vec![1.0; 512], &[512]);
+        let narrow_up = bf16_array(&vec![0.1; 16 * 512], &[16, 512]);
+        let narrow_down = bf16_array(&vec![0.1; 512 * 16], &[512, 16]);
+        assert!(!gated_norm_multirow_eligible(
+            &narrow,
+            &narrow_nw,
+            &narrow_up,
+            &narrow_down
+        ));
     }
 
     #[test]
@@ -3277,5 +3563,69 @@ mod tests {
             ])
             .is_none()
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn gated_norm_multirow_microbench() {
+        const HIDDEN: usize = 2560;
+        const RANK: usize = 16;
+        const TOKENS: usize = 1024;
+        let mut seed = 0x2468_1357u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0
+        };
+        let nw = bf16_array(
+            &(0..HIDDEN).map(|_| 0.5 + next()).collect::<Vec<_>>(),
+            &[HIDDEN as i32],
+        );
+        let up_w = bf16_array(
+            &(0..RANK * HIDDEN)
+                .map(|_| next() * 0.05)
+                .collect::<Vec<_>>(),
+            &[RANK as i32, HIDDEN as i32],
+        );
+        let down_w = bf16_array(
+            &(0..HIDDEN * RANK)
+                .map(|_| next() * 0.25)
+                .collect::<Vec<_>>(),
+            &[HIDDEN as i32, RANK as i32],
+        );
+        let x = bf16_array(
+            &(0..TOKENS * HIDDEN)
+                .map(|_| next() * 3.0)
+                .collect::<Vec<_>>(),
+            &[TOKENS as i32, HIDDEN as i32],
+        );
+        let residual = bf16_array(
+            &(0..TOKENS * HIDDEN)
+                .map(|_| next() * 2.0)
+                .collect::<Vec<_>>(),
+            &[TOKENS as i32, HIDDEN as i32],
+        );
+        let warm = gated_norm_multirow_mlp(&x, &nw, &up_w, &down_w, Some(&residual)).unwrap();
+        transforms::eval([&warm]).unwrap();
+        let warm_res = compiled_gated_norm_residual(&x, &nw, &up_w, &down_w, &residual).unwrap();
+        transforms::eval([&warm_res]).unwrap();
+        for (name, f) in [("compiled_residual", 0usize), ("multirow_residual", 1)] {
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                let mut outputs = Vec::new();
+                for _ in 0..20 {
+                    outputs.push(match f {
+                        0 => compiled_gated_norm_residual(&x, &nw, &up_w, &down_w, &residual)
+                            .unwrap(),
+                        _ => gated_norm_multirow_mlp(&x, &nw, &up_w, &down_w, Some(&residual))
+                            .unwrap(),
+                    });
+                }
+                transforms::eval(outputs.iter()).unwrap();
+            }
+            println!(
+                "{name}: {:.3} ms/call",
+                start.elapsed().as_secs_f64() * 1000.0 / 200.0
+            );
+        }
     }
 }

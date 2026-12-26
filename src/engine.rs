@@ -701,6 +701,7 @@ impl GigaChat4 {
         {
             crate::mla::prewarm_dense_attention();
         }
+        crate::ops::prewarm_gated_norm();
         if clear_cache_after_load_enabled() {
             mlx_rs::memory::clear_cache()?;
         }
