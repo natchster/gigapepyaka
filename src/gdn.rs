@@ -1894,7 +1894,7 @@ fn chunked_recurrence_sgs_policy(value: Option<&str>) -> i32 {
         Some("4") => 4,
         Some("8") => 8,
         Some("16") => 16,
-        _ => 16,
+        _ => 4,
     }
 }
 

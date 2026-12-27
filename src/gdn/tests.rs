@@ -2307,10 +2307,10 @@ fn chunked_recurrence_shared_policy_defaults_and_overrides() {
     for legacy in ["legacy", "original", "off", "0", "false"] {
         assert!(!chunked_recurrence_shared_policy(Some(legacy)));
     }
-    assert_eq!(chunked_recurrence_sgs_policy(None), 16);
-    assert_eq!(chunked_recurrence_sgs_policy(Some("4")), 4);
+    assert_eq!(chunked_recurrence_sgs_policy(None), 4);
+    assert_eq!(chunked_recurrence_sgs_policy(Some("16")), 16);
     for invalid in ["1", "3", "32", "legacy", "8 "] {
-        assert_eq!(chunked_recurrence_sgs_policy(Some(invalid)), 16);
+        assert_eq!(chunked_recurrence_sgs_policy(Some(invalid)), 4);
     }
     for sgs in [2, 4, 8, 16] {
         assert_eq!(chunked_recurrence_sgs_policy(Some(&sgs.to_string())), sgs);

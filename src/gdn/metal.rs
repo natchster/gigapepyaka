@@ -1046,7 +1046,9 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
 // threadgroup computes KKt/Tinv (simdgroup 0), QKt (simdgroup 1), and the
 // sixteen W tiles (split across all simdgroups) once instead of redundantly
 // in every value-slice simdgroup. Per-slice WS/U/delta/output/state arithmetic
-// keeps the original operation and accumulation order.
+// keeps the original operation and accumulation order. Fixed-trip loops use
+// clang loop unroll(full) so S_tile stays in registers instead of dynamic-indexed
+// local memory, preserving exact operation order bitwise.
 #define GIGA_AT(TILE, IDX) TILE.thread_elements()[IDX]
 #define GIGA_SUB(TILE0, TILE1, TILE2)                    \
     {                                                    \
@@ -1126,7 +1128,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
         if (sg == 0) {                                                              \
             simdgroup_float8x8 KKt_tile =                                           \
                 make_filled_simdgroup_matrix<float, 8>(0.0f);                       \
-            _Pragma("unroll")                                                       \
+            _Pragma("clang loop unroll(full)")                                      \
             for (int kk = 0; kk < Dk; kk += 8) {                                    \
                 GIGA_LOAD_M(K_tile, k_ + kk, Dk * Hv, B)                            \
                 GIGA_LOAD_MT(KT_tile, k_ + kk, Dk * Hv, B)                          \
@@ -1139,7 +1141,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
             GIGA_AT(P, 1) = GIGA_AT(KKtK_tile, 1);                                  \
             simdgroup_float8x8 Tinv_shared_mat;                                     \
             GIGA_SUB(Tinv_shared_mat, I_tile, KKtK_tile)                            \
-            _Pragma("unroll")                                                       \
+            _Pragma("clang loop unroll(full)")                                      \
             for (int step = 1; (1 << step) < C; ++step) {                           \
                 simdgroup_multiply(P, P, P);                                        \
                 simdgroup_multiply_accumulate(                                      \
@@ -1150,7 +1152,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
         }                                                                          \
         if (sg == 1) {                                                              \
             QKt_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                \
-            _Pragma("unroll")                                                       \
+            _Pragma("clang loop unroll(full)")                                      \
             for (int kk = 0; kk < Dk; kk += 8) {                                    \
                 GIGA_LOAD_M(Q_tile, q_ + kk, Hv * Dk, B)                            \
                 GIGA_LOAD_MT(K_tile, k_ + kk, Hv * Dk, B)                           \
@@ -1179,7 +1181,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
         GIGA_SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)                             \
         threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         WS_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                     \
-        _Pragma("unroll")                                                           \
+        _Pragma("clang loop unroll(full)")                                          \
         for (int kk = 0; kk < Dk; kk += 8) {                                        \
             GIGA_AT(W_tile, 0) = shared_w[(kk / 8) * 64 + lane];                   \
             GIGA_AT(W_tile, 1) = shared_w[(kk / 8) * 64 + 32 + lane];              \
@@ -1190,7 +1192,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
         simdgroup_multiply(U_tile, Tinv, V_tile);                                   \
         GIGA_SUB(delta_tile, U_tile, WS_tile)                                       \
         tmp_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                    \
-        _Pragma("unroll")                                                           \
+        _Pragma("clang loop unroll(full)")                                          \
         for (int kk = 0; kk < Dk; kk += 8) {                                        \
             GIGA_LOAD_M(Q_tile, q_ + kk, Hv * Dk, B)                                \
             GIGA_SCALE(Q_tile, gamma_fm)                                            \
@@ -1204,7 +1206,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
             y_[fm * Hv * Dv + fn + 1] =                                             \
                 GIGA_AT(out_tile, 1) / metal::sqrt(float(Dk));                      \
         }                                                                          \
-        _Pragma("unroll")                                                           \
+        _Pragma("clang loop unroll(full)")                                          \
         for (int kk = 0; kk < Dk; kk += 8) {                                        \
             GIGA_LOAD_MT(K_tile, k_ + kk, Hv * Dk, B)                               \
             GIGA_SCALE2(K_tile, gamma_Cdfn, gamma_Cdfn1)                            \
@@ -1243,7 +1245,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
     GIGA_AT(I_tile, 0) = fm == fn ? 1.0f : 0.0f;
     GIGA_AT(I_tile, 1) = fm == fn + 1 ? 1.0f : 0.0f;
 
-    _Pragma("unroll")
+    _Pragma("clang loop unroll(full)")
     for (int kk = 0; kk < Dk; kk += 8) {
         simdgroup_load(S_tile[kk / 8], i_state + kk * Dv, Dv);
     }
@@ -1265,7 +1267,7 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
         GIGA_PROCESS_CHUNK(true, short(T - t), qslot)
     }
 
-    _Pragma("unroll")
+    _Pragma("clang loop unroll(full)")
     for (int kk = 0; kk < Dk; kk += 8) {
         simdgroup_store(S_tile[kk / 8], o_state + kk * Dv, Dv);
     }
