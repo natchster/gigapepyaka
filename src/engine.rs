@@ -1759,7 +1759,7 @@ fn parse_wired_limit_override(value: Option<&std::ffi::OsStr>) -> Result<WiredLi
 }
 
 fn auto_wired_limit_bytes(quantization_bits: u8, mapped_bytes: u64) -> Option<usize> {
-    (quantization_bits == 8 && mapped_bytes >= DEFAULT_WIRED_MIN_MAPPED_BYTES)
+    (matches!(quantization_bits, 6 | 8) && mapped_bytes >= DEFAULT_WIRED_MIN_MAPPED_BYTES)
         .then_some(DEFAULT_WIRED_LIMIT_BYTES)
 }
 
@@ -1790,7 +1790,7 @@ fn clear_cache_after_load_policy(
     match value {
         Some("load") => true,
         Some("off") => false,
-        _ => quantization_bits != 4 && joint_weight_eval,
+        _ => quantization_bits == 8 && joint_weight_eval,
     }
 }
 

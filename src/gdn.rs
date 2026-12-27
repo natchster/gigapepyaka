@@ -815,7 +815,7 @@ fn metal_output_norm_default(
         && single_chunk
         && match quantization_bits {
             4 => matches!(tokens, 128 | 512 | 1024 | 2048),
-            6 => matches!(tokens, 128 | 2048),
+            6 => matches!(tokens, 128 | 512 | 1024 | 2048),
             8 => matches!(tokens, 512 | 1024 | 2048),
             _ => false,
         };

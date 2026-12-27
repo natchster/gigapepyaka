@@ -4034,3 +4034,23 @@ Q4 cold repair preserves the joint-loading cache by default for Q4 (`GIGA_CLEAR_
 | Fixed64 round-trip tok/s | **85.3** | 51.4 | 0.10 |
 
 Rejected Q6 candidates remain out of source. Two-phase adjacent-lane loading passed bitwise tests but measured 902.0 versus 914.9 tok/s at warm 1K. SGS=4 measured 908.9 versus 918.7 for SGS=2. Adaptive register prefetch measured 902.0 versus 916.8; half-group decoding 890.8 versus 907.1; double-buffered adaptive staging 838.1 versus 915.5. The older paired-Q6 kernel measured 468.9 versus 535.4 at 128 and 761.0 versus 844.9 at 512. All used exact outputs; rejected binaries and load reports remain under `target/q6-next/`.
+
+
+## 1.0.2 Q6 cold residency and output-norm qualification
+
+Large Q6 checkpoints now use the same automatic 48 GiB wired budget as Q8, and Q4/Q6 retain their load caches by default (`GIGA_CLEAR_CACHE=load` forces the old cleanup). Cold Q6 512/1024 also use the existing exact Metal GDN output norm. Without wiring, no-clear cold profiles showed 100 ms-class grouped-expert stalls spread across layers; wiring removed that resident-page decompression pattern. Adaptive Q6 template prewarm was tested and rejected because it made cold and warm cells slower.
+
+Final direct Q6/Q8 cold comparisons use the same binary, two fresh processes per implementation and cell, no warmup/one sample, seed-zero prompts, one output token, EOS disabled, and speculation off. Fixed64 uses two fresh processes per implementation. All quiet-run loads were accepted and every output hash matched the established goldens. The Q8 cold 128/512 ranges retain their slow first-process outliers. Raw reports are under `target/q6-next/release102-q*`.
+
+| Cell | Q6 | Q8 | Q6 TTFT, s | Q8 TTFT, s |
+|---|---:|---:|---:|---:|
+| Cold 128 prefill tok/s | **510.4** | 336.2 (175.5–496.9) | 0.25 | 0.49 |
+| Cold 512 prefill tok/s | **811.6** | 640.3 (389.5–891.1) | 0.63 | 0.94 |
+| Cold 1024 prefill tok/s | 900.1 | **961.7** | 1.14 | 1.06 |
+| Cold 2048 prefill tok/s | 824.2 | **874.2** | 2.48 | 2.34 |
+| Cold fixed64 decode tok/s | **70.4** | 58.1 | 0.13 | 0.13 |
+| Cold fixed64 round-trip tok/s | **62.5** | 52.6 | 0.13 | 0.13 |
+
+Q6 therefore leads cold 128/512 and fixed64, while 1K/2K remain about 6% behind in this final campaign. Earlier isolated cells are not used to hide those final gaps.
+
+Rejected diagnostics remain out of source: 36/40 GiB wired budgets measured 730.5/735.6 tok/s at cold 1K; forced cold batch routing measured 875.7; shared-weight register prefetch settled below baseline after its first-compile process; all-pairs remainder sharing was bitwise exact but neutral/slower after compilation. Detailed logs and rejected-attempt reports remain under `target/q6-next/`.

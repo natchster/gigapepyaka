@@ -264,11 +264,11 @@ fn joint_weight_evaluation_is_the_default_with_explicit_fallbacks() {
 }
 
 #[test]
-fn load_cache_clear_preserves_q4_with_explicit_overrides() {
+fn load_cache_clear_preserves_q4_q6_with_explicit_overrides() {
     for bits in [4, 6, 8] {
         assert!(clear_cache_after_load_policy(bits, Some("load"), false));
         assert!(!clear_cache_after_load_policy(bits, Some("off"), true));
-        assert_eq!(clear_cache_after_load_policy(bits, None, true), bits != 4);
+        assert_eq!(clear_cache_after_load_policy(bits, None, true), bits == 8);
         assert!(!clear_cache_after_load_policy(bits, None, false));
     }
 }
@@ -280,9 +280,13 @@ fn wired_limit_defaults_cover_large_high_bit_checkpoints_and_allow_off() {
         auto_wired_limit_bytes(8, 40 * GIB),
         Some(DEFAULT_WIRED_LIMIT_BYTES)
     );
-    assert_eq!(auto_wired_limit_bytes(6, 30 * GIB), None);
+    assert_eq!(
+        auto_wired_limit_bytes(6, 30 * GIB),
+        Some(DEFAULT_WIRED_LIMIT_BYTES)
+    );
     assert_eq!(auto_wired_limit_bytes(4, 40 * GIB), None);
     assert_eq!(auto_wired_limit_bytes(8, 23 * GIB), None);
+    assert_eq!(auto_wired_limit_bytes(6, 23 * GIB), None);
     let off = std::ffi::OsStr::new("OFF");
     let gib48 = std::ffi::OsStr::new("48");
     assert_eq!(

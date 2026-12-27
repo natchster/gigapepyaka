@@ -71,7 +71,7 @@ The server provides health/readiness, model discovery, and streaming or non-stre
 
 Measurements use the reference M4 Pro/64 GB and the local checkpoints identified below. Values are arithmetic means. Fixed64 uses 19 explicit input IDs and 64 greedy output tokens; round-trip throughput includes prefill and detokenization. Splash uses streaming HTTP and DFlash2; its warm prefill uses unique seeded prompts to prevent prefix-cache hits. Full conditions, output hashes, memory data, and historical controls are in [benchmark evidence](docs/BENCHMARKS.md).
 
-Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4 cold prefill and round trip now also lead; Q6 cold regressions remain visible below.
+Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4 cold leads at every size. Q6 cold leads Q8 at 128/512 and fixed64; 1K/2K remain optimization targets.
 
 ### Warm prefill tok/s
 
@@ -117,11 +117,11 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 55.3 | 173.6 | 231.8 | 307.6 |
-| GigaChat4-37B Q8 | Gigapepyaka | **292.3** | **529.8** | **896.4** | **664.6** |
+| GigaChat4-37B Q8 | Gigapepyaka | **336.2** | **640.3** | **961.7** | **874.2** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 401.0 | 670.0 | 731.9 | 740.8 |
 | GigaChat4-37B Q4 | Gigapepyaka | **556.5** | **901.5** | **974.9** | **899.6** |
-| GigaChat4-37B Q6 | applerum MLX-LM | **192.1** | **468.5** | **589.6** | **654.2** |
-| GigaChat4-37B Q6 | Gigapepyaka | 52.5 | 173.3 | 358.3 | 250.0 |
+| GigaChat4-37B Q6 | applerum MLX-LM | 192.1 | 468.5 | 589.6 | 654.2 |
+| GigaChat4-37B Q6 | Gigapepyaka | **510.4** | **811.6** | **900.1** | **824.2** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 79.5 | 202.6 | 307.5 | 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 95.3 | 300.2 | 526.5 | 999.3 |
 
@@ -130,11 +130,11 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 2.32 | 2.97 | 5.11 | 6.72 |
-| GigaChat4-37B Q8 | Gigapepyaka | **0.64** | **1.41** | **1.14** | **3.25** |
+| GigaChat4-37B Q8 | Gigapepyaka | **0.49** | **0.94** | **1.06** | **2.34** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.32 | 0.76 | 1.40 | 2.76 |
 | GigaChat4-37B Q4 | Gigapepyaka | **0.23** | **0.57** | **1.05** | **2.28** |
-| GigaChat4-37B Q6 | applerum MLX-LM | **0.67** | **1.09** | **1.74** | **3.13** |
-| GigaChat4-37B Q6 | Gigapepyaka | 2.45 | 3.00 | 2.87 | 8.19 |
+| GigaChat4-37B Q6 | applerum MLX-LM | 0.67 | 1.09 | 1.74 | 3.13 |
+| GigaChat4-37B Q6 | Gigapepyaka | **0.25** | **0.63** | **1.14** | **2.48** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 1.70 | 2.53 | 3.33 | 5.00 |
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 1.39 | 1.72 | 1.95 | 2.05 |
 
@@ -145,11 +145,11 @@ Cold values are means of fresh fixed64 processes.
 | Model | Implementation | Decode tok/s | Round-trip output tok/s |
 |---|---|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 44.4 | 15.1 |
-| GigaChat4-37B Q8 | Gigapepyaka, speculation off | **53.8** | **46.7** |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | **58.1** | **52.6** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 61.4 | 51.4 |
 | GigaChat4-37B Q4 | Gigapepyaka, speculation off | **97.4** | **85.3** |
-| GigaChat4-37B Q6 | applerum MLX-LM | 52.0 | **33.7** |
-| GigaChat4-37B Q6 | Gigapepyaka, speculation off | **65.6** | 17.6 |
+| GigaChat4-37B Q6 | applerum MLX-LM | 52.0 | 33.7 |
+| GigaChat4-37B Q6 | Gigapepyaka, speculation off | **70.4** | **62.5** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 38.7 | 20.7 |
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 66.4 | 38.7 |
 
