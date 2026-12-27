@@ -1,5 +1,129 @@
 // Metal sources for the grouped MoE bindings in the parent module.
 
+pub(super) const ROUTER_LOGITS_HEADER: &str = r#"#pragma METAL fp math_mode(safe)
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline short2 giga_router_frag_coord(uint lane) {
+    const ushort qid = ushort(lane / 4u);
+    const short fm = short((qid & 4u) + ((lane / 2u) % 4u));
+    const short fn = short((qid & 2u) * 2u + (lane % 2u) * 2u);
+    return short2(fn, fm);
+}
+
+inline void giga_router_mma_accum(
+    thread metal::vec<float, 2>& acc,
+    const thread metal::vec<float, 2>& a,
+    const thread metal::vec<float, 2>& b
+) {
+    metal::simdgroup_matrix<float, 8, 8> a_mat;
+    metal::simdgroup_matrix<float, 8, 8> b_mat;
+    metal::simdgroup_matrix<float, 8, 8> c_mat;
+    metal::simdgroup_matrix<float, 8, 8> d_mat;
+    reinterpret_cast<thread metal::vec<float, 2>&>(a_mat.thread_elements()) = a;
+    reinterpret_cast<thread metal::vec<float, 2>&>(b_mat.thread_elements()) = b;
+    reinterpret_cast<thread metal::vec<float, 2>&>(c_mat.thread_elements()) = acc;
+    metal::simdgroup_multiply_accumulate(d_mat, a_mat, b_mat, c_mat);
+    acc = reinterpret_cast<thread metal::vec<float, 2>&>(d_mat.thread_elements());
+}
+
+"#;
+
+pub(super) const ROUTER_LOGITS: &str = r#"const int n_tile = int(threadgroup_position_in_grid.x);
+const int m_tile = int(threadgroup_position_in_grid.y);
+const int tokens = int(x_shape[0]);
+const int inputs = int(x_shape[1]);
+const int outputs = int(weight_shape[0]);
+const int tid = int(thread_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int sg = int(simdgroup_index_in_threadgroup);
+threadgroup float As[64 * 20];
+threadgroup float Bs[64 * 20];
+const int load_row = tid / 2;
+const int load_half = tid % 2;
+const int m0 = m_tile * 64;
+const int n0 = n_tile * 64;
+const short2 coord = giga_router_frag_coord(uint(lane));
+const int fm = int(coord.y);
+const int fn = int(coord.x);
+const int tm = 8 * (sg / 2);
+const int tn = 8 * (sg % 2);
+using frag_t = metal::vec<float, 2>;
+thread frag_t acc[16];
+for (int i = 0; i < 16; ++i) {
+    acc[i] = frag_t(0.0f);
+}
+const int k_tiles = inputs / 16;
+for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
+    const int k0 = k_tile * 16;
+    const int k_load = k0 + load_half * 8;
+    const int x_row = m0 + load_row;
+    if (x_row < tokens) {
+        const device bfloat4* x4 = reinterpret_cast<const device bfloat4*>(
+            x + size_t(x_row) * size_t(inputs) + size_t(k_load));
+        threadgroup float4* a4 = reinterpret_cast<threadgroup float4*>(
+            As + load_row * 20 + load_half * 8);
+        a4[0] = float4(x4[0]);
+        a4[1] = float4(x4[1]);
+    } else {
+        threadgroup float4* a4 = reinterpret_cast<threadgroup float4*>(
+            As + load_row * 20 + load_half * 8);
+        a4[0] = float4(0.0f);
+        a4[1] = float4(0.0f);
+    }
+    const int w_row = n0 + load_row;
+    if (w_row < outputs) {
+        const device bfloat4* w4 = reinterpret_cast<const device bfloat4*>(
+            weight + size_t(w_row) * size_t(inputs) + size_t(k_load));
+        threadgroup float4* b4 = reinterpret_cast<threadgroup float4*>(
+            Bs + load_row * 20 + load_half * 8);
+        b4[0] = float4(w4[0]);
+        b4[1] = float4(w4[1]);
+    } else {
+        threadgroup float4* b4 = reinterpret_cast<threadgroup float4*>(
+            Bs + load_row * 20 + load_half * 8);
+        b4[0] = float4(0.0f);
+        b4[1] = float4(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kh = 0; kh < 2; ++kh) {
+        const int kb = kh * 8;
+        frag_t afrag[4];
+        frag_t bfrag[4];
+        for (int i = 0; i < 4; ++i) {
+            const int row = tm + fm + i * 16;
+            afrag[i] = frag_t(As[row * 20 + kb + fn], As[row * 20 + kb + fn + 1]);
+        }
+        for (int j = 0; j < 4; ++j) {
+            const int nrow = tn + fn + j * 16;
+            bfrag[j] = frag_t(Bs[nrow * 20 + kb + fm], Bs[(nrow + 1) * 20 + kb + fm]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                giga_router_mma_accum(acc[i * 4 + j], afrag[i], bfrag[j]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+for (int i = 0; i < 4; ++i) {
+    const int row_local = tm + fm + i * 16;
+    const int global_row = m0 + row_local;
+    if (global_row >= tokens) continue;
+    for (int j = 0; j < 4; ++j) {
+        const int col_base = n0 + tn + fn + j * 16;
+        for (int e = 0; e < 2; ++e) {
+            const int global_col = col_base + e;
+            if (global_col < outputs) {
+                out[size_t(global_row) * size_t(outputs) + size_t(global_col)] = acc[i * 4 + j][e];
+            }
+        }
+    }
+}
+"#;
+
 pub(super) const OFFSET_PAIR_Q6: &str = include_str!("offset_pair.metal");
 
 pub(super) const ROUTE_WEIGHTS: &str = r#"
@@ -1295,11 +1419,11 @@ if (lane == 0) {
 pub(super) const M1_GATE_UP_WITH_SHARED_AFFINE: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Q8 qmv_fast arithmetic adapted from oMLX v0.8.5 (Apache-2.0).
+// Q6 packed arithmetic follows MLX quantized.h (MIT).
 // Copyright © 2023-2024 Apple Inc.
 constexpr int K = 2560;
 constexpr int N = 768;
 constexpr int GS = 64;
-constexpr int RPS = 2;
 const uint lane = thread_index_in_simdgroup;
 const uint simd = simdgroup_index_in_threadgroup;
 const int block = threadgroup_position_in_grid.y;
@@ -1308,9 +1432,9 @@ const bool shared = slot == 8;
 const int out_row = (block % (N / (2 * RPS))) * (2 * RPS) + simd * RPS;
 const size_t expert = shared ? 0 : ids[slot];
 const device uint8_t* gate_w = (const device uint8_t*)(shared ? shared_w_gate : w_gate) +
-    (expert * N + out_row) * K + lane * 8;
+    (expert * N + out_row) * (K * BITS / 8) + lane * BITS;
 const device uint8_t* up_w = (const device uint8_t*)(shared ? shared_w_up : w_up) +
-    (expert * N + out_row) * K + lane * 8;
+    (expert * N + out_row) * (K * BITS / 8) + lane * BITS;
 const device bfloat* gate_s = (shared ? shared_s_gate : s_gate) +
     (expert * N + out_row) * (K / GS) + lane / 8;
 const device bfloat* gate_b = (shared ? shared_b_gate : b_gate) +
@@ -1325,22 +1449,44 @@ for (int row = 0; row < 2 * RPS; ++row) result[row] = 0.0f;
 for (int k = 0; k < K; k += 256) {
     float xv[8];
     float sum = 0.0f;
-    for (int i = 0; i < 8; ++i) {
-        sum += x[i];
-        xv[i] = x[i];
+    if (BITS == 8) {
+        for (int i = 0; i < 8; ++i) {
+            sum += x[i];
+            xv[i] = x[i];
+        }
+    } else {
+        for (int i = 0; i < 8; i += 4) {
+            sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+            xv[i] = x[i];
+            xv[i + 1] = x[i + 1] / 64.0f;
+            xv[i + 2] = x[i + 2] / 16.0f;
+            xv[i + 3] = x[i + 3] / 4.0f;
+        }
     }
     for (int row = 0; row < 2 * RPS; ++row) {
         const bool is_gate = row < RPS;
         const int r = is_gate ? row : row - RPS;
-        const device uint8_t* weights = (is_gate ? gate_w : up_w) + r * K;
+        const device uint8_t* weights = (is_gate ? gate_w : up_w) + r * (K * BITS / 8);
         const float scale = float((is_gate ? gate_s : up_s)[r * (K / GS)]);
         const float bias = float((is_gate ? gate_b : up_b)[r * (K / GS)]);
         float accum = 0.0f;
-        for (int i = 0; i < 8; ++i) accum += xv[i] * weights[i];
+        if (BITS == 8) {
+            for (int i = 0; i < 8; ++i) accum += xv[i] * weights[i];
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                const device uint8_t* q = weights + 3 * i;
+                accum += (q[0] & 0x3f) * xv[4 * i];
+                accum += (q[0] & 0xc0) * xv[4 * i + 1];
+                accum += (q[1] & 0x0f) * (xv[4 * i + 1] * 256.0f);
+                accum += (q[1] & 0xf0) * xv[4 * i + 2];
+                accum += (q[2] & 0x03) * (xv[4 * i + 2] * 256.0f);
+                accum += (q[2] & 0xfc) * xv[4 * i + 3];
+            }
+        }
         result[row] += scale * accum + sum * bias;
     }
-    gate_w += 256;
-    up_w += 256;
+    gate_w += 256 * BITS / 8;
+    up_w += 256 * BITS / 8;
     gate_s += 4;
     gate_b += 4;
     up_s += 4;
@@ -1537,7 +1683,7 @@ if (simd == 0 && lane == 0) {
 
 pub(super) const M1_Q8_DOWN_SHARED_COMBINE: &str = r#"
 #pragma METAL fp math_mode(safe)
-// Static fused M=1 Q8 routed down, shared down, and exact routed/shared combine.
+// Static fused M=1 affine routed down, shared down, and exact routed/shared combine.
 // Copyright © 2023-2024 Apple Inc.
 constexpr int K = 768;
 constexpr int N = 2560;
@@ -1551,7 +1697,7 @@ const bool shared = slot == 8;
 const size_t expert = shared ? size_t(0) : size_t(ids[slot]);
 const size_t row_index = (shared ? size_t(0) : expert * N) + out_row;
 const device uint8_t* weight = (const device uint8_t*)(shared ? shared_w : w) +
-    row_index * K + int(lane) * 8;
+    row_index * (K * BITS / 8) + int(lane) * BITS;
 const device bfloat* scale_ptr = (shared ? shared_scales : scales) +
     row_index * (K / GS) + int(lane) / 8;
 const device bfloat* bias_ptr = (shared ? shared_biases : biases) +
@@ -1565,17 +1711,39 @@ for (int block = 0; block < 3; ++block) {
     const device bfloat* tx = xrow + block * 256;
     float xv[8];
     float sum = 0.0f;
-    for (int i = 0; i < 8; ++i) {
-        sum += tx[i];
-        xv[i] = tx[i];
+    if (BITS == 8) {
+        for (int i = 0; i < 8; ++i) {
+            sum += tx[i];
+            xv[i] = tx[i];
+        }
+    } else {
+        for (int i = 0; i < 8; i += 4) {
+            sum += tx[i] + tx[i + 1] + tx[i + 2] + tx[i + 3];
+            xv[i] = tx[i];
+            xv[i + 1] = tx[i + 1] / 64.0f;
+            xv[i + 2] = tx[i + 2] / 16.0f;
+            xv[i + 3] = tx[i + 3] / 4.0f;
+        }
     }
     for (int row = 0; row < RPS; ++row) {
-        const device uint8_t* weights = weight + row * K + block * 256;
+        const device uint8_t* weights = weight + row * (K * BITS / 8) + block * (256 * BITS / 8);
         const float scale = float(scale_ptr[row * (K / GS) + block * 4]);
         const float bias = float(bias_ptr[row * (K / GS) + block * 4]);
         float accum = 0.0f;
-        for (int i = 0; i < 8; ++i) {
-            accum += xv[i] * weights[i];
+        if (BITS == 8) {
+            for (int i = 0; i < 8; ++i) {
+                accum += xv[i] * weights[i];
+            }
+        } else {
+            for (int i = 0; i < 2; ++i) {
+                const device uint8_t* q = weights + 3 * i;
+                accum += (q[0] & 0x3f) * xv[4 * i];
+                accum += (q[0] & 0xc0) * xv[4 * i + 1];
+                accum += (q[1] & 0x0f) * (xv[4 * i + 1] * 256.0f);
+                accum += (q[1] & 0xf0) * xv[4 * i + 2];
+                accum += (q[2] & 0x03) * (xv[4 * i + 2] * 256.0f);
+                accum += (q[2] & 0xfc) * xv[4 * i + 3];
+            }
         }
         result[row] += scale * accum + sum * bias;
     }
@@ -2095,13 +2263,21 @@ inline void giga_moe_mpp_q8_word(threadgroup bfloat* dst, uint word, float4 scal
     float4 values = fma(float4(as_type<uchar4>(word)), scale, bias);
     *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) = metal::vec<bfloat, 4>(values);
 }
-template <ushort RowTile, int K, int N>
+inline bfloat giga_moe_mpp_swiglu(float gate_value, float up_value) {
+    bfloat gate = min(bfloat(gate_value), bfloat(10.0f));
+    bfloat up = min(max(bfloat(up_value), bfloat(-10.0f)), bfloat(10.0f));
+    bfloat y = 1 / (1 + metal::exp(metal::abs(gate)));
+    bfloat sigmoid = gate < 0 ? y : 1 - y;
+    return gate * sigmoid * up;
+}
+template <ushort RowTile, int K, int N, bool SWIGLU>
 __attribute__((always_inline)) inline void giga_moe_mpp_q8_run(
     device bfloat* xp,
     device const uint* w,
     device const bfloat* scales,
     device const bfloat* biases,
     device bfloat* out,
+    device const bfloat* gate,
     threadgroup bfloat* stage,
     int group,
     int col_tile,
@@ -2187,7 +2363,12 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q8_run(
         const int r = int(index[1]);
         const int c = int(index[0]);
         if (r >= shift && r < shift + rows) {
-            out[size_t(base_row + r) * N + col_tile * 32 + uint(c)] = bfloat(float(acc[i]));
+            const size_t out_index = size_t(base_row + r) * N + col_tile * 32 + uint(c);
+            if constexpr (SWIGLU) {
+                out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+            } else {
+                out[out_index] = bfloat(float(acc[i]));
+            }
         }
     }
 }
@@ -2209,13 +2390,21 @@ inline void giga_moe_mpp_q4_word(threadgroup bfloat* dst, uint word, float scale
     *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst + 4) =
         metal::vec<bfloat, 4>(pair1);
 }
-template <ushort RowTile, int K, int N>
+inline bfloat giga_moe_mpp_swiglu(float gate_value, float up_value) {
+    bfloat gate = min(bfloat(gate_value), bfloat(10.0f));
+    bfloat up = min(max(bfloat(up_value), bfloat(-10.0f)), bfloat(10.0f));
+    bfloat y = 1 / (1 + metal::exp(metal::abs(gate)));
+    bfloat sigmoid = gate < 0 ? y : 1 - y;
+    return gate * sigmoid * up;
+}
+template <ushort RowTile, int K, int N, bool SWIGLU>
 __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
     device bfloat* xp,
     device const uint* w,
     device const bfloat* scales,
     device const bfloat* biases,
     device bfloat* out,
+    device const bfloat* gate,
     threadgroup bfloat* stage,
     int group,
     int col_tile,
@@ -2293,7 +2482,12 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
         const int r = int(index[1]);
         const int c = int(index[0]);
         if (r >= shift && r < shift + rows) {
-            out[size_t(base_row + r) * N + col_tile * 32 + uint(c)] = bfloat(float(acc[i]));
+            const size_t out_index = size_t(base_row + r) * N + col_tile * 32 + uint(c);
+            if constexpr (SWIGLU) {
+                out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+            } else {
+                out[out_index] = bfloat(float(acc[i]));
+            }
         }
     }
 }
@@ -2449,7 +2643,12 @@ if (row_shared) {
         auto index = acc.get_multidimensional_index(i);
         const int r = int(index[1]);
         const int c = int(index[0]);
-        out[size_t(y_row + r) * N + uint(col_tile) * 32u + uint(c)] = bfloat(float(acc[i]));
+        const size_t out_index = size_t(y_row + r) * N + uint(col_tile) * 32u + uint(c);
+        if constexpr (SWIGLU) {
+            out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+        } else {
+            out[out_index] = bfloat(float(acc[i]));
+        }
     }
 } else {
     if (col_tile < 0 || col_tile >= ColumnTiles) return;
@@ -2461,67 +2660,67 @@ __ADAPTIVE_CALL__
 
 pub(super) const MPP_Q8_SHARED_CALL_COALESCED: &str = r#"
     if (rows <= 8) {
-        giga_moe_mpp_q8_run<8, K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<8, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     } else if (rows <= 16) {
-        giga_moe_mpp_q8_run<16, K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<16, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     } else if (ROWS > 24 && rows <= 24) {
-        giga_moe_mpp_q8_run<24, K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<24, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     } else {
-        giga_moe_mpp_q8_run<ushort(ROWS), K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<ushort(ROWS), K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     }
 "#;
 
 pub(super) const MPP_Q8_SHARED_CALL_STRIDED: &str = r#"
     const int column = col_tile * 32 + int(lane);
     if (rows <= 8) {
-        giga_moe_mpp_q8_run<8, K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<8, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     } else if (rows <= 16) {
-        giga_moe_mpp_q8_run<16, K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<16, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     } else if (ROWS > 24 && rows <= 24) {
-        giga_moe_mpp_q8_run<24, K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<24, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     } else {
-        giga_moe_mpp_q8_run<ushort(ROWS), K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q8_run<ushort(ROWS), K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     }
 "#;
 
 pub(super) const MPP_Q4_SHARED_CALL_COALESCED: &str = r#"
     if (rows <= 8) {
-        giga_moe_mpp_q4_run<8, K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<8, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     } else if (rows <= 16) {
-        giga_moe_mpp_q4_run<16, K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<16, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     } else if (ROWS > 24 && rows <= 24) {
-        giga_moe_mpp_q4_run<24, K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<24, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     } else {
-        giga_moe_mpp_q4_run<ushort(ROWS), K, N>(
-            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<ushort(ROWS), K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, col_tile, y_row, int(rows), lane);
     }
 "#;
 
 pub(super) const MPP_Q4_SHARED_CALL_STRIDED: &str = r#"
     const int column = col_tile * 32 + int(lane);
     if (rows <= 8) {
-        giga_moe_mpp_q4_run<8, K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<8, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     } else if (rows <= 16) {
-        giga_moe_mpp_q4_run<16, K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<16, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     } else if (ROWS > 24 && rows <= 24) {
-        giga_moe_mpp_q4_run<24, K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<24, K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     } else {
-        giga_moe_mpp_q4_run<ushort(ROWS), K, N>(
-            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+        giga_moe_mpp_q4_run<ushort(ROWS), K, N, SWIGLU>(
+            xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
     }
 "#;
 
@@ -2568,13 +2767,13 @@ if (col_tile >= N / 32) return;
 threadgroup bfloat* stage = stages + sg * (2 * Cols * KS);
 device bfloat* xp = const_cast<device bfloat*>(x);
 if (rows <= 8) {
-    giga_moe_mpp_q8_run<8, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<8, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 } else if (rows <= 16) {
-    giga_moe_mpp_q8_run<16, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<16, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 } else if (ROWS > 24 && rows <= 24) {
-    giga_moe_mpp_q8_run<24, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<24, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 } else {
-    giga_moe_mpp_q8_run<ushort(ROWS), K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<ushort(ROWS), K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 }
 "#;
 
@@ -2711,7 +2910,12 @@ if (row_shared) {
         auto index = acc.get_multidimensional_index(i);
         const int r = int(index[1]);
         const int c = int(index[0]);
-        out[size_t(y_row + r) * N + uint(col_tile) * 32u + uint(c)] = bfloat(float(acc[i]));
+        const size_t out_index = size_t(y_row + r) * N + uint(col_tile) * 32u + uint(c);
+        if constexpr (SWIGLU) {
+            out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+        } else {
+            out[out_index] = bfloat(float(acc[i]));
+        }
     }
 } else {
     if (col_tile < 0 || col_tile >= ColumnTiles) return;
@@ -2781,13 +2985,13 @@ if (col_tile >= N / 32) return;
 threadgroup bfloat* stage = stages + sg * (Cols * Stage);
 device bfloat* xp = const_cast<device bfloat*>(x);
 if (rows <= 8) {
-    giga_moe_mpp_q4_run<8, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<8, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 } else if (rows <= 16) {
-    giga_moe_mpp_q4_run<16, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<16, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 } else if (ROWS > 24 && rows <= 24) {
-    giga_moe_mpp_q4_run<24, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<24, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 } else {
-    giga_moe_mpp_q4_run<ushort(ROWS), K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<ushort(ROWS), K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(col_tile), y_row, int(rows), lane);
 }
 "#;
 
@@ -2800,13 +3004,21 @@ inline void giga_moe_mpp_q8_word(threadgroup bfloat* dst, uint word, float4 scal
     float4 values = fma(float4(as_type<uchar4>(word)), scale, bias);
     *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) = metal::vec<bfloat, 4>(values);
 }
-template <ushort RowTile, int K, int N>
+inline bfloat giga_moe_mpp_swiglu(float gate_value, float up_value) {
+    bfloat gate = min(bfloat(gate_value), bfloat(10.0f));
+    bfloat up = min(max(bfloat(up_value), bfloat(-10.0f)), bfloat(10.0f));
+    bfloat y = 1 / (1 + metal::exp(metal::abs(gate)));
+    bfloat sigmoid = gate < 0 ? y : 1 - y;
+    return gate * sigmoid * up;
+}
+template <ushort RowTile, int K, int N, bool SWIGLU>
 __attribute__((always_inline)) inline void giga_moe_mpp_q8_run(
     device bfloat* xp,
     device const uint* w,
     device const bfloat* scales,
     device const bfloat* biases,
     device bfloat* out,
+    device const bfloat* gate,
     threadgroup bfloat* stage,
     int group,
     int column,
@@ -2876,7 +3088,12 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q8_run(
         const int r = int(index[1]);
         const int c = int(index[0]);
         if (r >= shift && r < shift + rows) {
-            out[size_t(base_row + r) * N + col_tile * 32 + uint(c)] = bfloat(float(acc[i]));
+            const size_t out_index = size_t(base_row + r) * N + col_tile * 32 + uint(c);
+            if constexpr (SWIGLU) {
+                out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+            } else {
+                out[out_index] = bfloat(float(acc[i]));
+            }
         }
     }
 }
@@ -2898,13 +3115,21 @@ inline void giga_moe_mpp_q4_word(threadgroup bfloat* dst, uint word, float scale
     *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst + 4) =
         metal::vec<bfloat, 4>(pair1);
 }
-template <ushort RowTile, int K, int N>
+inline bfloat giga_moe_mpp_swiglu(float gate_value, float up_value) {
+    bfloat gate = min(bfloat(gate_value), bfloat(10.0f));
+    bfloat up = min(max(bfloat(up_value), bfloat(-10.0f)), bfloat(10.0f));
+    bfloat y = 1 / (1 + metal::exp(metal::abs(gate)));
+    bfloat sigmoid = gate < 0 ? y : 1 - y;
+    return gate * sigmoid * up;
+}
+template <ushort RowTile, int K, int N, bool SWIGLU>
 __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
     device bfloat* xp,
     device const uint* w,
     device const bfloat* scales,
     device const bfloat* biases,
     device bfloat* out,
+    device const bfloat* gate,
     threadgroup bfloat* stage,
     int group,
     int column,
@@ -2970,7 +3195,12 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
         const int r = int(index[1]);
         const int c = int(index[0]);
         if (r >= shift && r < shift + rows) {
-            out[size_t(base_row + r) * N + col_tile * 32 + uint(c)] = bfloat(float(acc[i]));
+            const size_t out_index = size_t(base_row + r) * N + col_tile * 32 + uint(c);
+            if constexpr (SWIGLU) {
+                out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+            } else {
+                out[out_index] = bfloat(float(acc[i]));
+            }
         }
     }
 }
@@ -3019,13 +3249,13 @@ const uint column = col_tile * 32 + lane;
 threadgroup bfloat* stage = stages + sg * (2 * Cols * KS);
 device bfloat* xp = const_cast<device bfloat*>(x);
 if (rows <= 8) {
-    giga_moe_mpp_q8_run<8, K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<8, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
 } else if (rows <= 16) {
-    giga_moe_mpp_q8_run<16, K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<16, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
 } else if (ROWS > 24 && rows <= 24) {
-    giga_moe_mpp_q8_run<24, K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<24, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
 } else {
-    giga_moe_mpp_q8_run<ushort(ROWS), K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q8_run<ushort(ROWS), K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
 }
 "#;
 
@@ -3070,12 +3300,354 @@ const uint column = col_tile * 32 + lane;
 threadgroup bfloat* stage = stages + sg * (Cols * Stage);
 device bfloat* xp = const_cast<device bfloat*>(x);
 if (rows <= 8) {
-    giga_moe_mpp_q4_run<8, K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<8, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
 } else if (rows <= 16) {
-    giga_moe_mpp_q4_run<16, K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<16, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
 } else if (ROWS > 24 && rows <= 24) {
-    giga_moe_mpp_q4_run<24, K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<24, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
 } else {
-    giga_moe_mpp_q4_run<ushort(ROWS), K, N>(xp, w, scales, biases, out, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+    giga_moe_mpp_q4_run<ushort(ROWS), K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+}
+"#;
+
+pub(super) const MPP_Q6_STRIDED_HEADER: &str = r#"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+inline void giga_moe_mpp_q6_quad(
+    threadgroup bfloat* dst,
+    device const uint8_t* q,
+    float scale,
+    float bias
+) {
+    float4 values = float4(
+        fma(float(q[0] & 0x3f), scale, bias),
+        fma(float(((q[0] >> 6) & 0x03) | ((q[1] & 0x0f) << 2)), scale, bias),
+        fma(float(((q[1] >> 4) & 0x0f) | ((q[2] & 0x03) << 4)), scale, bias),
+        fma(float((q[2] >> 2) & 0x3f), scale, bias)
+    );
+    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) =
+        metal::vec<bfloat, 4>(values);
+}
+inline bfloat giga_moe_mpp_swiglu(float gate_value, float up_value) {
+    bfloat gate = min(bfloat(gate_value), bfloat(10.0f));
+    bfloat up = min(max(bfloat(up_value), bfloat(-10.0f)), bfloat(10.0f));
+    bfloat y = 1 / (1 + metal::exp(metal::abs(gate)));
+    bfloat sigmoid = gate < 0 ? y : 1 - y;
+    return gate * sigmoid * up;
+}
+template <ushort RowTile, int K, int N, bool SWIGLU>
+__attribute__((always_inline)) inline void giga_moe_mpp_q6_run(
+    device bfloat* xp,
+    device const uint* w,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device bfloat* out,
+    device const bfloat* gate,
+    threadgroup bfloat* stage,
+    int group,
+    int column,
+    int col_tile,
+    int y_row,
+    int rows,
+    uint lane) {
+    constexpr ushort Cols = 32;
+    constexpr ushort KS = 64;
+    constexpr ushort Stage = KS + 4;
+    int base_row = y_row + rows - int(RowTile);
+    if (base_row < 0) base_row = 0;
+    auto a = tensor(xp + size_t(base_row) * K,
+        dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    auto a0 = a.template slice<KS, RowTile>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    constexpr int groups = K / 64;
+    device const uint8_t* w_row = reinterpret_cast<device const uint8_t*>(w) +
+        (size_t(group) * N + column) * size_t(K * 6 / 8);
+    device const bfloat* scale_row = scales + (size_t(group) * N + column) * groups;
+    device const bfloat* bias_row = biases + (size_t(group) * N + column) * groups;
+#pragma unroll 1
+    for (int step = 0; step < groups; ++step) {
+        threadgroup bfloat* dst = stage + lane * Stage;
+        device const uint8_t* packed = w_row + step * 48;
+        const float scale = float(scale_row[step]);
+        const float bias = float(bias_row[step]);
+#pragma unroll
+        for (int quad = 0; quad < 16; ++quad) {
+            giga_moe_mpp_q6_quad(dst + quad * 4, packed + quad * 3, scale, bias);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto as = a.template slice<KS, RowTile>(step * KS, 0);
+        op.run(as, b0, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int shift = y_row - base_row;
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        if (r >= shift && r < shift + rows) {
+            const size_t out_index = size_t(base_row + r) * N + col_tile * 32 + uint(c);
+            if constexpr (SWIGLU) {
+                out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+            } else {
+                out[out_index] = bfloat(float(acc[i]));
+            }
+        }
+    }
+}
+"#;
+
+pub(super) const MPP_Q6_STRIDED_OFFSET: &str = r#"
+constexpr ushort Cols = 32;
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+threadgroup bfloat stages[SGS * Cols * Stage];
+const uint lane = thread_index_in_simdgroup;
+const uint tile = threadgroup_position_in_grid.y;
+int y_row = 0;
+int group = 0;
+short rows = 0;
+int tiles_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + int(lane);
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int n = (end - start + ROWS - 1) / ROWS;
+    int tiles_through = tiles_before + simd_prefix_inclusive_sum(n);
+    ushort owner = ushort(simd_sum(int(tiles_through <= int(tile))));
+    if (owner < 32) {
+        group = e + int(owner);
+        y_row = simd_shuffle(start, int(owner)) +
+            (int(tile) - simd_shuffle(tiles_through - n, int(owner))) * ROWS;
+        rows = short(min(ROWS, simd_shuffle(end, int(owner)) - y_row));
+        break;
+    }
+    tiles_before = simd_shuffle(tiles_through, 31);
+}
+if (rows == 0) return;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint col_tile = threadgroup_position_in_grid.x * SGS + sg;
+if (col_tile >= N / 32) return;
+const uint column = col_tile * 32 + lane;
+threadgroup bfloat* stage = stages + sg * (Cols * Stage);
+device bfloat* xp = const_cast<device bfloat*>(x);
+if (rows <= 8) {
+    giga_moe_mpp_q6_run<8, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+} else if (rows <= 16) {
+    giga_moe_mpp_q6_run<16, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+} else if (ROWS > 24 && rows <= 24) {
+    giga_moe_mpp_q6_run<24, K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+} else {
+    giga_moe_mpp_q6_run<ushort(ROWS), K, N, false>(xp, w, scales, biases, out, nullptr, stage, group, int(column), int(col_tile), y_row, int(rows), lane);
+}
+"#;
+
+pub(super) const MPP_Q6_OFFSET_SHARED: &str = r#"
+constexpr ushort Cols = 32;
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+constexpr ushort RowTile = ushort(ROWS);
+constexpr int ColumnTiles = N / 32;
+constexpr int ColumnGroups = (ColumnTiles + SGS - 1) / SGS;
+threadgroup bfloat stages[SGS * Cols * Stage];
+const uint tid = thread_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const int task = int(threadgroup_position_in_grid.x);
+int group = -1;
+int y_row = 0;
+short rows = 0;
+int col_tile = -1;
+bool row_shared = false;
+int tasks_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + int(lane);
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int count = end - start;
+    int nfull = count / int(RowTile);
+    int rem = count - nfull * int(RowTile);
+    int row_groups = nfull / SGS;
+    int rem_tiles = nfull - row_groups * SGS + (rem > 0 ? 1 : 0);
+    int total = row_groups * ColumnTiles + rem_tiles * ColumnGroups;
+    int through = tasks_before + simd_prefix_inclusive_sum(total);
+    ushort owner = ushort(simd_sum(int(through <= task)));
+    if (owner < 32) {
+        group = e + int(owner);
+        int local = task - simd_shuffle(through - total, int(owner));
+        int ostart = simd_shuffle(start, int(owner));
+        int oend = simd_shuffle(end, int(owner));
+        int ocount = oend - ostart;
+        int onfull = ocount / int(RowTile);
+        int orem = ocount - onfull * int(RowTile);
+        int orow_groups = onfull / SGS;
+        int orow_tasks = orow_groups * ColumnTiles;
+        int orem_tiles = onfull - orow_groups * SGS + (orem > 0 ? 1 : 0);
+        if (local < orow_tasks) {
+            row_shared = true;
+            int rg = local / ColumnTiles;
+            col_tile = local - rg * ColumnTiles;
+            y_row = ostart + (rg * SGS + int(sg)) * int(RowTile);
+            rows = short(RowTile);
+        } else if (local < orow_tasks + orem_tiles * ColumnGroups) {
+            int t = local - orow_tasks;
+            int remtile = t / ColumnGroups;
+            int col_group = t - remtile * ColumnGroups;
+            col_tile = col_group * SGS + int(sg);
+            int tile_idx = orow_groups * SGS + remtile;
+            y_row = ostart + tile_idx * int(RowTile);
+            rows = short(min(int(RowTile), oend - y_row));
+        }
+        break;
+    }
+    tasks_before = simd_shuffle(through, 31);
+}
+if (rows == 0) return;
+if (row_shared) {
+    const uint local_col = tid / uint(SGS);
+    const uint seg = tid % uint(SGS);
+    const uint col = uint(col_tile) * 32u + local_col;
+    threadgroup bfloat* stage0 = stages;
+    threadgroup bfloat* stage1 = stages + Cols * Stage;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+        stage0, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(
+        stage1, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    auto b1 = bt1.slice<KS, Cols>(0, 0);
+    device bfloat* xp = const_cast<device bfloat*>(x);
+    auto a = tensor(xp + size_t(y_row) * K,
+        dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = a.template slice<KS, RowTile>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    const int groups = K / 64;
+    device const bfloat* scale_row = scales + (size_t(group) * N + col) * groups;
+    device const bfloat* bias_row = biases + (size_t(group) * N + col) * groups;
+    constexpr uint SegValues = KS / uint(SGS);
+    device const uint8_t* w_row = reinterpret_cast<device const uint8_t*>(w) +
+        (size_t(group) * N + col) * size_t(K * 6 / 8) + seg * (SegValues * 6 / 8);
+#pragma unroll 1
+    for (int step = 0; step < groups; ++step) {
+        threadgroup bfloat* dst = ((step & 1) ? stage1 : stage0) +
+            local_col * Stage + seg * SegValues;
+        device const uint8_t* packed = w_row + step * 48;
+        const float scale = float(scale_row[step]);
+        const float bias = float(bias_row[step]);
+#pragma unroll
+        for (uint quad = 0; quad < SegValues / 4; ++quad) {
+            giga_moe_mpp_q6_quad(dst + quad * 4, packed + quad * 3, scale, bias);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto as = a.template slice<KS, RowTile>(step * KS, 0);
+        if (step & 1) op.run(as, b1, acc);
+        else op.run(as, b0, acc);
+    }
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        const size_t out_index = size_t(y_row + r) * N + uint(col_tile) * 32u + uint(c);
+        if constexpr (SWIGLU) {
+            out[out_index] = giga_moe_mpp_swiglu(float(gate[out_index]), float(acc[i]));
+        } else {
+            out[out_index] = bfloat(float(acc[i]));
+        }
+    }
+} else {
+    if (col_tile < 0 || col_tile >= ColumnTiles) return;
+    threadgroup bfloat* stage = stages + sg * (Cols * Stage);
+    device bfloat* xp = const_cast<device bfloat*>(x);
+    const int column = col_tile * 32 + int(lane);
+    if (rows <= 8) {
+        giga_moe_mpp_q6_run<8, K, N, SWIGLU>(xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else if (rows <= 16) {
+        giga_moe_mpp_q6_run<16, K, N, SWIGLU>(xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else if (ROWS > 24 && rows <= 24) {
+        giga_moe_mpp_q6_run<24, K, N, SWIGLU>(xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else {
+        giga_moe_mpp_q6_run<ushort(ROWS), K, N, SWIGLU>(xp, w, scales, biases, out, gate, stage, group, column, col_tile, y_row, int(rows), lane);
+    }
+}
+"#;
+
+pub(super) const Q6_DOWN_K768: &str = r#"
+#pragma METAL fp math_mode(safe)
+// Static fixed-shape Q6 affine down QMV replicating MLX qmv_fast arithmetic.
+// Copyright © 2023-2024 Apple Inc.
+constexpr int K = 768;
+constexpr int N = 2560;
+constexpr int GS = 64;
+const uint lane = thread_index_in_simdgroup;
+const uint simd = simdgroup_index_in_threadgroup;
+const int tile = int(threadgroup_position_in_grid.x);
+const int slot = int(threadgroup_position_in_grid.y);
+const int out_row = tile * (RPS * NSG) + int(simd) * RPS;
+const size_t expert = ids[slot];
+const device uint8_t* weight = (const device uint8_t*)w +
+    (expert * N + out_row) * (K * 6 / 8) + int(lane) * 6;
+const device bfloat* scale_ptr = scales +
+    (expert * N + out_row) * (K / GS) + int(lane) / 8;
+const device bfloat* bias_ptr = biases +
+    (expert * N + out_row) * (K / GS) + int(lane) / 8;
+const device bfloat* xrow = x + size_t(slot) * K + int(lane) * 8;
+float result[RPS];
+for (int row = 0; row < RPS; ++row) result[row] = 0.0f;
+for (int block = 0; block < 3; ++block) {
+    const device bfloat* tx = xrow + block * 256;
+    float xv[8];
+    float sum = 0.0f;
+    for (int i = 0; i < 8; i += 4) {
+        sum += tx[i] + tx[i + 1] + tx[i + 2] + tx[i + 3];
+        xv[i] = tx[i];
+        xv[i + 1] = tx[i + 1] / 64.0f;
+        xv[i + 2] = tx[i + 2] / 16.0f;
+        xv[i + 3] = tx[i + 3] / 4.0f;
+    }
+    for (int row = 0; row < RPS; ++row) {
+        const device uint8_t* weights = weight + row * (K * 6 / 8) + block * 192;
+        const float scale = float(scale_ptr[row * (K / GS) + block * 4]);
+        const float bias = float(bias_ptr[row * (K / GS) + block * 4]);
+        float accum = 0.0f;
+        for (int i = 0; i < 2; ++i) {
+            const device uint8_t* q = weights + 3 * i;
+            accum += (q[0] & 0x3f) * xv[4 * i];
+            accum += (q[0] & 0xc0) * xv[4 * i + 1];
+            accum += (q[1] & 0x0f) * (xv[4 * i + 1] * 256.0f);
+            accum += (q[1] & 0xf0) * xv[4 * i + 2];
+            accum += (q[2] & 0x03) * (xv[4 * i + 2] * 256.0f);
+            accum += (q[2] & 0xfc) * xv[4 * i + 3];
+        }
+        result[row] += scale * accum + sum * bias;
+    }
+}
+for (int row = 0; row < RPS; ++row) result[row] = simd_sum(result[row]);
+if (lane == 0) {
+    for (int row = 0; row < RPS; ++row) {
+        out[slot * N + out_row + row] = bfloat(result[row]);
+    }
 }
 "#;

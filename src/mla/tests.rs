@@ -965,6 +965,16 @@ fn dense_metal_attention_policy_defaults_on_with_stock_fallback() {
 }
 
 #[test]
+fn dense_softmax_policy_defaults_on_with_explicit_fallbacks() {
+    crate::test_support::assert_default_on_metal_policy(kernels::dense_softmax_policy);
+    assert!(!kernels::dense_softmax_policy(Some("none")));
+    assert!(!kernels::dense_softmax_policy(Some("mlx")));
+    for value in ["", "on", "1", "true", "metal", "force"] {
+        assert!(kernels::dense_softmax_policy(Some(value)), "value={value}");
+    }
+}
+
+#[test]
 fn dense_metal_attention_eligibility_matches_chunk_layout() {
     let query = ops::zeros_dtype(&[512, 32, 192], Dtype::Bfloat16).unwrap();
     let keys = ops::zeros_dtype(&[512, 32, 192], Dtype::Bfloat16).unwrap();

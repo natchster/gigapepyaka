@@ -163,6 +163,14 @@ pub(crate) fn prewarm_dense_attention() {
         if let Ok(out) = dense_pv(&probabilities, &values, 0) {
             let _ = mlx_rs::transforms::eval([&out]);
         }
+        for history in [512, 1024, 1536, 2048] {
+            let Ok(scores) = Array::zeros::<f32>(&[32, 1, history]) else {
+                return;
+            };
+            if let Ok(probabilities) = dense_softmax(&scores, 0) {
+                let _ = mlx_rs::transforms::eval([&probabilities]);
+            }
+        }
     });
 }
 
@@ -262,7 +270,72 @@ pub(super) fn dense_attention_eligible(keys: &Array, values: &Array, queries: &A
     dense_qk_eligible(keys, values, queries) && keys.shape()[0] <= 2048 && queries.shape()[0] >= 512
 }
 
+pub(super) fn dense_softmax_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+fn dense_softmax_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| dense_softmax_policy(std::env::var("GIGA_MLA_SOFTMAX").ok().as_deref()))
+}
+
 pub(super) fn dense_softmax(scores: &Array, position: i32) -> Result<Array> {
+    let shape = scores.shape();
+    if dense_softmax_enabled() && shape.len() == 3 && shape[2] > 0 && shape[2] <= 2048 {
+        return dense_softmax_multi(scores, position);
+    }
+    dense_softmax_legacy(scores, position)
+}
+
+fn dense_softmax_multi(scores: &Array, position: i32) -> Result<Array> {
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    let tokens = scores.shape()[1];
+    let history = scores.shape()[2];
+    let groups = (history + 127) / 128;
+    let warps = groups.clamp(1, 4);
+    let slots = (groups + warps - 1) / warps;
+    let threads = warps * 32;
+    let position_array = array!(position);
+    KERNEL.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.is_none() {
+            *cached = Some(dense_kernel(
+                "giga_mla_dense_softmax_multi",
+                &["scores", "position"],
+                metal::DENSE_SOFTMAX_MULTI,
+            )?);
+        }
+        let mut outputs = unsafe {
+            // SAFETY: one threadgroup of WARPS*32 threads owns one
+            // [head,row] softmax row of the [32,tokens,history] FP32 input and
+            // writes that same row to the output; masked entries are never read.
+            cached.as_ref().unwrap().apply(
+                &[scores, &position_array],
+                &[MetalKernelOutput {
+                    shape: vec![32, tokens, history],
+                    dtype: Dtype::Float32,
+                }],
+                (32 * tokens * threads, 1, 1),
+                (threads, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("WARPS".into(), TemplateArg::Int(warps)),
+                        ("SLOTS".into(), TemplateArg::Int(slots)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        Ok(outputs.remove(0))
+    })
+}
+
+fn dense_softmax_legacy(scores: &Array, position: i32) -> Result<Array> {
     thread_local! {
         static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
     }

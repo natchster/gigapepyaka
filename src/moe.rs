@@ -183,6 +183,14 @@ impl GroupedLinear {
         {
             return self.gather_q4_down_k768(x, ids);
         }
+        if self.bits == 6
+            && !sorted
+            && lhs_indices.is_none()
+            && q6_down_metal_enabled()
+            && q6_down_metal_eligible(self, x, ids)
+        {
+            return self.gather_q6_down_k768(x, ids);
+        }
         if self.bits != 8 {
             return self.gather_mlx(x, ids, lhs_indices, sorted);
         }
@@ -276,6 +284,28 @@ impl GroupedLinear {
                 )
             },
             |kernel| self.gather_static_m1_down(kernel, 4, 4, 2, x, ids),
+        )
+    }
+
+    fn gather_q6_down_k768(&self, x: &Array, ids: &Array) -> Result<Array> {
+        thread_local! {
+            static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+        }
+        with_cached_metal_kernel(
+            &KERNEL,
+            || {
+                MetalKernel::new(
+                    "giga_moe_q6_down_k768",
+                    &["x", "w", "scales", "biases", "ids"],
+                    &["out"],
+                    metal::Q6_DOWN_K768,
+                    MetalKernelOptions {
+                        ensure_row_contiguous: true,
+                        ..Default::default()
+                    },
+                )
+            },
+            |kernel| self.gather_static_m1_down(kernel, 6, 2, 2, x, ids),
         )
     }
 
@@ -414,9 +444,10 @@ impl GroupedLinear {
         ids: &Array,
         route_weights: &Array,
     ) -> Result<Array> {
-        assert_eq!(self.bits, 8);
+        assert!(matches!(self.bits, 6 | 8));
         let experts = self.weight.shape()[0];
-        assert_eq!(self.weight.shape(), [experts, 2560, 192]);
+        let packed = 768 * i32::from(self.bits) / 32;
+        assert_eq!(self.weight.shape(), [experts, 2560, packed]);
         assert_eq!(self.scales.shape(), [experts, 2560, 12]);
         assert_eq!(self.biases.shape(), [experts, 2560, 12]);
         assert_eq!(self.weight.dtype(), Dtype::Uint32);
@@ -426,14 +457,15 @@ impl GroupedLinear {
             weight: shared_w,
             scales: shared_s,
             biases: shared_b,
-            bits: 8,
+            bits: shared_bits,
         } = shared
         else {
             return Err(Exception::custom(
-                "shared down fusion requires affine Q8 shared weights",
+                "shared down fusion requires affine shared weights",
             ));
         };
-        assert_eq!(shared_w.shape(), [2560, 192]);
+        assert_eq!(*shared_bits, self.bits);
+        assert_eq!(shared_w.shape(), [2560, packed]);
         assert_eq!(shared_s.shape(), [2560, 12]);
         assert_eq!(shared_b.shape(), [2560, 12]);
         assert_eq!(shared_w.dtype(), Dtype::Uint32);
@@ -501,7 +533,10 @@ impl GroupedLinear {
                         ((2560 / RPS) * 288, 1, 1),
                         (288, 1, 1),
                         fast::MetalKernelApplyOptions {
-                            template_args: vec![("RPS".into(), TemplateArg::Int(RPS))],
+                            template_args: vec![
+                                ("BITS".into(), TemplateArg::Int(i32::from(self.bits))),
+                                ("RPS".into(), TemplateArg::Int(RPS)),
+                            ],
                             ..Default::default()
                         },
                     )?
@@ -619,6 +654,36 @@ impl GroupedLinear {
         self.gather_mpp_offset(x, ids, tile_rows, sgs, shared_offsets, coalesced)
     }
 
+    fn gather_mpp_offset_with_tile_rows_swiglu(
+        &self,
+        x: &Array,
+        ids: &Array,
+        gate: &Array,
+        tile_rows: i32,
+        shared_offsets: Option<&Array>,
+        warm_prefill: bool,
+    ) -> Result<Array> {
+        let tokens = ids.shape()[0] / EXPERTS_PER_TOKEN as i32;
+        let coalesced = mpp_coalesced_loader(self.bits, tokens, warm_prefill);
+        let sgs = mpp_sgs(tokens);
+        if mpp_shared_stage_enabled()
+            && mpp_shared_stage_eligible(self.bits, tokens, tile_rows, sgs)
+        {
+            return self.gather_mpp_offset_shared_swiglu(
+                x,
+                ids,
+                gate,
+                tile_rows,
+                sgs,
+                shared_offsets,
+                coalesced,
+            );
+        }
+        Err(Exception::custom(
+            "fused MPP SwiGLU requires shared-stage MPP eligibility",
+        ))
+    }
+
     fn gather_mpp_offset(
         &self,
         x: &Array,
@@ -634,7 +699,7 @@ impl GroupedLinear {
         let experts = self.weight.shape()[0];
         let outputs = self.weight.shape()[1];
         let inputs = x.shape().last().copied().unwrap_or(0);
-        if !matches!(self.bits, 4 | 8)
+        if !matches!(self.bits, 4 | 6 | 8)
             || x.ndim() != 3
             || x.shape()[0] != rows
             || x.shape()[1] != 1
@@ -651,7 +716,7 @@ impl GroupedLinear {
             || outputs % 32 != 0
         {
             return Err(Exception::custom(
-                "expert-offset MPP down requires sorted BF16 rows and aligned affine Q4/Q8 shapes",
+                "expert-offset MPP down requires sorted BF16 rows and aligned affine Q4/Q6/Q8 shapes",
             ));
         }
         let offsets = match shared_offsets {
@@ -676,6 +741,11 @@ impl GroupedLinear {
                         "giga_moe_mpp_q4_strided",
                         metal::MPP_Q4_STRIDED_HEADER,
                         metal::MPP_Q4_STRIDED_OFFSET,
+                    ),
+                    (6, false) => (
+                        "giga_moe_mpp_q6_strided",
+                        metal::MPP_Q6_STRIDED_HEADER,
+                        metal::MPP_Q6_STRIDED_OFFSET,
                     ),
                     (_, true) => (
                         "giga_moe_mpp_q8_coalesced",
@@ -744,11 +814,47 @@ impl GroupedLinear {
         shared_offsets: Option<&Array>,
         coalesced: bool,
     ) -> Result<Array> {
+        self.gather_mpp_offset_shared_impl(x, ids, tile_rows, sgs, shared_offsets, coalesced, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_mpp_offset_shared_swiglu(
+        &self,
+        x: &Array,
+        ids: &Array,
+        gate: &Array,
+        tile_rows: i32,
+        sgs: i32,
+        shared_offsets: Option<&Array>,
+        coalesced: bool,
+    ) -> Result<Array> {
+        self.gather_mpp_offset_shared_impl(
+            x,
+            ids,
+            tile_rows,
+            sgs,
+            shared_offsets,
+            coalesced,
+            Some(gate),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_mpp_offset_shared_impl(
+        &self,
+        x: &Array,
+        ids: &Array,
+        tile_rows: i32,
+        sgs: i32,
+        shared_offsets: Option<&Array>,
+        coalesced: bool,
+        gate: Option<&Array>,
+    ) -> Result<Array> {
         let rows = ids.shape()[0];
         let experts = self.weight.shape()[0];
         let outputs = self.weight.shape()[1];
         let inputs = x.shape().last().copied().unwrap_or(0);
-        if !matches!(self.bits, 4 | 8)
+        if !matches!(self.bits, 4 | 6 | 8)
             || !matches!(tile_rows, 8 | 16 | 24 | 32)
             || !matches!(sgs, 2 | 4)
             || x.ndim() != 3
@@ -769,36 +875,57 @@ impl GroupedLinear {
                 "expert-offset shared MPP requires aligned shapes",
             ));
         }
+        if let Some(gate) = gate
+            && (gate.ndim() != 3
+                || gate.shape() != [rows, 1, outputs]
+                || gate.dtype() != Dtype::Bfloat16)
+        {
+            return Err(Exception::custom(
+                "fused MPP SwiGLU gate must be BF16 [rows, 1, outputs]",
+            ));
+        }
+        let swiglu = gate.is_some();
         let offsets = match shared_offsets {
             Some(offsets) => offsets.clone(),
             None => expert_offsets(ids, experts)?,
         };
         thread_local! {
-            static KERNELS: RefCell<Vec<(u8, bool, MetalKernel)>> = const { RefCell::new(Vec::new()) };
+            static KERNELS: RefCell<Vec<(u8, bool, bool, MetalKernel)>> =
+                const { RefCell::new(Vec::new()) };
         }
         KERNELS.with(|cached| {
             let mut cached = cached.borrow_mut();
-            if !cached
-                .iter()
-                .any(|(bits, loader, _)| *bits == self.bits && *loader == coalesced)
-            {
+            if !cached.iter().any(|(bits, loader, fused, _)| {
+                *bits == self.bits && *loader == coalesced && *fused == swiglu
+            }) {
                 cached.push((
                     self.bits,
                     coalesced,
-                    shared_mpp_kernel(self.bits, coalesced)?,
+                    swiglu,
+                    shared_mpp_kernel(self.bits, coalesced, swiglu)?,
                 ));
             }
             let kernel = &cached
                 .iter()
-                .find(|(bits, loader, _)| *bits == self.bits && *loader == coalesced)
+                .find(|(bits, loader, fused, _)| {
+                    *bits == self.bits && *loader == coalesced && *fused == swiglu
+                })
                 .ok_or_else(|| Exception::custom("missing shared MPP kernel"))?
-                .2;
+                .3;
             let tiles = std::cmp::min(rows, (rows + tile_rows - 1) / tile_rows + experts - 1);
             let column_groups = ((outputs / 32) + sgs - 1) / sgs;
             let tasks = tiles * column_groups;
+            let gate_input = gate.unwrap_or(x);
             let mut outputs_array = unsafe {
                 kernel.apply(
-                    &[x, &self.weight, &self.scales, &self.biases, &offsets],
+                    &[
+                        x,
+                        gate_input,
+                        &self.weight,
+                        &self.scales,
+                        &self.biases,
+                        &offsets,
+                    ],
                     &[MetalKernelOutput {
                         shape: vec![rows, 1, outputs],
                         dtype: Dtype::Bfloat16,
@@ -813,6 +940,7 @@ impl GroupedLinear {
                             ("N".into(), TemplateArg::Int(outputs)),
                             ("M".into(), TemplateArg::Int(rows)),
                             ("E".into(), TemplateArg::Int(experts)),
+                            ("SWIGLU".into(), TemplateArg::Bool(swiglu)),
                         ],
                         ..Default::default()
                     },
@@ -1192,8 +1320,8 @@ impl GroupedLinear {
         shared_gate: &Linear,
         shared_up: &Linear,
     ) -> Result<(Array, Array)> {
-        assert_eq!(gate.bits, 8);
-        assert_eq!(up.bits, 8);
+        assert!(matches!(gate.bits, 6 | 8));
+        assert_eq!(up.bits, gate.bits);
         assert_eq!(x.shape(), [2560]);
         assert_eq!(ids.shape(), [8]);
         let (
@@ -1216,12 +1344,14 @@ impl GroupedLinear {
             ));
         };
         for projection in [shared_gate, shared_up] {
-            assert_eq!(projection.bits(), 8);
+            assert_eq!(projection.bits(), gate.bits);
         }
-        assert_eq!(shared_w_gate.shape(), [768, 640]);
-        assert_eq!(shared_w_up.shape(), [768, 640]);
+        let packed = 2560 * i32::from(gate.bits) / 32;
+        assert_eq!(shared_w_gate.shape(), [768, packed]);
+        assert_eq!(shared_w_up.shape(), [768, packed]);
         assert_eq!(shared_s_gate.shape(), [768, 40]);
         assert_eq!(shared_s_up.shape(), [768, 40]);
+        let rps = m1_gate_up_rps(gate.bits);
         thread_local! {
             static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
         }
@@ -1284,9 +1414,15 @@ impl GroupedLinear {
                                 dtype: Dtype::Bfloat16,
                             },
                         ],
-                        (32, 3456, 1),
+                        (32, 9 * 768 / rps, 1),
                         (32, 2, 1),
-                        Default::default(),
+                        fast::MetalKernelApplyOptions {
+                            template_args: vec![
+                                ("BITS".into(), TemplateArg::Int(i32::from(gate.bits))),
+                                ("RPS".into(), TemplateArg::Int(rps)),
+                            ],
+                            ..Default::default()
+                        },
                     )?
                 };
                 let shared = outputs.remove(1);
@@ -1597,7 +1733,9 @@ fn gather_rhs_enabled(tokens: i32) -> bool {
 fn prefer_stock_rhs(bits: u8, tokens: i32) -> bool {
     matches!(tokens, 512 | 1024 | 2048)
         || (tokens == 128
-            && ((bits == 8 && mpp_q8_enabled(tokens)) || (bits == 4 && mpp_q4_enabled(tokens))))
+            && ((bits == 8 && mpp_q8_enabled(tokens))
+                || (bits == 6 && mpp_q6_enabled(tokens))
+                || (bits == 4 && mpp_q4_enabled(tokens))))
 }
 
 fn large_tiled_eligible(rows: i32, experts: i32) -> bool {
@@ -1668,6 +1806,14 @@ fn mpp_q4_enabled(tokens: i32) -> bool {
     )
 }
 
+fn mpp_q6_enabled(tokens: i32) -> bool {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    mpp_policy(
+        *FORCED.get_or_init(|| forced_env_flag("GIGA_MOE_Q6_MPP")),
+        tokens,
+    )
+}
+
 fn mpp_q8_enabled(tokens: i32) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     mpp_policy(
@@ -1686,8 +1832,20 @@ fn mpp_shared_stage_policy(value: Option<&str>) -> bool {
     )
 }
 
+fn mpp_swiglu_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+fn mpp_swiglu_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| mpp_swiglu_policy(std::env::var("GIGA_MOE_MPP_SWIGLU").ok().as_deref()))
+}
+
 fn mpp_shared_stage_eligible(bits: u8, tokens: i32, tile_rows: i32, sgs: i32) -> bool {
-    matches!(bits, 4 | 8) && tile_rows == 32 && tokens >= 512 && matches!(sgs, 2 | 4)
+    matches!(bits, 4 | 6 | 8) && tile_rows == 32 && tokens >= 512 && matches!(sgs, 2 | 4)
 }
 
 fn mpp_shared_stage_enabled() -> bool {
@@ -1697,8 +1855,8 @@ fn mpp_shared_stage_enabled() -> bool {
     })
 }
 
-fn shared_mpp_kernel(bits: u8, coalesced: bool) -> Result<MetalKernel> {
-    let (name, header, source, call) = match (bits, coalesced) {
+fn shared_mpp_kernel(bits: u8, coalesced: bool, swiglu: bool) -> Result<MetalKernel> {
+    let (base_name, header, source, call) = match (bits, coalesced) {
         (4, true) => (
             "giga_moe_mpp_q4_shared_coalesced_offset",
             metal::MPP_Q4_COALESCED_HEADER,
@@ -1710,6 +1868,12 @@ fn shared_mpp_kernel(bits: u8, coalesced: bool) -> Result<MetalKernel> {
             metal::MPP_Q4_STRIDED_HEADER,
             metal::MPP_Q4_COALESCED_OFFSET_SHARED,
             metal::MPP_Q4_SHARED_CALL_STRIDED,
+        ),
+        (6, false) => (
+            "giga_moe_mpp_q6_shared_strided_offset",
+            metal::MPP_Q6_STRIDED_HEADER,
+            metal::MPP_Q6_OFFSET_SHARED,
+            "",
         ),
         (_, true) => (
             "giga_moe_mpp_q8_shared_coalesced_offset",
@@ -1724,14 +1888,24 @@ fn shared_mpp_kernel(bits: u8, coalesced: bool) -> Result<MetalKernel> {
             metal::MPP_Q8_SHARED_CALL_STRIDED,
         ),
     };
+    let name = if swiglu {
+        format!("{base_name}_swiglu")
+    } else {
+        base_name.to_string()
+    };
+    let header = if swiglu {
+        format!("#pragma METAL fp math_mode(safe)\n{header}")
+    } else {
+        header.to_string()
+    };
     let source = source.replace("__ADAPTIVE_CALL__", call);
     MetalKernel::new(
-        name,
-        &["x", "w", "scales", "biases", "offsets"],
+        &name,
+        &["x", "gate", "w", "scales", "biases", "offsets"],
         &["out"],
         &source,
         MetalKernelOptions {
-            header: header.to_string(),
+            header,
             ensure_row_contiguous: true,
             ..Default::default()
         },
@@ -1740,7 +1914,7 @@ fn shared_mpp_kernel(bits: u8, coalesced: bool) -> Result<MetalKernel> {
 
 /// Compiles the cold-prefill hybrid MoE templates before the first prompt.
 pub(crate) fn prewarm_shared_stage(bits: u8) {
-    if !matches!(bits, 4 | 8) || !mpp_shared_stage_enabled() || mpp_tile_rows() != 32 {
+    if !matches!(bits, 4 | 6 | 8) || !mpp_shared_stage_enabled() || mpp_tile_rows() != 32 {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1757,6 +1931,8 @@ fn prewarm_shared_stage_inner(bits: u8) -> Result<()> {
     for tokens in [512, 1024, 2048] {
         if !(if bits == 4 {
             mpp_q4_enabled(tokens)
+        } else if bits == 6 {
+            mpp_q6_enabled(tokens)
         } else {
             mpp_q8_enabled(tokens)
         }) {
@@ -1768,39 +1944,51 @@ fn prewarm_shared_stage_inner(bits: u8) -> Result<()> {
         }
         let rows = tokens * EXPERTS_PER_TOKEN as i32;
         let coalesced = mpp_coalesced_loader(bits, tokens, false);
-        let kernel = shared_mpp_kernel(bits, coalesced)?;
         // Dummy buffers stay on MLX's device-pointer path (size >= 8); all
         // expert ranges are empty so the launch returns before reading weights.
         let x = Array::zeros::<half::bf16>(&[8])?;
+        let gate = Array::zeros::<half::bf16>(&[8])?;
         let scales = Array::zeros::<half::bf16>(&[8])?;
         let biases = Array::zeros::<half::bf16>(&[8])?;
         let weight = Array::from_slice(&[0u32; 8], &[8]);
         let offsets_data = vec![rows as u32; experts as usize];
         let offsets = Array::from_slice(&offsets_data, &[experts]);
-        for (inputs, outputs) in [(2560, 768), (768, 2560)] {
-            let result = unsafe {
-                kernel.apply(
-                    &[&x, &weight, &scales, &biases, &offsets],
-                    &[MetalKernelOutput {
-                        shape: vec![8],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    (32 * sgs, 1, 1),
-                    (32 * sgs, 1, 1),
-                    fast::MetalKernelApplyOptions {
-                        template_args: vec![
-                            ("ROWS".into(), TemplateArg::Int(tile_rows)),
-                            ("SGS".into(), TemplateArg::Int(sgs)),
-                            ("K".into(), TemplateArg::Int(inputs)),
-                            ("N".into(), TemplateArg::Int(outputs)),
-                            ("M".into(), TemplateArg::Int(rows)),
-                            ("E".into(), TemplateArg::Int(experts)),
-                        ],
-                        ..Default::default()
-                    },
-                )
-            }?;
-            transforms::eval(result.iter())?;
+        for swiglu in [false, true] {
+            if swiglu && !mpp_swiglu_enabled() {
+                continue;
+            }
+            let kernel = shared_mpp_kernel(bits, coalesced, swiglu)?;
+            let shapes: &[(i32, i32)] = if swiglu {
+                &[(2560, 768)]
+            } else {
+                &[(2560, 768), (768, 2560)]
+            };
+            for &(inputs, outputs) in shapes {
+                let result = unsafe {
+                    kernel.apply(
+                        &[&x, &gate, &weight, &scales, &biases, &offsets],
+                        &[MetalKernelOutput {
+                            shape: vec![8],
+                            dtype: Dtype::Bfloat16,
+                        }],
+                        (32 * sgs, 1, 1),
+                        (32 * sgs, 1, 1),
+                        fast::MetalKernelApplyOptions {
+                            template_args: vec![
+                                ("ROWS".into(), TemplateArg::Int(tile_rows)),
+                                ("SGS".into(), TemplateArg::Int(sgs)),
+                                ("K".into(), TemplateArg::Int(inputs)),
+                                ("N".into(), TemplateArg::Int(outputs)),
+                                ("M".into(), TemplateArg::Int(rows)),
+                                ("E".into(), TemplateArg::Int(experts)),
+                                ("SWIGLU".into(), TemplateArg::Bool(swiglu)),
+                            ],
+                            ..Default::default()
+                        },
+                    )
+                }?;
+                transforms::eval(result.iter())?;
+            }
         }
     }
     Ok(())
@@ -2012,7 +2200,7 @@ impl GroupedExperts {
                 shared_gate,
                 shared_up,
             )?
-        } else if bits == 8 {
+        } else if matches!(bits, 6 | 8) {
             GroupedLinear::m1_fused_gate_up_with_shared(
                 &self.gate_proj,
                 &self.up_proj,
@@ -2023,7 +2211,7 @@ impl GroupedExperts {
             )?
         } else {
             return Err(Exception::custom(
-                "M=1 shared fusion requires affine Q4 or Q8 experts",
+                "M=1 shared fusion requires affine Q4, Q6, or Q8 experts",
             ));
         };
         if bits == 4 {
@@ -2091,6 +2279,7 @@ impl GroupedExperts {
         let tokens = x.shape()[0];
         let slots = tokens * EXPERTS_PER_TOKEN as i32;
         let q8 = self.gate_proj.bits == 8;
+        let q6_mpp = self.gate_proj.bits == 6 && mpp_q6_enabled(tokens);
         let q4_mpp = self.gate_proj.bits == 4 && mpp_q4_enabled(tokens);
         let q4_offset_all = self.gate_proj.bits == 4
             && (matches!(tokens, 512 | 1024)
@@ -2098,14 +2287,14 @@ impl GroupedExperts {
                 || q4_mpp
                 || q4_offset_all_enabled());
         let q6_offset_all = self.gate_proj.bits == 6
-            && (q6_offset_all_for_shape(tokens, warm_prefill) || q6_offset_all_enabled());
+            && (q6_mpp || q6_offset_all_for_shape(tokens, warm_prefill) || q6_offset_all_enabled());
         let q6_cold_rhs = self.gate_proj.bits == 6 && tokens == 2048 && !warm_prefill;
-        let q6_warm_rhs = self.gate_proj.bits == 6 && tokens == 128 && warm_prefill;
+        let q6_short_rhs = self.gate_proj.bits == 6 && tokens == 128 && (warm_prefill || q6_mpp);
         let stock_rhs = sorted
             && gather_rhs
             && (prefer_stock_rhs(self.gate_proj.bits, tokens)
                 || q6_cold_rhs
-                || q6_warm_rhs
+                || q6_short_rhs
                 || (tokens == 2048 && (q4_offset_all || q6_offset_all)));
         let input = x.reshape(&[tokens, 1, -1])?;
         let ids = ids.reshape(&[slots])?;
@@ -2134,11 +2323,16 @@ impl GroupedExperts {
         } else {
             None
         };
-        let (gate, up) = match paired {
-            Some((gate, up)) => (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?),
+        let to_hidden = |gate: Array, up: Array| -> Result<Array> {
+            clipped_swiglu(&gate.reshape(&[slots, -1])?, &up.reshape(&[slots, -1])?)?
+                .reshape(&[slots, 1, -1])
+        };
+        let hidden = match paired {
+            Some((gate, up)) => to_hidden(gate, up)?,
             None if gather_rhs && sorted => {
                 let gathered = input.take_axis(&lhs_indices, 0)?;
-                let (gate, up) = if q6_offset_all
+                if q6_offset_all
+                    && !q6_mpp
                     && q6_offset_pair_enabled()
                     && warm_prefill
                     && matches!(tokens, 128 | 512)
@@ -2148,13 +2342,14 @@ impl GroupedExperts {
                         &ids,
                         self.gate_proj.weight.shape()[0],
                     )?;
-                    self.gate_proj.gather_offset_pair_q6(
+                    let (gate, up) = self.gate_proj.gather_offset_pair_q6(
                         &self.up_proj,
                         &gathered,
                         &ids,
                         stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill),
                         Some(&offsets),
-                    )?
+                    )?;
+                    to_hidden(gate, up)?
                 } else if stock_rhs
                     && ((q8 && stock_offset_all_enabled(tokens)) || q4_offset_all || q6_offset_all)
                 {
@@ -2166,64 +2361,77 @@ impl GroupedExperts {
                         self.gate_proj.weight.shape()[0],
                     )?;
                     let mpp_rows = mpp_tile_rows();
-                    let use_mpp = (q8 && mpp_q8_enabled(tokens)) || q4_mpp;
+                    let use_mpp = (q8 && mpp_q8_enabled(tokens)) || q6_mpp || q4_mpp;
                     if use_mpp && slots >= mpp_rows {
-                        (
-                            self.gate_proj.gather_mpp_offset_with_tile_rows(
+                        let gate = self.gate_proj.gather_mpp_offset_with_tile_rows(
+                            &gathered,
+                            &ids,
+                            mpp_rows,
+                            Some(&offsets),
+                            warm_prefill,
+                        )?;
+                        if mpp_swiglu_enabled()
+                            && mpp_shared_stage_enabled()
+                            && mpp_shared_stage_eligible(
+                                self.up_proj.bits,
+                                tokens,
+                                mpp_rows,
+                                mpp_sgs(tokens),
+                            )
+                        {
+                            self.up_proj.gather_mpp_offset_with_tile_rows_swiglu(
+                                &gathered,
+                                &ids,
+                                &gate,
+                                mpp_rows,
+                                Some(&offsets),
+                                warm_prefill,
+                            )?
+                        } else {
+                            let up = self.up_proj.gather_mpp_offset_with_tile_rows(
                                 &gathered,
                                 &ids,
                                 mpp_rows,
                                 Some(&offsets),
                                 warm_prefill,
-                            )?,
-                            self.up_proj.gather_mpp_offset_with_tile_rows(
-                                &gathered,
-                                &ids,
-                                mpp_rows,
-                                Some(&offsets),
-                                warm_prefill,
-                            )?,
-                        )
+                            )?;
+                            to_hidden(gate, up)?
+                        }
                     } else {
-                        (
-                            self.gate_proj.gather_offset_down_with_tile_rows(
-                                &gathered,
-                                &ids,
-                                tile_rows,
-                                Some(&offsets),
-                            )?,
-                            self.up_proj.gather_offset_down_with_tile_rows(
-                                &gathered,
-                                &ids,
-                                tile_rows,
-                                Some(&offsets),
-                            )?,
-                        )
+                        let gate = self.gate_proj.gather_offset_down_with_tile_rows(
+                            &gathered,
+                            &ids,
+                            tile_rows,
+                            Some(&offsets),
+                        )?;
+                        let up = self.up_proj.gather_offset_down_with_tile_rows(
+                            &gathered,
+                            &ids,
+                            tile_rows,
+                            Some(&offsets),
+                        )?;
+                        to_hidden(gate, up)?
                     }
                 } else if stock_rhs {
-                    (
-                        self.gate_proj.gather_mlx(&gathered, &ids, None, true)?,
-                        self.up_proj.gather_mlx(&gathered, &ids, None, true)?,
-                    )
+                    let gate = self.gate_proj.gather_mlx(&gathered, &ids, None, true)?;
+                    let up = self.up_proj.gather_mlx(&gathered, &ids, None, true)?;
+                    to_hidden(gate, up)?
                 } else {
-                    (
-                        self.gate_proj.gather(&gathered, &ids, None, true)?,
-                        self.up_proj.gather(&gathered, &ids, None, true)?,
-                    )
-                };
-                (gate.reshape(&[slots, -1])?, up.reshape(&[slots, -1])?)
+                    let gate = self.gate_proj.gather(&gathered, &ids, None, true)?;
+                    let up = self.up_proj.gather(&gathered, &ids, None, true)?;
+                    to_hidden(gate, up)?
+                }
             }
-            None => (
-                self.gate_proj
-                    .gather(&input, &ids, Some(&lhs_indices), sorted)?
-                    .reshape(&[slots, -1])?,
-                self.up_proj
-                    .gather(&input, &ids, Some(&lhs_indices), sorted)?
-                    .reshape(&[slots, -1])?,
-            ),
+            None => {
+                let gate = self
+                    .gate_proj
+                    .gather(&input, &ids, Some(&lhs_indices), sorted)?;
+                let up = self
+                    .up_proj
+                    .gather(&input, &ids, Some(&lhs_indices), sorted)?;
+                to_hidden(gate, up)?
+            }
         };
-        let hidden = clipped_swiglu(&gate, &up)?;
-        let hidden = hidden.reshape(&[slots, 1, -1])?;
         let output = if stock_rhs
             && ((q8
                 && (stock_offset_down_enabled(ids.shape()[0], warm_prefill)
@@ -2631,6 +2839,26 @@ fn q4_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> boo
         && affine_operand_eligible(&linear.weight, &linear.scales, &linear.biases, 2560, 96, 12)
 }
 
+fn q6_down_metal_enabled() -> bool {
+    crate::cached_env!(bool, "GIGA_MOE_Q6_DOWN", default_on_metal_policy)
+}
+
+fn q6_down_metal_eligible(linear: &GroupedLinear, x: &Array, ids: &Array) -> bool {
+    linear.bits == 6
+        && x.shape() == [8, 1, 768]
+        && x.dtype() == Dtype::Bfloat16
+        && ids.shape() == [8]
+        && ids.dtype() == Dtype::Uint32
+        && affine_operand_eligible(
+            &linear.weight,
+            &linear.scales,
+            &linear.biases,
+            2560,
+            144,
+            12,
+        )
+}
+
 fn q8_down_metal_enabled() -> bool {
     crate::cached_env!(bool, "GIGA_MOE_Q8_DOWN", default_on_metal_policy)
 }
@@ -2670,6 +2898,10 @@ fn q4_gate_up_metal_eligible(
         && affine_operand_eligible(&gate.weight, &gate.scales, &gate.biases, 768, 320, 40)
         && affine_operand_eligible(&up.weight, &up.scales, &up.biases, 768, 320, 40)
         && up.weight.shape()[0] == gate.weight.shape()[0]
+}
+
+fn q6_shared_metal_enabled() -> bool {
+    crate::cached_env!(bool, "GIGA_MOE_SHARED_Q6", default_on_metal_policy)
 }
 
 fn q8_shared_metal_enabled() -> bool {
@@ -3101,6 +3333,7 @@ fn m1_shared_fused_policy_enabled_for(bits: u8) -> bool {
         && m1_shared_fused_enabled()
         && match bits {
             4 => q4_gate_up_metal_enabled() && q4_down_metal_enabled() && q4_shared_metal_enabled(),
+            6 => q6_down_metal_enabled() && q6_shared_metal_enabled(),
             8 => q8_down_metal_enabled() && q8_shared_metal_enabled() && m1_gate_up_rps(8) == 2,
             _ => false,
         }
@@ -3117,7 +3350,7 @@ fn m1_shared_fused_eligible(
         return false;
     };
     let bits = experts.gate_proj.bits;
-    if !matches!(bits, 4 | 8)
+    if !matches!(bits, 4 | 6 | 8)
         || experts.up_proj.bits != bits
         || experts.down_proj.bits != bits
         || x.shape() != [2560]
@@ -3258,7 +3491,7 @@ fn router_cast_cache_policy(bits: u8, forced: Option<&str>) -> (bool, bool) {
     match forced {
         Some("cache" | "force" | "on") => (true, true),
         Some("repeat") => (false, false),
-        _ => (bits == 6, bits != 6),
+        _ => (false, matches!(bits, 4 | 6 | 8)),
     }
 }
 
@@ -3266,7 +3499,7 @@ fn router_fused_select_policy(bits: u8, forced: Option<&str>) -> bool {
     match forced {
         Some("on" | "force") => true,
         Some("off" | "repeat") => false,
-        _ => bits == 4 || bits == 8,
+        _ => matches!(bits, 4 | 6 | 8),
     }
 }
 
@@ -3274,7 +3507,7 @@ fn router_fused_batch_policy(bits: u8, forced: Option<&str>) -> router::FusedBat
     match forced {
         Some("on" | "force") => router::FusedBatchMode::All,
         Some("off" | "repeat") => router::FusedBatchMode::Off,
-        _ if bits == 4 || bits == 8 => router::FusedBatchMode::Qualified(bits),
+        _ if matches!(bits, 4 | 6 | 8) => router::FusedBatchMode::Qualified(bits),
         _ => router::FusedBatchMode::Off,
     }
 }
@@ -3283,7 +3516,7 @@ fn router_gemv_policy(bits: u8, forced: Option<&str>) -> bool {
     match forced {
         Some("on" | "force") => true,
         Some("off" | "repeat") => false,
-        _ => bits == 4 || bits == 8,
+        _ => matches!(bits, 4 | 6 | 8),
     }
 }
 
@@ -3314,6 +3547,7 @@ fn configure_router_cast_cache(router: &mut Router, bits: u8) {
     if fused_gemv {
         router::prewarm_fused_router_gemv(&router.weight);
     }
+    router::prewarm_router_logits(&router.weight);
 }
 
 impl Moe {

@@ -1229,7 +1229,7 @@ fn decode_prework_enabled(bits: u8) -> bool {
 }
 
 fn decode_prework_enabled_for(bits: u8, forced: Option<bool>) -> bool {
-    forced.unwrap_or(matches!(bits, 4 | 8))
+    forced.unwrap_or(matches!(bits, 4 | 6 | 8))
 }
 
 fn decode_output_metal_enabled(bits: u8) -> bool {
@@ -1241,7 +1241,7 @@ fn decode_output_metal_enabled(bits: u8) -> bool {
 }
 
 fn decode_output_metal_enabled_for(bits: u8, forced: Option<bool>) -> bool {
-    forced.unwrap_or(matches!(bits, 4 | 8))
+    forced.unwrap_or(matches!(bits, 4 | 6 | 8))
 }
 
 fn decode_prework_params_override() -> Option<bool> {

@@ -237,6 +237,112 @@ giga_qmm_mpp_q4_run<RowTile>(
     xp, w, scales, biases, out, stage, K, N, int(column), int(col_tile), y_row, rows, lane);
 "#;
 
+pub(super) const MPP_Q6_DENSE_HEADER: &str = r#"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+inline void giga_qmm_mpp_q6_quad(
+    threadgroup bfloat* dst,
+    device const uint8_t* q,
+    float scale,
+    float bias
+) {
+    float4 values = float4(
+        fma(float(q[0] & 0x3f), scale, bias),
+        fma(float(((q[0] >> 6) & 0x03) | ((q[1] & 0x0f) << 2)), scale, bias),
+        fma(float(((q[1] >> 4) & 0x0f) | ((q[2] & 0x03) << 4)), scale, bias),
+        fma(float((q[2] >> 2) & 0x3f), scale, bias)
+    );
+    *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) =
+        metal::vec<bfloat, 4>(values);
+}
+template <ushort RowTile>
+__attribute__((always_inline)) inline void giga_qmm_mpp_q6_run(
+    device bfloat* xp,
+    device const uint* w,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device bfloat* out,
+    threadgroup bfloat* stage,
+    int K,
+    int N,
+    int column,
+    int col_tile,
+    int y_row,
+    int rows,
+    uint lane) {
+    constexpr ushort Cols = 32;
+    constexpr ushort KS = 64;
+    constexpr ushort Stage = KS + 4;
+    int base_row = y_row + rows - int(RowTile);
+    if (base_row < 0) base_row = 0;
+    auto a = tensor(xp + size_t(base_row) * K,
+        dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+        stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    auto a0 = a.template slice<KS, RowTile>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    const int groups = K / 64;
+    device const uint8_t* w_row = reinterpret_cast<device const uint8_t*>(w) +
+        size_t(column) * size_t(K * 6 / 8);
+    device const bfloat* scale_row = scales + size_t(column) * groups;
+    device const bfloat* bias_row = biases + size_t(column) * groups;
+#pragma unroll 1
+    for (int step = 0; step < groups; ++step) {
+        threadgroup bfloat* dst = stage + lane * Stage;
+        device const uint8_t* packed = w_row + step * 48;
+        const float scale = float(scale_row[step]);
+        const float bias = float(bias_row[step]);
+#pragma unroll
+        for (int quad = 0; quad < 16; ++quad) {
+            giga_qmm_mpp_q6_quad(dst + quad * 4, packed + quad * 3, scale, bias);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto as = a.template slice<KS, RowTile>(step * KS, 0);
+        op.run(as, b0, acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int shift = y_row - base_row;
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        if (r >= shift && r < shift + rows) {
+            out[size_t(base_row + r) * N + col_tile * 32 + uint(c)] = bfloat(float(acc[i]));
+        }
+    }
+}
+"#;
+
+pub(super) const MPP_Q6_DENSE: &str = r#"
+constexpr ushort Cols = 32;
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+const int M = int(x_shape[0]);
+const int K = int(x_shape[1]);
+const int N = int(w_shape[0]);
+threadgroup bfloat stages[SGS * Cols * Stage];
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const uint col_tile = threadgroup_position_in_grid.x * SGS + sg;
+if (col_tile >= uint(N / 32)) return;
+const int y_row = int(threadgroup_position_in_grid.y) * int(RowTile);
+if (y_row >= M) return;
+const int rows = min(int(RowTile), M - y_row);
+const uint column = col_tile * 32 + lane;
+threadgroup bfloat* stage = stages + sg * (Cols * Stage);
+device bfloat* xp = const_cast<device bfloat*>(x);
+giga_qmm_mpp_q6_run<RowTile>(
+    xp, w, scales, biases, out, stage, K, N, int(column), int(col_tile), y_row, rows, lane);
+"#;
+
 pub(super) const GATED_NORM_UP_SILU: &str = r#"
 #pragma METAL fp math_mode(safe)
 // Replicates MLX gemv_bfloat16_bm1_bn8_sm1_sn32_tm4_tn4 for [16, K] and
@@ -702,6 +808,39 @@ if (BITS == 8) {
         bias_ptr += 4;
         xp += 256;
     }
+} else if (BITS == 6) {
+    weight += int(lane) * 6;
+    scale_ptr += int(lane) / 8;
+    bias_ptr += int(lane) / 8;
+    const device bfloat* xp = x + int(lane) * 8;
+    for (int block = 0; block < K / 256; ++block) {
+        float xv[8];
+        float sum = 0.0f;
+        for (int i = 0; i < 8; i += 4) {
+            sum += xp[i] + xp[i + 1] + xp[i + 2] + xp[i + 3];
+            xv[i] = xp[i];
+            xv[i + 1] = xp[i + 1] / 64.0f;
+            xv[i + 2] = xp[i + 2] / 16.0f;
+            xv[i + 3] = xp[i + 3] / 4.0f;
+        }
+        const float scale = float(*scale_ptr);
+        const float bias = float(*bias_ptr);
+        float accum = 0.0f;
+        for (int i = 0; i < 2; ++i) {
+            const device uint8_t* q = weight + 3 * i;
+            accum += (q[0] & 0x3f) * xv[4 * i];
+            accum += (q[0] & 0xc0) * xv[4 * i + 1];
+            accum += (q[1] & 0x0f) * (xv[4 * i + 1] * 256.0f);
+            accum += (q[1] & 0xf0) * xv[4 * i + 2];
+            accum += (q[2] & 0x03) * (xv[4 * i + 2] * 256.0f);
+            accum += (q[2] & 0xfc) * xv[4 * i + 3];
+        }
+        result += scale * accum + sum * bias;
+        weight += 192;
+        scale_ptr += 4;
+        bias_ptr += 4;
+        xp += 256;
+    }
 } else {
     weight += int(lane) * 8;
     scale_ptr += int(lane) / 4;
@@ -1045,6 +1184,81 @@ for (int step = 0; step < steps; ++step) {
         cur_bias = float(bias_row[next]);
         cur = w2[next * 4 + int(seg)];
     }
+    auto as = a.template slice<KS, RowTile>(step * KS, 0);
+    if (step & 1) op.run(as, b1, acc);
+    else op.run(as, b0, acc);
+}
+if (active) {
+    const int shift = y_row - base_row;
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        if (r >= shift && r < shift + rows) {
+            out[size_t(base_row + r) * N + col_tile * 32u + uint(c)] = bfloat(float(acc[i]));
+        }
+    }
+}
+"#;
+
+pub(super) const MPP_Q6_SHARED: &str = r#"
+constexpr ushort RowTile = 32;
+constexpr ushort Cols = 32;
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+constexpr uint SGS = 4;
+const uint tid = thread_index_in_threadgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int K = int(x_shape[1]);
+const int N = int(w_shape[0]);
+threadgroup bfloat stages[2 * Cols * Stage];
+const uint col_tile = threadgroup_position_in_grid.x;
+if (col_tile >= uint(N / 32)) return;
+tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+    stages, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(
+    stages + Cols * Stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+auto b0 = bt0.slice<KS, Cols>(0, 0);
+auto b1 = bt1.slice<KS, Cols>(0, 0);
+const int y_row = int(threadgroup_position_in_grid.y) * int(RowTile * SGS) +
+    int(sg) * int(RowTile);
+const bool active = y_row < M;
+const int rows = active ? min(int(RowTile), M - y_row) : 0;
+int base_row = active ? y_row + rows - int(RowTile) : M - int(RowTile);
+if (base_row < 0) base_row = 0;
+device bfloat* xp = const_cast<device bfloat*>(x);
+auto a = tensor(xp + size_t(base_row) * K,
+    dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+    matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc, execution_simdgroups<1>> op;
+auto a0 = a.template slice<KS, RowTile>(0, 0);
+auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+const uint local_col = tid / SGS;
+const uint seg = tid % SGS;
+const uint col = col_tile * 32u + local_col;
+const int groups = K / 64;
+device const bfloat* scale_row = scales + size_t(col) * groups;
+device const bfloat* bias_row = biases + size_t(col) * groups;
+device const uint8_t* w_row = reinterpret_cast<device const uint8_t*>(w) +
+    size_t(col) * size_t(K * 6 / 8) + seg * 12u;
+#pragma unroll 1
+for (int step = 0; step < groups; ++step) {
+    threadgroup bfloat* dst = stages + (step & 1) * (Cols * Stage) +
+        local_col * Stage + seg * 16u;
+    device const uint8_t* packed = w_row + step * 48;
+    const float scale = float(scale_row[step]);
+    const float bias = float(bias_row[step]);
+#pragma unroll
+    for (int quad = 0; quad < 4; ++quad) {
+        giga_qmm_mpp_q6_quad(dst + quad * 4, packed + quad * 3, scale, bias);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     auto as = a.template slice<KS, RowTile>(step * KS, 0);
     if (step & 1) op.run(as, b1, acc);
     else op.run(as, b0, acc);

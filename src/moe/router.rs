@@ -46,10 +46,108 @@ impl FusedBatchMode {
 pub(super) fn fused_batch_default(bits: u8, tokens: i32, warm_prefill: bool) -> bool {
     warm_prefill
         && match bits {
-            4 => tokens > 0 && tokens <= 1024,
+            4 | 6 => tokens > 0 && tokens <= 1024,
             8 => tokens > 0 && tokens <= 128,
             _ => false,
         }
+}
+
+pub(super) fn router_logits_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+pub(super) fn router_logits_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        router_logits_policy(std::env::var("GIGA_MOE_ROUTER_LOGITS").ok().as_deref())
+    })
+}
+
+pub(super) fn router_logits_eligible(x: &Array, weight: &Array) -> bool {
+    let xs = x.shape();
+    let ws = weight.shape();
+    xs.len() == 2
+        && ws.len() == 2
+        && xs[0] >= 64
+        && xs[1] > 0
+        && xs[1] == ws[1]
+        && ws[0] > 0
+        && xs[1] % 16 == 0
+        && x.dtype() == Dtype::Bfloat16
+        && weight.dtype() == Dtype::Bfloat16
+}
+
+pub(super) fn router_logits(x: &Array, weight: &Array) -> Result<Array> {
+    if !router_logits_eligible(x, weight) {
+        return Err(Exception::custom(
+            "router logits Metal kernel requires BF16 [tokens, inputs] and [outputs, inputs] with inputs divisible by 16",
+        ));
+    }
+    let tokens = x.shape()[0];
+    let inputs = x.shape()[1];
+    let outputs = weight.shape()[0];
+    debug_assert_eq!(inputs, weight.shape()[1]);
+    let n_tiles = (outputs + 63) / 64;
+    let m_tiles = (tokens + 63) / 64;
+    thread_local! {
+        static KERNEL: RefCell<Option<MetalKernel>> = const { RefCell::new(None) };
+    }
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            MetalKernel::new(
+                "giga_moe_router_logits",
+                &["x", "weight"],
+                &["out"],
+                metal::ROUTER_LOGITS,
+                MetalKernelOptions {
+                    header: metal::ROUTER_LOGITS_HEADER.to_string(),
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )
+        },
+        |kernel| {
+            let mut outputs_array = unsafe {
+                // SAFETY: each eligible 64x64 tile covers the runtime
+                // [tokens, outputs] FP32 logits output with tail guards; every
+                // output element is written exactly once.
+                kernel.apply(
+                    &[x, weight],
+                    &[MetalKernelOutput {
+                        shape: vec![tokens, outputs],
+                        dtype: Dtype::Float32,
+                    }],
+                    (n_tiles * 128, m_tiles, 1),
+                    (128, 1, 1),
+                    fast::MetalKernelApplyOptions::default(),
+                )?
+            };
+            Ok(outputs_array.remove(0))
+        },
+    )
+}
+
+pub(super) fn prewarm_router_logits(weight: &Array) {
+    if !router_logits_enabled() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let ws = weight.shape();
+        if ws.len() != 2 || ws[1] <= 0 {
+            return;
+        }
+        let Ok(x) = Array::zeros::<half::bf16>(&[64, ws[1]]) else {
+            return;
+        };
+        if let Ok(logits) = router_logits(&x, weight) {
+            let _ = transforms::eval([&logits]);
+        }
+    });
 }
 
 /// GigaChat4's bias-free router projection and selection-only correction bias.
@@ -221,9 +319,15 @@ impl Router {
                 "router chunk input must have shape [tokens, hidden]",
             ));
         }
-        let logits = x
-            .as_dtype(Dtype::Float32)?
-            .matmul(self.fp32_weight(false)?.t())?;
+        let logits = if router_logits_enabled()
+            && !compiled_prefill_router_enabled()
+            && router_logits_eligible(x, &self.weight)
+        {
+            router_logits(x, &self.weight)?
+        } else {
+            x.as_dtype(Dtype::Float32)?
+                .matmul(self.fp32_weight(false)?.t())?
+        };
         let bias = self.fp32_bias(false)?;
         if self.fused_select && fused_batch && fused_route_select_batch_eligible(&logits, &bias) {
             let routing = fused_route_select_batch(&logits, &bias, self.epsilon)?;

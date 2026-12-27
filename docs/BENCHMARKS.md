@@ -11,7 +11,7 @@ This file contains the detailed benchmark record. The README carries only the cu
 - OS: macOS 27.0.
 - Power: AC. No concurrent GPU benchmark in the final deterministic runs.
 - Prompt IDs: deterministic SplitMix64 seed zero for synthetic prefill workloads.
-- Qwen references: local Qwen4-35B-A3B oQ4e with MLX-VLM 0.8.3/MLX 0.32.5 for ordinary decode, and local Qwen4-35B-A3B Q8 with Splash 1.7.6 for prefill and DFlash2 decode. Exact checkpoint revisions, prompt policies, and raw conditions are in `docs/RESEARCH.md`; these are controlled local measurements, but engine, quantization, HTTP, and speculative-mode differences remain explicit.
+- Qwen references: local Qwen4-35B-A3B oQ4e with MLX-VLM 0.8.3/MLX 0.32.5 for historical ordinary decode, and local Qwen4-35B-A3B Q8 with Splash 1.9.3 for fresh prefill and DFlash2 decode. Exact checkpoint revisions, prompt policies, and raw conditions are in `docs/RESEARCH.md` and the final 1.0.0 section; these are controlled local measurements, but engine, quantization, HTTP, and speculative-mode differences remain explicit.
 
 ## Current deterministic prefill results
 
@@ -21,10 +21,10 @@ The 0.9.43 Q8 qualification covers every size and fixed64 row with two fresh-pro
 
 | Prompt tokens | Warm TTFT, s | Warm prefill tok/s | Warm round trip, s | Cold TTFT, s | Cold prefill tok/s | Cold round trip, s |
 |---:|---:|---:|---:|---:|---:|---:|
-| 128 | 0.22 | 578.1 | 0.22 | 0.24 | 529.7 | 0.24 |
-| 512 | 0.56 | 909.6 | 0.56 | 0.58 | 875.8 | 0.58 |
-| 1024 | 1.05 | 978.6 | 1.05 | 1.07 | 957.9 | 1.07 |
-| 2048 | 2.09 | 979.6 | 2.09 | 2.09 | 981.5 | 2.09 |
+| 128 | 0.23 | 566.7 | 0.23 | 0.64 | 292.3 | 0.64 |
+| 512 | 0.56 | 909.2 | 0.56 | 1.41 | 529.8 | 1.41 |
+| 1024 | 1.04 | 983.6 | 1.04 | 1.14 | 896.4 | 1.14 |
+| 2048 | 2.33 | 879.4 | 2.33 | 3.25 | 664.6 | 3.25 |
 
 The 0.9.43 default wired budget eliminates the cold first-prefill compression stall and improves warm 1024; the promoted 0.9.37 MPP offset path and 0.9.38 exact Metal volatile removal remain in place for warm 128 and warm 512/1024 keep their 0.9.36 MPP paths; 0.9.72 extends MPP Q8 to cold 1024, 0.9.74 to cold 512, and 0.9.75 to cold 128; 0.9.76 brings cold Q8 2048 onto the BM24 stock sorted-RHS offset-all and GDN bundle; 0.9.77 extends the exact Metal GDN output norm to cold Q8 512/1024 and the fused GDN prologue to cold single-chunk 1024 across bits; 0.9.78 extends the exact Metal GDN output norm to warm Q8 512/1024 and the fused GDN prologue to warm single-chunk 1024 across bits; 0.9.79 extends the exact MPP Q8 offset path to warm and cold 2048 with `GIGA_MOE_Q8_MPP=off` restoring the BM24 layout. These single-output-token runs measure prefill/TTFT and round-trip behavior; their one-token round-trip TPS is not a substitute for decode throughput.
 
@@ -3912,3 +3912,100 @@ Qualification used the clean 0.9.94 control (`target/opt-next-0995/giga-control`
 All four cells improved pooled mean and median with exact hashes and lower peak memory. Q8 warm/cold and Q4 cold had every paired round positive; Q4 warm retained one negative paired round (−1.54%) during a slower paired host window (control 889.8–939.2, candidate 899.6–905.1 tok/s in that round; the other two rounds measured 957.1–998.0 and 949.9–990.3), while the other two rounds improved (+3.22%, +3.09%) and pooled mean/median improved +1.65%/+4.56%; its candidate absolute row reflects the host window, so the paired deltas and pooled medians are the claimed improvement. Refreshed rows are Q8 warm **979.6 tok/s** at **2.09 s** TTFT and cold **981.5 tok/s** at **2.09 s**, and Q4 warm **958.8 tok/s** at **2.14 s** and cold **962.0 tok/s** at **2.13 s**. The 128/512/1024 rows, fixed64/decode, Q6 (same mapped rule, no local checkpoint to re-time), NextN, DFlash, and all golden outputs are unchanged. Raw reports, summaries, monitor records, and progress logs are under `target/opt-next-0995/screen-mapped2048/` and `target/opt-next-0995/screen-mapped2048-progress.log`.
 
 On the final tree, `cargo test --release --all-targets` passes 327 library tests with 4 ignored plus 11 binary tests, `cargo clippy --release --all-targets -- -D warnings` passes, and the released `giga 0.9.95` binary (sha256 `79fd6efbb5bf1967f4f1c4137e9ae39554216f14be8b29133a328607734010b3`) passed 26/26 real-model acceptance checks, retaining the seven-token IDs `[9375,10383,2356,3712,783,21900,16]`, text `Столица России — Москва.`, Q8/Q4 fixed64 SHA-256 `dd322fb8...`/`65373f7f...` for warm and cold defaults, Q8/Q4 prefill hashes `5653b365...`/`b3e0adaf...`/`cec7aba2...`/`3b5453e4...`/`835fffb4...` for warm and cold at 128/512/1024/2048, and Q8/Q4 1K seed-zero 64-token hashes `ffa3e8bb...`/`d37b99a3...` for warm and cold; acceptance outputs are under `target/opt-next-0995/accept-0995/`.
+
+
+## 1.0.0 Q6 dispatch-parity qualification and fresh core rows
+
+The Q6 candidate enables the exact dense/grouped MPP, shared-stage/SwiGLU, dense QMV/MLA packing, router, routed/shared decode, and split GDN pre-work/output-norm paths described in `docs/RESEARCH.md` section 147. The control disables those Q6 additions in the same binary while retaining the inherited architecture-wide Q4/Q6/Q8 changes. Q6 beta/decay parameter fusion and the fully fused GDN head remain off in both arms.
+
+The campaign used seed-zero SplitMix64 prompts, one output token for prefill, EOS disabled, 1024-token prefill chunks, and speculation off. Fixed64 uses the Russian 19-ID/64-output fixture. Warm arms run two warmups and two samples; cold arms are fresh processes with no warmup and one sample. Each non-128 cell has two fresh-process ABBA rounds. Warm/cold 128 have four after the initial warm pair split (-11.61%, +7.28%); the additional pairs are retained rather than replacing them. `tools/quiet_run.py` used 30% mean/40% spike external-CPU limits, two stable queue samples, and up to ten retries. All 48 final arms were accepted from 63 attempts; accepted external-CPU means average 14.77% with a maximum arm mean of 27.28% and maximum sample of 80.83%. Every warmup and sample retained `5653b365...`, `b3e0adaf...`, `cec7aba2...`, or `3b5453e4...` by prompt size and `87282687...` for fixed64. Raw reports, rejected-attempt logs, and load reports are under `target/fresh-1.0/`.
+
+| Regime | Cell | Control tok/s | Candidate tok/s | Delta mean | Candidate TTFT, s | Candidate round-trip output tok/s | Candidate peak, GiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Warm | 128 prefill | 473.7 | **487.7** | **+2.97%** | 0.26 | — | 28.96 |
+| Warm | 512 prefill | 742.5 | **826.7** | **+11.34%** | 0.62 | — | 29.33 |
+| Warm | 1024 prefill | 762.3 | **906.1** | **+18.87%** | 1.13 | — | 29.73 |
+| Warm | 2048 prefill | 681.7 | **759.0** | **+11.33%** | 2.70 | — | 30.62 |
+| Warm | fixed64 decode | 61.7 | **65.4** | **+6.04%** | 0.11 | **60.1** | 28.88 |
+| Cold | 128 prefill | **54.9** | 52.5 | -4.34% | 2.45 | — | 28.96 |
+| Cold | 512 prefill | **198.3** | 173.3 | -12.62% | 3.00 | — | 29.37 |
+| Cold | 1024 prefill | 323.4 | **358.3** | **+10.78%** | 2.87 | — | 29.78 |
+| Cold | 2048 prefill | 229.1 | **250.0** | **+9.13%** | 8.19 | — | 30.62 |
+| Cold | fixed64 decode | 52.8 | **65.6** | **+24.11%** | 2.67 | **17.6** | 28.88 |
+
+Warm-128 candidate process means are 419.6, 508.2, 510.9, and 512.3 tok/s versus controls 474.6, 473.6, 472.7, and 473.7; the first slow candidate remains in the pooled 487.7 mean. The original cold rows overlapped concurrent checkpoint-download disk writes and are archived under `target/fresh-1.0/contended-cold/`; the table above uses the clean replacement campaign. Clean cold-128 candidate means are 47.5, 54.8, 53.5, and 54.2 tok/s versus controls 58.4, 54.6, 52.1, and 54.3. Cold 512 has one slow 151.6 tok/s candidate process alongside 194.9; the control measures 199.1/197.5. These short-prefill regressions remain visible. Cold 1024 improves from 366.1/280.8 to 340.6/375.9 tok/s and cold 2048 from 239.8/218.4 to 253.0/247.0. Peak memory is equal or lower within 0.04 GiB in every clean cold cell. The fresh candidate core rows are warm **487.7/826.7/906.1/783.7 tok/s** at **0.26/0.62/1.13/2.62 s** TTFT and cold **52.5/173.3/358.3/250.0 tok/s** at **2.45/3.00/2.87/8.19 s**, with fixed64 **65.4/60.1 warm** and **65.6/17.6 cold** decode/round-trip tok/s.
+
+
+## 1.0.0 fresh warm cross-runtime results
+
+Current applerum is revision `691a3dc84f3298b3ce2f95d7dd3742718dffa7c4`; its GigaChat4 backport is byte-identical to the earlier pinned backport. Each applerum cell pools two fresh processes with two warmups and five samples. Gigapepyaka uses the same fixture with two fresh processes and two warmups/two samples; Q4 warm 512/1024/2048 and all warm 2048 cells retain four candidate processes after the fallback-control campaign, and Q6 128 retains four ABBA rounds. Every accepted report passed `tools/quiet_run.py`; all prefill hashes match the established per-size values and every fixed64 run retains its implementation's established hash. The engines' full fixed64 hashes remain different and are not presented as cross-engine token-ID equivalence.
+
+| Model | Implementation | Warm prefill 128/512/1024/2048, tok/s | Warm TTFT 128/512/1024/2048, s | Fixed64 decode / round trip, tok/s |
+|---|---|---|---|---|
+| GigaChat4 Q8 | applerum | 413.1 / 654.6 / 651.0 / 628.9 | 0.31 / 0.78 / 1.58 / 3.26 | 43.1 / 39.9 |
+| GigaChat4 Q8 | Gigapepyaka | **566.7 / 909.2 / 983.6 / 879.4** | **0.23 / 0.56 / 1.04 / 2.33** | **57.3 / 53.3** |
+| GigaChat4 Q4 | applerum | 425.5 / 652.3 / 671.2 / 697.6 | 0.30 / 0.79 / 1.53 / 2.94 | 57.4 / 52.9 |
+| GigaChat4 Q4 | Gigapepyaka | **637.5 / 868.5 / 940.9 / 850.6** | **0.20 / 0.59 / 1.09 / 2.41** | **95.5 / 86.7** |
+| GigaChat4 Q6 | applerum | 365.2 / 579.8 / 587.9 / 645.8 | 0.35 / 0.88 / 1.74 / 3.18 | 49.4 / 45.4 |
+| GigaChat4 Q6 | Gigapepyaka | **487.7 / 826.7 / 906.1 / 783.7** | **0.26 / 0.62 / 1.13 / 2.62** | **65.4 / 60.1** |
+
+Gigapepyaka leads every fresh warm GigaChat cell. Raw per-run values, model loads, output IDs/hashes, memory, rejected attempts, and external-CPU reports are under `target/fresh-1.0/`; `fresh-summary.json` is generated from those reports rather than copied from this table.
+
+
+## 1.0.0 fresh Splash 1.9.3 and cold cross-runtime results
+
+The Splash rerun used the installed `app-splash-mac26-arm64@25` package, version `1.9.3`, source revision `4250b8664936b2cfb21d556bea517c9dfe1961a8`, with its matched packaged Python server and native binary. The Qwen4 target and DFlash2 draft checkpoint revisions are recorded in every JSON report. The server used a 4096-token context, 40 GiB maximum memory, 24 GiB expert memory, BF16 activations, disabled ANE and SSD cache, and streaming HTTP. Warm cells ran two warmups and five samples; cold cells were fresh servers with no warmup and one sample, repeated twice. Warm prefill used unique seed-1000 prompts to prevent prefix-cache hits, cold prefill used seed zero, and fixed64 used the standard 19 IDs. All 12 quiet-run reports were accepted on their first attempts; accepted external CPU averaged 9.56%, with a maximum arm mean of 14.62% and maximum sample of 22.73%.
+
+Splash's default `--verify-rows auto` logs that greedy outputs can differ between runs. The measured output-text hashes did vary, so these are throughput results rather than exact-output equivalence evidence. Raw output text, hashes, usage, cached-token checks, server commands, and load reports are under `target/fresh-1.0/`.
+
+| Regime | Metric | 128 | 512 | 1024 | 2048 | Fixed64 |
+|---|---|---:|---:|---:|---:|---:|
+| Warm | Prefill tok/s | 431.0 | 802.0 | 943.0 | 978.8 | — |
+| Warm | TTFT, s | 0.30 | 0.64 | 1.09 | 2.09 | 0.08 |
+| Warm | Decode / round-trip output tok/s | — | — | — | — | 152.0 / 129.9 |
+| Cold | Prefill tok/s | 95.3 | 300.2 | 526.5 | 999.3 | — |
+| Cold | TTFT, s | 1.39 | 1.72 | 1.95 | 2.05 | 0.71 |
+| Cold | Decode / round-trip output tok/s | — | — | — | — | 66.4 / 38.7 |
+
+The cold applerum campaign completed all 30 reports with accepted quiet-run loads on their first attempts. Accepted external CPU averaged 9.87%, with a maximum arm mean and sample of 23.34%. Cold Gigapepyaka rows pool the accepted reports already described in the Q6 qualification and core-default campaigns. Cold means retain the recorded first-touch and host-window outliers. The tables below are generated from `target/fresh-1.0/fresh-summary.json`; they supersede the inherited cold rows in earlier sections.
+
+### Fresh cold prefill tok/s
+
+| Model | Implementation | 128 | 512 | 1024 | 2048 |
+|---|---|---:|---:|---:|---:|
+| GigaChat4-37B Q8 | applerum MLX-LM | 55.3 | 173.6 | 231.8 | 307.6 |
+| GigaChat4-37B Q8 | Gigapepyaka | **292.3** | **529.8** | **896.4** | **664.6** |
+| GigaChat4-37B Q4 | applerum MLX-LM | **401.0** | **670.0** | **731.9** | **740.8** |
+| GigaChat4-37B Q4 | Gigapepyaka | 86.2 | 247.7 | 468.9 | 556.2 |
+| GigaChat4-37B Q6 | applerum MLX-LM | **192.1** | **468.5** | **589.6** | **654.2** |
+| GigaChat4-37B Q6 | Gigapepyaka | 52.5 | 173.3 | 358.3 | 250.0 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 79.5 | 202.6 | 307.5 | 409.3 |
+| Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 95.3 | 300.2 | 526.5 | 999.3 |
+
+### Fresh cold TTFT, s
+
+| Model | Implementation | 128 | 512 | 1024 | 2048 |
+|---|---|---:|---:|---:|---:|
+| GigaChat4-37B Q8 | applerum MLX-LM | 2.32 | 2.97 | 5.11 | 6.72 |
+| GigaChat4-37B Q8 | Gigapepyaka | **0.64** | **1.41** | **1.14** | **3.25** |
+| GigaChat4-37B Q4 | applerum MLX-LM | **0.32** | **0.76** | **1.40** | **2.76** |
+| GigaChat4-37B Q4 | Gigapepyaka | 1.50 | 2.07 | 2.18 | 3.69 |
+| GigaChat4-37B Q6 | applerum MLX-LM | **0.67** | **1.09** | **1.74** | **3.13** |
+| GigaChat4-37B Q6 | Gigapepyaka | 2.45 | 3.00 | 2.87 | 8.19 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 1.70 | 2.53 | 3.33 | 5.00 |
+| Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 1.39 | 1.72 | 1.95 | 2.05 |
+
+### Fresh cold decode and round trip
+
+| Model | Implementation | Decode tok/s | Round-trip output tok/s |
+|---|---|---:|---:|
+| GigaChat4-37B Q8 | applerum MLX-LM | 44.4 | 15.1 |
+| GigaChat4-37B Q8 | Gigapepyaka, speculation off | **53.8** | **46.7** |
+| GigaChat4-37B Q4 | applerum MLX-LM | 61.4 | **51.4** |
+| GigaChat4-37B Q4 | Gigapepyaka, speculation off | **87.2** | 23.0 |
+| GigaChat4-37B Q6 | applerum MLX-LM | 52.0 | **33.7** |
+| GigaChat4-37B Q6 | Gigapepyaka, speculation off | **65.6** | 17.6 |
+| Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 38.7 | 20.7 |
+| Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 66.4 | 38.7 |
+
+The fresh warm GigaChat comparisons all favor Gigapepyaka. Fresh cold Q8 also leads every applerum cell, while cold Q4/Q6 prefill and round-trip rows remain slower despite faster fixed64 decode. These cold regressions are release limitations and first-touch investigation targets, not hidden by retaining the older favorable rows.

@@ -405,11 +405,11 @@ fn shifted_convolution_default_is_warm_or_qualified_cold_bits() {
 }
 
 #[test]
-fn decode_prework_default_covers_q4_and_q8_with_explicit_override() {
-    for bits in [4, 8] {
+fn decode_prework_default_covers_q4_q6_and_q8_with_explicit_override() {
+    for bits in [4, 6, 8] {
         assert!(decode_prework_enabled_for(bits, None));
     }
-    for bits in [3, 5, 6, 16] {
+    for bits in [3, 5, 16] {
         assert!(!decode_prework_enabled_for(bits, None));
     }
     for bits in [4, 6, 8, 16] {
@@ -419,11 +419,11 @@ fn decode_prework_default_covers_q4_and_q8_with_explicit_override() {
 }
 
 #[test]
-fn decode_output_metal_default_covers_q4_and_q8_with_explicit_override() {
-    for bits in [4, 8] {
+fn decode_output_metal_default_covers_q4_q6_and_q8_with_explicit_override() {
+    for bits in [4, 6, 8] {
         assert!(decode_output_metal_enabled_for(bits, None));
     }
-    for bits in [3, 5, 6, 16] {
+    for bits in [3, 5, 16] {
         assert!(!decode_output_metal_enabled_for(bits, None));
     }
     for bits in [4, 6, 8, 16] {

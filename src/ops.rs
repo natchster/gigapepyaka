@@ -174,6 +174,14 @@ fn dense_mpp_affine_config(bits: u8) -> Option<DenseMppAffineConfig> {
             dense_matmul: mpp_q8_dense_matmul,
             shared_matmul: mpp_q8_shared_dense_matmul,
         }),
+        6 if mpp_q6_dense_enabled() => Some(DenseMppAffineConfig {
+            shared_enabled: mpp_q6_shared_dense_enabled(),
+            tile_rows: mpp_q6_dense_tile_rows(),
+            sgs: mpp_q6_dense_sgs(),
+            eligible: dense_mpp_q6_eligible,
+            dense_matmul: mpp_q6_dense_matmul,
+            shared_matmul: mpp_q6_shared_dense_matmul,
+        }),
         4 if mpp_q4_dense_enabled() => Some(DenseMppAffineConfig {
             shared_enabled: mpp_q4_shared_dense_enabled(),
             tile_rows: mpp_q4_dense_tile_rows(),
@@ -237,14 +245,14 @@ fn dense_qmv_static_shape(linear: &Linear) -> Option<DenseQmvShape> {
     else {
         return None;
     };
-    if !matches!(*bits, 4 | 8) || weight.ndim() != 2 {
+    if !matches!(*bits, 4 | 6 | 8) || weight.ndim() != 2 {
         return None;
     }
     let bits = i32::from(*bits);
     let outputs = weight.shape()[0];
     let packed_inputs = weight.shape()[1];
     let inputs = packed_inputs.checked_mul(32)? / bits;
-    let align = if bits == 8 { 256 } else { 512 };
+    let align = if bits == 4 { 512 } else { 256 };
     if packed_inputs <= 0
         || inputs <= 0
         || packed_inputs.checked_mul(32)? != inputs.checked_mul(bits)?
@@ -285,7 +293,7 @@ fn dense_qmv_eligible(linear: &Linear, x: &Array) -> bool {
 
 fn dense_qmv_forward(linear: &Linear, x: &Array) -> Result<Array> {
     let shape = dense_qmv_shape(linear, x).ok_or_else(|| {
-        Exception::custom("dense QMV requires an eligible affine Q4/Q8 single-row projection")
+        Exception::custom("dense QMV requires an eligible affine Q4/Q6/Q8 single-row projection")
     })?;
     let Linear::Affine {
         weight,
@@ -758,6 +766,13 @@ fn mpp_shared_dense_matmul(
             metal::MPP_Q8_DENSE_HEADER,
             "shared dense MPP Q8 matmul requires aligned affine Q8 shapes and 2D BF16 rows",
         ),
+        6 => (
+            0,
+            "giga_qmm_mpp_q6_shared",
+            metal::MPP_Q6_SHARED,
+            metal::MPP_Q6_DENSE_HEADER,
+            "shared dense MPP Q6 matmul requires aligned affine Q6 shapes and 2D BF16 rows",
+        ),
         4 => (
             8,
             "giga_qmm_mpp_q4_shared",
@@ -774,7 +789,12 @@ fn mpp_shared_dense_matmul(
         || x.dtype() != Dtype::Bfloat16
         || weight.ndim() != 2
         || weight.dtype() != Dtype::Uint32
-        || weight.shape()[1] != inputs / weight_divisor
+        || weight.shape()[1]
+            != if bits == 6 {
+                inputs * 3 / 16
+            } else {
+                inputs / weight_divisor
+            }
         || scales.ndim() != 2
         || scales.dtype() != Dtype::Bfloat16
         || biases.ndim() != 2
@@ -790,10 +810,12 @@ fn mpp_shared_dense_matmul(
     let tiles = (rows + 127) / 128;
     thread_local! {
         static Q8_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+        static Q6_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
         static Q4_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
     let cache = match bits {
         8 => &Q8_KERNEL,
+        6 => &Q6_KERNEL,
         4 => &Q4_KERNEL,
         _ => unreachable!(),
     };
@@ -842,6 +864,15 @@ pub(crate) fn mpp_q8_shared_dense_matmul(
     mpp_shared_dense_matmul(x, weight, scales, biases, 8)
 }
 
+pub(crate) fn mpp_q6_shared_dense_matmul(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: &Array,
+) -> Result<Array> {
+    mpp_shared_dense_matmul(x, weight, scales, biases, 6)
+}
+
 pub(crate) fn mpp_q4_shared_dense_matmul(
     x: &Array,
     weight: &Array,
@@ -849,6 +880,137 @@ pub(crate) fn mpp_q4_shared_dense_matmul(
     biases: &Array,
 ) -> Result<Array> {
     mpp_shared_dense_matmul(x, weight, scales, biases, 4)
+}
+
+fn mpp_q6_dense_policy(value: Option<&str>) -> bool {
+    default_on_policy(
+        value,
+        &["off", "0", "false", "none", "stock", "legacy", "mlx"],
+    )
+}
+
+fn mpp_q6_dense_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| mpp_q6_dense_policy(std::env::var("GIGA_MPP_Q6").ok().as_deref()))
+}
+
+fn dense_mpp_q6_eligible(rows: i32, inputs: i32, outputs: i32, tile_rows: i32) -> bool {
+    rows >= tile_rows
+        && rows >= 512
+        && ((inputs >= 1024 && outputs >= 1024) || (inputs >= 512 && outputs >= 2048))
+}
+
+fn mpp_q6_dense_tile_rows() -> i32 {
+    static ROWS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("GIGA_MPP_Q6_BM")
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|rows| matches!(rows, 8 | 16 | 24 | 32 | 48))
+            .unwrap_or(32)
+    })
+}
+
+fn mpp_q6_dense_sgs() -> i32 {
+    static SGS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SGS.get_or_init(|| {
+        std::env::var("GIGA_MPP_Q6_SGS")
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|sgs| matches!(sgs, 1 | 2 | 4))
+            .unwrap_or(2)
+    })
+}
+
+fn mpp_q6_shared_dense_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        mpp_shared_dense_policy(std::env::var("GIGA_MPP_Q6_SHARED").ok().as_deref())
+    })
+}
+
+pub(crate) fn mpp_q6_dense_matmul(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: &Array,
+    tile_rows: i32,
+    sgs: i32,
+) -> Result<Array> {
+    if !matches!(tile_rows, 8 | 16 | 24 | 32 | 48) || !matches!(sgs, 1 | 2 | 4) {
+        return Err(Exception::custom("unsupported dense MPP Q6 tile"));
+    }
+    if x.ndim() != 2 {
+        return Err(Exception::custom(
+            "dense MPP Q6 matmul requires a 2D BF16 input",
+        ));
+    }
+    let inputs = x.shape()[1];
+    let outputs = weight.shape()[0];
+    let rows = x.shape()[0];
+    if x.dtype() != Dtype::Bfloat16
+        || weight.ndim() != 2
+        || weight.dtype() != Dtype::Uint32
+        || weight.shape()[1] != inputs * 3 / 16
+        || scales.ndim() != 2
+        || scales.dtype() != Dtype::Bfloat16
+        || biases.ndim() != 2
+        || biases.dtype() != Dtype::Bfloat16
+        || scales.shape() != [outputs, inputs / 64]
+        || biases.shape() != [outputs, inputs / 64]
+        || inputs % 64 != 0
+        || outputs % 32 != 0
+        || rows < tile_rows
+    {
+        return Err(Exception::custom(
+            "dense MPP Q6 matmul requires aligned affine Q6 shapes and BF16 rows",
+        ));
+    }
+    let shape = vec![rows, outputs];
+    let tiles = (rows + tile_rows - 1) / tile_rows;
+    let column_groups = ((outputs / 32) + sgs - 1) / sgs;
+    thread_local! {
+        static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+    }
+    with_cached_metal_kernel(
+        &KERNEL,
+        || {
+            fast::MetalKernel::new(
+                "giga_qmm_mpp_q6",
+                &["x", "w", "scales", "biases"],
+                &["out"],
+                metal::MPP_Q6_DENSE,
+                fast::MetalKernelOptions {
+                    header: metal::MPP_Q6_DENSE_HEADER.to_string(),
+                    ensure_row_contiguous: true,
+                    ..Default::default()
+                },
+            )
+        },
+        |kernel| {
+            let mut outputs_array = unsafe {
+                // SAFETY: dense tiles cover [0, rows) and [0, outputs) exactly;
+                // tail tiles clamp to rows - tile_rows and store only their live rows.
+                kernel.apply(
+                    &[x, weight, scales, biases],
+                    &[fast::MetalKernelOutput {
+                        shape,
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (column_groups * 32 * sgs, tiles, 1),
+                    (32 * sgs, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("RowTile".into(), fast::TemplateArg::Int(tile_rows)),
+                            ("SGS".into(), fast::TemplateArg::Int(sgs)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs_array.remove(0))
+        },
+    )
 }
 
 fn mpp_q4_dense_policy(value: Option<&str>) -> bool {
@@ -993,12 +1155,38 @@ fn prewarm_mpp_shared_dense(bits: u8) {
     };
     let weight = match bits {
         8 => Array::from_slice(&[0u32; 32 * 16], &[32, 16]),
+        6 => Array::from_slice(&[0u32; 32 * 12], &[32, 12]),
         4 => Array::from_slice(&[0u32; 32 * 8], &[32, 8]),
         _ => return,
     };
     if let Ok(out) = mpp_shared_dense_matmul(&x, &weight, &scales, &biases, bits) {
         let _ = transforms::eval([&out]);
     }
+}
+
+pub(crate) fn prewarm_mpp_q6_dense() {
+    if !mpp_q6_dense_enabled() {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let tile_rows = mpp_q6_dense_tile_rows();
+        let sgs = mpp_q6_dense_sgs();
+        let (Ok(x), Ok(scales), Ok(biases)) = (
+            ops::zeros_dtype(&[tile_rows, 64], Dtype::Bfloat16),
+            ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
+            ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
+        ) else {
+            return;
+        };
+        let weight = Array::from_slice(&[0u32; 32 * 12], &[32, 12]);
+        if let Ok(out) = mpp_q6_dense_matmul(&x, &weight, &scales, &biases, tile_rows, sgs) {
+            let _ = transforms::eval([&out]);
+        }
+        if tile_rows == 32 && mpp_q6_shared_dense_enabled() {
+            prewarm_mpp_shared_dense(6);
+        }
+    });
 }
 
 pub(crate) fn prewarm_mpp_q4_dense() {
@@ -1078,7 +1266,7 @@ pub(crate) fn prewarm_gated_norm() {
         if !gated_norm_metal_enabled() || !gated_norm_multirow_enabled() {
             return;
         }
-        for tokens in [512, 1024] {
+        for tokens in [512, 1024, 2048] {
             let (Ok(x), Ok(residual)) = (
                 ops::zeros_dtype(&[tokens, GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
                 ops::zeros_dtype(&[tokens, GATED_NORM_MULTIROW_WIDTH], Dtype::Bfloat16),
@@ -1496,7 +1684,7 @@ fn gated_norm_multirow_eligible(
         return false;
     };
     *width == GATED_NORM_MULTIROW_WIDTH
-        && (512..=1024).contains(tokens)
+        && (512..=2048).contains(tokens)
         && gated_norm_multirow_partitions(*tokens).is_some()
         && x.dtype() == Dtype::Bfloat16
         && norm_weight.dtype() == Dtype::Bfloat16
@@ -2653,19 +2841,19 @@ mod tests {
     }
 
     #[test]
-    fn gated_norm_multirow_eligibility_is_512_to_1024_bf16_rank16() {
+    fn gated_norm_multirow_eligibility_is_512_to_2048_bf16_rank16() {
         const W: usize = 2560;
         let nw = bf16_array(&vec![1.0; W], &[W as i32]);
         let up = bf16_array(&vec![0.1; 16 * W], &[16, W as i32]);
         let down = bf16_array(&vec![0.1; W * 16], &[W as i32, 16]);
-        for tokens in [512usize, 1024] {
+        for tokens in [512usize, 1024, 2048] {
             let x = bf16_array(&vec![0.5; tokens * W], &[tokens as i32, W as i32]);
             assert!(
                 gated_norm_multirow_eligible(&x, &nw, &up, &down),
                 "tokens={tokens}"
             );
         }
-        for tokens in [16usize, 128, 511, 1025, 2048] {
+        for tokens in [16usize, 128, 511, 2049] {
             let x = bf16_array(&vec![0.5; tokens * W], &[tokens as i32, W as i32]);
             assert!(
                 !gated_norm_multirow_eligible(&x, &nw, &up, &down),
@@ -2950,6 +3138,65 @@ mod tests {
         }
     }
 
+    fn assert_bitwise_q6_dense(rows: i32, inputs: i32, outputs: i32, tiles: &[i32], sgs: &[i32]) {
+        let weights = bf16_array(
+            &synthetic_bf16(
+                (rows as u64) << 32 | (inputs as u64) << 16 | outputs as u64,
+                (outputs * inputs) as usize,
+                0.25,
+            ),
+            &[outputs, inputs],
+        );
+        let (weight, scales, biases) = ops::quantize(
+            &weights,
+            ops::QuantizeOptions {
+                mode: ops::QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(6),
+            },
+        )
+        .unwrap();
+        let biases = biases.expect("affine quantization returns biases");
+        assert_eq!(weight.shape(), [outputs, inputs * 3 / 16]);
+        let x = bf16_array(
+            &synthetic_bf16(rows as u64 ^ 0x9e37, (rows * inputs) as usize, 1.25),
+            &[rows, inputs],
+        );
+        let expected = ops::quantized_matmul(
+            &x,
+            &weight,
+            &scales,
+            Some(&biases),
+            QuantizedMatmulOptions {
+                mode: ops::QuantizationMode::Affine,
+                group_size: Some(64),
+                bits: Some(6),
+                transpose: true,
+            },
+        )
+        .unwrap();
+        let expected = expected.to_vec_cast::<f32>().unwrap();
+        for &tile_rows in tiles {
+            if rows < tile_rows {
+                continue;
+            }
+            for &sgs in sgs {
+                let actual =
+                    mpp_q6_dense_matmul(&x, &weight, &scales, &biases, tile_rows, sgs).unwrap();
+                assert_eq!(actual.shape(), expected_shape(&x, outputs));
+                let actual = actual.to_vec_cast::<f32>().unwrap();
+                for (index, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(actual.is_finite() && expected.is_finite());
+                    assert_eq!(
+                        bf16::from_f32(actual).to_bits(),
+                        bf16::from_f32(expected).to_bits(),
+                        "bitwise Q6 mismatch rows={rows} inputs={inputs} outputs={outputs} tile={tile_rows} sgs={sgs} element={index}: got {actual}, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
     fn expected_shape(x: &Array, outputs: i32) -> Vec<i32> {
         let mut shape = x.shape().to_vec();
         *shape.last_mut().unwrap() = outputs;
@@ -2974,6 +3221,27 @@ mod tests {
         assert!(!dense_mpp_q4_eligible(512, 256, 2560, 32));
         assert!(!dense_mpp_q4_eligible(512, 768, 768, 32));
         assert!(!dense_mpp_q4_eligible(512, 640, 1024, 32));
+    }
+
+    #[test]
+    fn dense_mpp_q6_policy_and_eligibility_cover_large_only_shapes() {
+        assert_default_on_metal_policy(mpp_q6_dense_policy);
+        assert!(!mpp_q6_dense_policy(Some("none")));
+        assert!(dense_mpp_q6_eligible(512, 2560, 12288, 32));
+        assert!(dense_mpp_q6_eligible(512, 512, 8192, 32));
+        assert!(dense_mpp_q6_eligible(512, 768, 2560, 32));
+        assert!(!dense_mpp_q6_eligible(511, 2560, 12288, 32));
+        assert!(!dense_mpp_q6_eligible(512, 2560, 768, 32));
+        assert!(!dense_mpp_q6_eligible(512, 256, 2560, 32));
+    }
+
+    #[test]
+    fn dense_mpp_q6_matches_stock_quantized_matmul_bitwise() {
+        assert_bitwise_q6_dense(32, 64, 32, &[32], &[2]);
+        assert_bitwise_q6_dense(65, 128, 5472, &[8, 16, 24, 32, 48], &[4]);
+        assert_bitwise_q6_dense(33, 128, 8192, &[32], &[1, 2]);
+        assert_bitwise_q6_dense(512, 640, 2560, &[32], &[4]);
+        assert_bitwise_q6_dense(600, 256, 2560, &[8, 16, 24, 48], &[4]);
     }
 
     #[test]
@@ -3107,16 +3375,16 @@ mod tests {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 32) as u32
         };
-        let weight_divisor = 32 / i32::from(bits);
+        let weight_width = |k: i32| k * i32::from(bits) / 32;
         for (rows, n, k) in [
             (130_i32, 128_i32, 256_i32),
             (512, 256, 512),
             (513, 128, 1024),
         ] {
-            let weight_u32: Vec<u32> = (0..(n * (k / weight_divisor)) as usize)
+            let weight_u32: Vec<u32> = (0..(n * weight_width(k)) as usize)
                 .map(|_| next())
                 .collect();
-            let weight = Array::from_slice(&weight_u32, &[n, k / weight_divisor]);
+            let weight = Array::from_slice(&weight_u32, &[n, weight_width(k)]);
             let scales = Array::from_slice(
                 &(0..(n * (k / 64)) as usize)
                     .map(|i| bf16::from_f32(0.01 + (i % 7) as f32 * 0.002))
@@ -3132,6 +3400,7 @@ mod tests {
             let x = bf16_array(&synthetic_bf16(99, (rows * k) as usize, 1.0), &[rows, k]);
             let expected = match bits {
                 8 => mpp_q8_dense_matmul(&x, &weight, &scales, &biases, 32, 2),
+                6 => mpp_q6_dense_matmul(&x, &weight, &scales, &biases, 32, 2),
                 4 => mpp_q4_dense_matmul(&x, &weight, &scales, &biases, 32, 2),
                 _ => unreachable!(),
             }
@@ -3149,6 +3418,7 @@ mod tests {
     #[test]
     fn dense_mpp_shared_kernels_match_mpp_bitwise() {
         assert_shared_dense_mpp_matches_mpp(8, 0xfeed_dead_beef_cafe_u64);
+        assert_shared_dense_mpp_matches_mpp(6, 0xfeed_cafe_dead_beef_u64);
         assert_shared_dense_mpp_matches_mpp(4, 0xfeed_beef_dead_cafe_u64);
     }
 
@@ -3377,7 +3647,7 @@ mod tests {
             let x_values = (0..inputs as usize)
                 .map(|index| dense_qmv_noise(0x7a11_0e5e, index))
                 .collect::<Vec<_>>();
-            for bits in [4_u8, 8] {
+            for bits in [4_u8, 6, 8] {
                 let values = (0..outputs as usize * inputs as usize)
                     .map(|index| dense_qmv_noise(0x51a7_e11c, index))
                     .collect::<Vec<_>>();
@@ -3428,7 +3698,7 @@ mod tests {
         let float32 = ops::zeros_dtype(&[512], Dtype::Float32).unwrap();
         assert!(!dense_qmv_eligible(&affine, &float32));
         assert!(!dense_qmv_eligible(&zero_affine(1, 512, 4), &x));
-        assert!(!dense_qmv_eligible(&zero_affine(2, 512, 6), &x));
+        assert!(!dense_qmv_eligible(&zero_affine(2, 512, 5), &x));
         let Linear::Affine {
             scales: affine_scales,
             biases: affine_biases,
@@ -3598,7 +3868,7 @@ mod tests {
             let x_values = (0..inputs as usize * 2)
                 .map(|index| dense_qmv_noise(0x7a11_0e5e, index))
                 .collect::<Vec<_>>();
-            for bits in [4_u8, 8] {
+            for bits in [4_u8, 6, 8] {
                 let mut originals = Vec::new();
                 for (projection, rows) in outputs.into_iter().enumerate() {
                     let values = (0..rows as usize * inputs as usize)
@@ -3728,7 +3998,7 @@ mod tests {
             .map(|index| dense_qmv_noise(0x2b3c_4d5e, index))
             .collect::<Vec<_>>();
         let x = bf16_array(&x_values, &[inputs]);
-        for bits in [4_u8, 8] {
+        for bits in [4_u8, 6, 8] {
             let projections = rows.map(|rows| Linear::Affine {
                 weight: ops::ones_dtype(&[rows, inputs * i32::from(bits) / 32], Dtype::Uint32)
                     .unwrap(),

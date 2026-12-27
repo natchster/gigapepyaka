@@ -488,10 +488,16 @@ for (int k_tile = 0; k_tile < 12; ++k_tile) {
     const int k_load = k0 + load_half * 8;
     const int q_base = ((m0 + load_row) * 32 + head) * 192 + k_load;
     const int k_base = ((n0 + load_row) * 32 + head) * 192 + k_load;
-    for (int i = 0; i < 8; ++i) {
-        As[load_row * 20 + load_half * 8 + i] = float(queries[q_base + i]);
-        Bs[load_row * 20 + load_half * 8 + i] = float(keys[k_base + i]);
-    }
+    const device bfloat4* q4 = reinterpret_cast<const device bfloat4*>(queries + q_base);
+    const device bfloat4* k4 = reinterpret_cast<const device bfloat4*>(keys + k_base);
+    threadgroup float4* a4 =
+        reinterpret_cast<threadgroup float4*>(As + load_row * 20 + load_half * 8);
+    threadgroup float4* b4 =
+        reinterpret_cast<threadgroup float4*>(Bs + load_row * 20 + load_half * 8);
+    a4[0] = float4(q4[0]);
+    a4[1] = float4(q4[1]);
+    b4[0] = float4(k4[0]);
+    b4[1] = float4(k4[1]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int kh = 0; kh < 2; ++kh) {
         const int kb = kh * 8;
@@ -658,6 +664,118 @@ if (lane_full && gc + 3 <= allowed_col) {
 }
 "#;
 
+pub(super) const DENSE_SOFTMAX_MULTI: &str = r#"
+const int gid = int(threadgroup_position_in_grid.x);
+const int tid = int(thread_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int warp = int(simdgroup_index_in_threadgroup);
+const int tokens = int(scores_shape[1]);
+const int history = int(scores_shape[2]);
+const int head = gid / tokens;
+const int row = gid % tokens;
+const int allowed_col = int(position) + row;
+const int groups = (history + 127) / 128;
+threadgroup float local_max[32];
+threadgroup float local_normalizer[32];
+const float neg_inf = -metal::numeric_limits<float>::infinity();
+const size_t input_base =
+    (size_t(head) * size_t(tokens) + size_t(row)) * size_t(history);
+float ld[4 * SLOTS];
+#pragma clang loop unroll(full)
+for (int slot = 0; slot < SLOTS; ++slot) {
+    const int g = warp + slot * WARPS;
+    if (g >= groups) {
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            ld[slot * 4 + i] = neg_inf;
+        }
+        continue;
+    }
+    const int gc = g * 128 + lane * 4;
+    const bool lane_full = gc + 4 <= history;
+    if (lane_full && gc + 3 <= allowed_col) {
+        const device float4* src =
+            reinterpret_cast<const device float4*>(scores + input_base + size_t(gc));
+        const float4 values4 = src[0];
+        ld[slot * 4 + 0] = values4.x;
+        ld[slot * 4 + 1] = values4.y;
+        ld[slot * 4 + 2] = values4.z;
+        ld[slot * 4 + 3] = values4.w;
+    } else {
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const int col = gc + i;
+            ld[slot * 4 + i] = (col < history && col <= allowed_col)
+                ? scores[input_base + size_t(col)]
+                : neg_inf;
+        }
+    }
+    float maxval = -metal::numeric_limits<float>::max();
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+        maxval = (maxval < ld[slot * 4 + i]) ? ld[slot * 4 + i] : maxval;
+    }
+    maxval = simd_max(maxval);
+    if (lane == 0) {
+        local_max[g] = maxval;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float maxval =
+    simd_max((lane < groups) ? local_max[lane] : neg_inf);
+#pragma clang loop unroll(full)
+for (int slot = 0; slot < SLOTS; ++slot) {
+    const int g = warp + slot * WARPS;
+    if (g >= groups) {
+        continue;
+    }
+    const int gc = g * 128 + lane * 4;
+    float normalizer = 0.0f;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+        const int col = gc + i;
+        const float exp_x = (col < history && col <= allowed_col)
+            ? fast::exp(ld[slot * 4 + i] - maxval)
+            : 0.0f;
+        ld[slot * 4 + i] = exp_x;
+        normalizer += exp_x;
+    }
+    normalizer = simd_sum(normalizer);
+    if (lane == 0) {
+        local_normalizer[g] = normalizer;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float normalizer =
+    1.0f / simd_sum((lane < groups) ? local_normalizer[lane] : 0.0f);
+#pragma clang loop unroll(full)
+for (int slot = 0; slot < SLOTS; ++slot) {
+    const int g = warp + slot * WARPS;
+    if (g >= groups) {
+        continue;
+    }
+    const int gc = g * 128 + lane * 4;
+    const bool lane_full = gc + 4 <= history;
+    if (lane_full && gc + 3 <= allowed_col) {
+        const float4 result = float4(
+            ld[slot * 4 + 0] * normalizer,
+            ld[slot * 4 + 1] * normalizer,
+            ld[slot * 4 + 2] * normalizer,
+            ld[slot * 4 + 3] * normalizer
+        );
+        *reinterpret_cast<device float4*>(out + input_base + size_t(gc)) = result;
+    } else {
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const int col = gc + i;
+            if (col < history && col <= allowed_col) {
+                out[input_base + size_t(col)] = ld[slot * 4 + i] * normalizer;
+            }
+        }
+    }
+}
+"#;
+
 pub(super) const DENSE_PV: &str = r#"
 const int m_tile = int(threadgroup_position_in_grid.y);
 const int head = int(threadgroup_position_in_grid.z);
@@ -666,8 +784,8 @@ const int history = int(probs_shape[2]);
 const int tid = int(thread_index_in_threadgroup);
 const int lane = int(thread_index_in_simdgroup);
 const int sg = int(simdgroup_index_in_threadgroup);
-threadgroup float As[64 * 20];
-threadgroup float Bs[16 * 132];
+threadgroup float As[64 * 36];
+threadgroup float Bs[32 * 132];
 const int m0 = m_tile * 64;
 const int position_value = int(position);
 const short2 coord = giga_mla_frag_coord(uint(lane));
@@ -680,55 +798,57 @@ thread frag_t acc[16];
 for (int i = 0; i < 16; ++i) {
     acc[i] = frag_t(0.0f);
 }
-int k_tiles = (position_value + m0 + 63) / 16 + 1;
-if (k_tiles > history / 16) {
-    k_tiles = history / 16;
+int k_tiles = (position_value + m0 + 63) / 32 + 1;
+if (k_tiles > history / 32) {
+    k_tiles = history / 32;
 }
 for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
-    const int k0 = k_tile * 16;
+    const int k0 = k_tile * 32;
     {
         const int load_row = tid / 4;
         const int load_quarter = tid % 4;
         const int row_global = m0 + load_row;
         const int allowed_col = position_value + row_global;
-        const int col_base = k0 + load_quarter * 4;
+        const int col_base = k0 + load_quarter * 8;
         const size_t p_base =
             (size_t(head) * size_t(tokens) + size_t(row_global)) *
-                size_t(history) +
-            size_t(col_base);
-        threadgroup float* dst = As + load_row * 20 + load_quarter * 4;
-        if (col_base + 3 <= allowed_col) {
-            const float4 values4 =
-                *reinterpret_cast<const device float4*>(probs + p_base);
-            *reinterpret_cast<threadgroup float4*>(dst) = values4;
-        } else if (col_base > allowed_col) {
-            *reinterpret_cast<threadgroup float4*>(dst) = float4(0.0f);
-        } else {
-            for (int i = 0; i < 4; ++i) {
-                dst[i] = col_base + i <= allowed_col ? probs[p_base + size_t(i)] : 0.0f;
+                size_t(history);
+        for (int sub = 0; sub < 2; ++sub) {
+            const int col = col_base + sub * 4;
+            const size_t offset = p_base + size_t(col);
+            threadgroup float* dst =
+                As + load_row * 36 + load_quarter * 8 + sub * 4;
+            if (col + 3 <= allowed_col) {
+                const float4 values4 =
+                    *reinterpret_cast<const device float4*>(probs + offset);
+                *reinterpret_cast<threadgroup float4*>(dst) = values4;
+            } else if (col > allowed_col) {
+                *reinterpret_cast<threadgroup float4*>(dst) = float4(0.0f);
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    dst[i] = col + i <= allowed_col ? probs[offset + size_t(i)] : 0.0f;
+                }
             }
         }
     }
     {
-        const int brow = tid / 16;
-        const int bgroup = tid % 16;
+        const int brow = tid / 8;
+        const int bgroup = tid % 8;
         const int k_global = k0 + brow;
-        const int n_col = bgroup * 8;
+        const int n_col = bgroup * 16;
         const size_t v_base =
             (size_t(k_global) * 32 + size_t(head)) * 128 + size_t(n_col);
         threadgroup float* dst = Bs + brow * 132 + n_col;
-        const device bfloat* src = values + v_base;
-        const float4 lo = float4(
-            float(src[0]), float(src[1]), float(src[2]), float(src[3])
-        );
-        const float4 hi = float4(
-            float(src[4]), float(src[5]), float(src[6]), float(src[7])
-        );
-        *reinterpret_cast<threadgroup float4*>(dst) = lo;
-        *reinterpret_cast<threadgroup float4*>(dst + 4) = hi;
+        const device bfloat4* src =
+            reinterpret_cast<const device bfloat4*>(values + v_base);
+        threadgroup float4* out4 = reinterpret_cast<threadgroup float4*>(dst);
+        out4[0] = float4(src[0]);
+        out4[1] = float4(src[1]);
+        out4[2] = float4(src[2]);
+        out4[3] = float4(src[3]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int kh = 0; kh < 2; ++kh) {
+    for (int kh = 0; kh < 4; ++kh) {
         const int kb = kh * 8;
         const int k_start = k0 + kb;
         frag_t afrag[4];
@@ -736,8 +856,8 @@ for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
         for (int i = 0; i < 4; ++i) {
             const int row = tm + fm + i * 16;
             afrag[i] = frag_t(
-                As[row * 20 + kb + fn],
-                As[row * 20 + kb + fn + 1]
+                As[row * 36 + kb + fn],
+                As[row * 36 + kb + fn + 1]
             );
         }
         for (int j = 0; j < 4; ++j) {

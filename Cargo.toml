@@ -1,8 +1,8 @@
 [package]
 name = "giga-engine"
-version = "0.9.95"
+version = "1.0.0"
 edition = "2024"
-license-file = "LICENSE"
+license = "MIT"
 
 [[bin]]
 name = "giga"

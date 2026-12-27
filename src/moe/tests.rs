@@ -225,6 +225,25 @@ fn grouped_q8_linear_with_seed(
     }
 }
 
+fn affine_linear_with_seed(rows: usize, inputs: usize, bits: usize, seed: usize) -> Linear {
+    let groups = inputs / 64;
+    let scales = (0..rows * groups)
+        .map(|index| 0.03125 * (1 + (index + seed) % 5) as f32)
+        .collect::<Vec<_>>();
+    let biases = (0..rows * groups)
+        .map(|index| ((index + seed) % 7) as f32 * 0.0625 - 0.1875)
+        .collect::<Vec<_>>();
+    Linear::Affine {
+        weight: Array::from_slice(
+            &packed_grouped_affine_weights(1, rows, inputs, bits, seed),
+            &[rows as i32, (inputs * bits / 32) as i32],
+        ),
+        scales: bf16_array(&scales, &[rows as i32, groups as i32]),
+        biases: bf16_array(&biases, &[rows as i32, groups as i32]),
+        bits: bits as u8,
+    }
+}
+
 fn grouped_affine_linear_with_seed(
     experts: usize,
     rows: usize,
@@ -827,8 +846,36 @@ fn expert_mpp_q4_offset_matches_stock_bitwise() {
     assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 4, true)], false);
 }
 #[test]
+fn expert_mpp_q6_offset_matches_stock_bitwise() {
+    let linear = grouped_affine_linear_with_seed(7, 64, 128, 6, 0);
+    let all_combos = [8, 16, 24, 32]
+        .into_iter()
+        .flat_map(|tile_rows| {
+            [1, 2, 4]
+                .into_iter()
+                .map(move |sgs| (tile_rows, sgs, false))
+        })
+        .collect::<Vec<_>>();
+    for rows in [32, 33, 47, 48, 63, 64, 65, 127, 128, 130] {
+        let mut ids = (0..rows)
+            .map(|row| ((row * 37 + row / 3) % 7) as u32)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_mpp_offset_matches_mlx(&linear, &ids, &all_combos, false);
+    }
+    let mut ids = (0..1024)
+        .map(|row| ((row * 37 + row / 5 + row / 97 * 13) % 65) as u32)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    for (rows, inputs) in [(2560, 768), (768, 2560)] {
+        let linear = grouped_affine_linear_with_seed(65, rows, inputs, 6, 0);
+        assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)], false);
+    }
+}
+
+#[test]
 fn expert_mpp_shared_offset_matches_mpp_bitwise() {
-    for bits in [8u8, 4] {
+    for bits in [8u8, 6, 4] {
         for (experts, outputs, inputs) in [(7usize, 128usize, 192usize), (65, 96, 192)] {
             let linear =
                 grouped_affine_linear_with_seed(experts, outputs, inputs, bits as usize, 0);
@@ -837,7 +884,9 @@ fn expert_mpp_shared_offset_matches_mpp_bitwise() {
             } else {
                 &[63, 257, 515]
             };
-            let configs: &[(i32, bool)] = if experts == 65 {
+            let configs: &[(i32, bool)] = if bits == 6 {
+                &[(4, false), (2, false)]
+            } else if experts == 65 {
                 &[(4, true), (4, false), (2, true), (2, false)]
             } else {
                 &[(4, true), (2, true), (4, false), (2, false)]
@@ -885,6 +934,73 @@ fn expert_mpp_shared_offset_matches_mpp_bitwise() {
 }
 
 #[test]
+fn expert_mpp_shared_swiglu_matches_separate_bitwise() {
+    let experts = 7usize;
+    for bits in [8u8, 6, 4] {
+        let linear = grouped_affine_linear_with_seed(experts, 128, 192, bits as usize, 0);
+        for &rows in &[63usize, 257] {
+            let values = (0..rows * 192)
+                .map(|index| ((index * 11 + index / 192 * 23) % 29) as f32 * 0.125 - 1.75)
+                .collect::<Vec<_>>();
+            let x = bf16_array(&values, &[rows as i32, 1, 192]);
+            let mut ids = (0..rows)
+                .map(|row| ((row * 37 + row / 3) % experts) as u32)
+                .collect::<Vec<_>>();
+            if rows == 257 {
+                ids[..160].fill(3);
+            }
+            ids.sort_unstable();
+            let ids_array = Array::from_slice(&ids, &[rows as i32]);
+            let offsets = expert_offsets(&ids_array, experts as i32).unwrap();
+            let special = [-6.84375_f32, 6.84375, -10.0, 10.0, -12.5, 12.5, 0.0];
+            let gate_values = (0..rows * 128)
+                .map(|index| {
+                    if index % 5 == 0 {
+                        special[(index / 5) % special.len()]
+                    } else {
+                        ((index * 13 + index / 128 * 7) % 41) as f32 * 0.5 - 10.0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let gate = bf16_array(&gate_values, &[rows as i32, 1, 128]);
+            let configs: &[(i32, bool)] = if bits == 6 {
+                &[(2, false), (4, false)]
+            } else {
+                &[(2, true), (2, false), (4, true), (4, false)]
+            };
+            for &(sgs, coalesced) in configs {
+                let up = linear
+                    .gather_mpp_offset_shared(&x, &ids_array, 32, sgs, Some(&offsets), coalesced)
+                    .unwrap();
+                let expected = clipped_swiglu(&gate, &up).unwrap();
+                let actual = linear
+                    .gather_mpp_offset_shared_swiglu(
+                        &x,
+                        &ids_array,
+                        &gate,
+                        32,
+                        sgs,
+                        Some(&offsets),
+                        coalesced,
+                    )
+                    .unwrap();
+                assert_same_bf16(&actual, &expected);
+            }
+        }
+    }
+    let linear = grouped_affine_linear_with_seed(experts, 128, 192, 8, 0);
+    let x = bf16_array(&vec![0.0_f32; 64 * 192], &[64, 1, 192]);
+    let ids = Array::from_slice(&[0_u32; 64], &[64]);
+    let offsets = expert_offsets(&ids, experts as i32).unwrap();
+    let wrong_gate = bf16_array(&vec![0.0_f32; 64 * 128], &[64, 128]);
+    assert!(
+        linear
+            .gather_mpp_offset_shared_swiglu(&x, &ids, &wrong_gate, 32, 2, Some(&offsets), true,)
+            .is_err()
+    );
+}
+
+#[test]
 fn mpp_coalesced_loader_gating_matches_qualified_regimes() {
     for tokens in [128, 512] {
         assert!(mpp_coalesced_loader(8, tokens, false));
@@ -911,14 +1027,19 @@ fn mpp_shared_stage_policy_and_eligibility() {
         assert!(!mpp_shared_stage_policy(Some(disabled)));
     }
     assert!(mpp_shared_stage_policy(Some("on")));
-    for bits in [4, 8] {
+    assert!(mpp_swiglu_policy(None));
+    for disabled in ["off", "0", "false", "none", "stock", "legacy", "mlx"] {
+        assert!(!mpp_swiglu_policy(Some(disabled)));
+    }
+    assert!(mpp_swiglu_policy(Some("on")));
+    for bits in [4, 6, 8] {
         for sgs in [2, 4] {
             assert!(mpp_shared_stage_eligible(bits, 512, 32, sgs));
             assert!(mpp_shared_stage_eligible(bits, 2048, 32, sgs));
         }
     }
     assert!(!mpp_shared_stage_eligible(8, 128, 32, 2));
-    assert!(!mpp_shared_stage_eligible(6, 1024, 32, 4));
+    assert!(!mpp_shared_stage_eligible(6, 128, 32, 4));
     assert!(!mpp_shared_stage_eligible(8, 1024, 24, 4));
     assert!(!mpp_shared_stage_eligible(8, 1024, 32, 1));
 }
@@ -1325,6 +1446,73 @@ fn gather_qmm_preserves_extreme_legacy_and_official_routing() {
         } else {
             assert_eq!(actual, expected);
         }
+    }
+}
+
+#[test]
+fn router_logits_metal_matches_stock_fp32_matmul_bitwise() {
+    for (tokens, inputs, outputs) in [
+        (64, 2560, 192),
+        (65, 2560, 192),
+        (128, 2560, 192),
+        (512, 2560, 192),
+        (2048, 2560, 192),
+        (65, 64, 70),
+    ] {
+        let weight = bf16_array(
+            &(0..outputs * inputs)
+                .map(|index| ((index * 13 + index / inputs * 7) % 19) as f32 * 0.0625 - 0.5625)
+                .collect::<Vec<_>>(),
+            &[outputs, inputs],
+        );
+        let weight_f32 = weight.as_dtype(Dtype::Float32).unwrap().t();
+        let input = bf16_array(
+            &(0..tokens * inputs)
+                .map(|index| (((index * 11 + index / inputs * 5) % 23) as f32 - 11.0) * 0.0625)
+                .collect::<Vec<_>>(),
+            &[tokens, inputs],
+        );
+        let expected = input
+            .as_dtype(Dtype::Float32)
+            .unwrap()
+            .matmul(&weight_f32)
+            .unwrap();
+        let actual = super::router::router_logits(&input, &weight).unwrap();
+        crate::test_support::assert_array_eq_bits(
+            &format!("router logits tokens {tokens} inputs {inputs} outputs {outputs}"),
+            &actual,
+            &expected,
+        );
+    }
+}
+
+#[test]
+fn router_logits_small_batch_policy_preserves_legacy_numerics() {
+    let weight = bf16_array(&[0.0; 192 * 2560], &[192, 2560]);
+    for tokens in [1, 7, 19, 63] {
+        let input = bf16_array(&vec![0.0; tokens * 2560], &[tokens as i32, 2560]);
+        assert!(!super::router::router_logits_eligible(&input, &weight));
+    }
+    for tokens in [64, 65, 128] {
+        let input = bf16_array(&vec![0.0; tokens * 2560], &[tokens as i32, 2560]);
+        assert!(super::router::router_logits_eligible(&input, &weight));
+    }
+}
+
+#[test]
+fn router_logits_policy_defaults_on_with_explicit_fallbacks() {
+    assert!(super::router::router_logits_policy(None));
+    for value in ["off", "0", "false", "none", "stock", "legacy", "mlx"] {
+        assert!(
+            !super::router::router_logits_policy(Some(value)),
+            "value={value}"
+        );
+    }
+    for value in ["", "on", "1", "true", "metal", "kernel", "force"] {
+        assert!(
+            super::router::router_logits_policy(Some(value)),
+            "value={value}"
+        );
     }
 }
 
@@ -1747,7 +1935,7 @@ fn fused_route_chunk_matches_eager_route_chunk_bits_for_both_epsilon_policies() 
 }
 
 #[test]
-fn router_fused_batch_policy_defaults_to_qualified_q8_q4_and_honors_override() {
+fn router_fused_batch_policy_defaults_to_qualified_q4_q6_q8_and_honors_override() {
     use super::router::FusedBatchMode;
 
     assert_eq!(
@@ -1758,7 +1946,10 @@ fn router_fused_batch_policy_defaults_to_qualified_q8_q4_and_honors_override() {
         router_fused_batch_policy(4, None),
         FusedBatchMode::Qualified(4)
     );
-    assert_eq!(router_fused_batch_policy(6, None), FusedBatchMode::Off);
+    assert_eq!(
+        router_fused_batch_policy(6, None),
+        FusedBatchMode::Qualified(6)
+    );
     assert_eq!(
         router_fused_batch_policy(6, Some("on")),
         FusedBatchMode::All
@@ -1794,12 +1985,19 @@ fn router_fused_batch_policy_defaults_to_qualified_q8_q4_and_honors_override() {
         assert!(!super::router::fused_batch_default(4, tokens, true));
     }
     assert!(!super::router::fused_batch_default(4, 0, true));
-    assert!(!super::router::fused_batch_default(6, 128, true));
+    for tokens in [1, 19, 128, 512, 1024] {
+        assert!(super::router::fused_batch_default(6, tokens, true));
+        assert!(!super::router::fused_batch_default(6, tokens, false));
+    }
+    for tokens in [1025, 2048] {
+        assert!(!super::router::fused_batch_default(6, tokens, true));
+    }
+    assert!(!super::router::fused_batch_default(6, 0, true));
 }
 
 #[test]
-fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
-    assert_eq!(router_cast_cache_policy(6, None), (true, false));
+fn router_cast_cache_policy_scopes_default_decode_cache_to_q4_q6_q8() {
+    assert_eq!(router_cast_cache_policy(6, None), (false, true));
     assert_eq!(router_cast_cache_policy(8, None), (false, true));
     assert_eq!(router_cast_cache_policy(4, None), (false, true));
     assert_eq!(router_cast_cache_policy(8, Some("repeat")), (false, false));
@@ -1808,10 +2006,10 @@ fn router_cast_cache_policy_scopes_default_cache_to_q6_and_q8_q4_decode() {
 }
 
 #[test]
-fn router_gemv_policy_defaults_to_q8_q4_and_honors_override() {
+fn router_gemv_policy_defaults_to_q4_q6_q8_and_honors_override() {
     assert!(router_gemv_policy(8, None));
     assert!(router_gemv_policy(4, None));
-    assert!(!router_gemv_policy(6, None));
+    assert!(router_gemv_policy(6, None));
     assert!(router_gemv_policy(6, Some("on")));
     assert!(!router_gemv_policy(8, Some("off")));
     assert!(!router_gemv_policy(4, Some("repeat")));
@@ -1819,10 +2017,10 @@ fn router_gemv_policy_defaults_to_q8_q4_and_honors_override() {
 }
 
 #[test]
-fn router_fused_select_policy_defaults_to_q8_q4_and_honors_override() {
+fn router_fused_select_policy_defaults_to_q4_q6_q8_and_honors_override() {
     assert!(router_fused_select_policy(8, None));
     assert!(router_fused_select_policy(4, None));
-    assert!(!router_fused_select_policy(6, None));
+    assert!(router_fused_select_policy(6, None));
     assert!(router_fused_select_policy(6, Some("on")));
     assert!(!router_fused_select_policy(8, Some("off")));
     assert!(!router_fused_select_policy(4, Some("repeat")));
@@ -1886,6 +2084,30 @@ fn q8_down_k768_static_matches_stock_bitwise() {
             "ids={ids_values:?}"
         );
     }
+}
+
+#[test]
+fn q6_down_k768_static_matches_stock_bitwise() {
+    let down = grouped_affine_linear_with_seed(192, 2560, 768, 6, 2);
+    let values = (0..8 * 768)
+        .map(|index| ((index * 11 + index / 768 * 23) % 29) as f32 * 0.0625 - 0.875)
+        .collect::<Vec<_>>();
+    let hidden = bf16_array(&values, &[8, 1, 768]);
+    for ids_values in [
+        [0_u32, 1, 17, 63, 64, 127, 128, 191],
+        [7, 7, 191, 0, 191, 5, 5, 2],
+    ] {
+        let ids = Array::from_slice(&ids_values, &[8]);
+        let expected = down.gather_mlx(&hidden, &ids, None, false).unwrap();
+        let actual = down.gather_q6_down_k768(&hidden, &ids).unwrap();
+        assert_same_bf16(&actual, &expected);
+    }
+}
+
+#[test]
+fn q6_down_metal_policy_defaults_on_with_explicit_fallbacks() {
+    assert_default_on_metal_policy(default_on_metal_policy);
+    assert_grouped_down_eligibility(q6_down_metal_eligible, 6, 4);
 }
 
 #[test]
@@ -2362,6 +2584,50 @@ fn m1_shared_fused_forward_matches_separate_paths_bitwise() {
             "bits={bits}"
         );
     }
+}
+
+#[test]
+fn m1_q6_shared_fused_matches_stock_paths_bitwise() {
+    let values = (0..2560)
+        .map(|index| ((index * 11) % 37) as f32 * 0.0625 - 1.0)
+        .collect::<Vec<_>>();
+    let x = bf16_array(&values, &[2560]);
+    let ids = Array::from_slice(&[8_u32, 0, 1, 4, 4, 2, 7, 3], &[8]);
+    let weights = Array::from_slice(
+        &[0.125_f32, 0.25, 0.5, 0.375, 0.75, 0.125, 0.25, 0.125],
+        &[8],
+    );
+    let gate = grouped_affine_linear_with_seed(9, 768, 2560, 6, 0);
+    let up = grouped_affine_linear_with_seed(9, 768, 2560, 6, 1);
+    let down = grouped_affine_linear_with_seed(9, 2560, 768, 6, 2);
+    let shared = Mlp {
+        gate_proj: affine_linear_with_seed(768, 2560, 6, 3),
+        up_proj: affine_linear_with_seed(768, 2560, 6, 4),
+        down_proj: affine_linear_with_seed(2560, 768, 6, 5),
+    };
+    let routed_hidden = GroupedLinear::m1_fused_gate_up(&gate, &up, &x, &ids).unwrap();
+    let routed = down
+        .gather(&routed_hidden.expand_dims(1).unwrap(), &ids, None, false)
+        .unwrap()
+        .reshape(&[8, 2560])
+        .unwrap();
+    let shared_gate = shared.gate_proj.forward_stock(&x).unwrap();
+    let shared_up = shared.up_proj.forward_stock(&x).unwrap();
+    let shared_hidden = clipped_swiglu(&shared_gate, &shared_up).unwrap();
+    let shared_output = shared.down_proj.forward_stock(&shared_hidden).unwrap();
+    let expected = combine_routed_shared_eager(&routed, &weights, &shared_output).unwrap();
+    let experts = grouped_routed_for_test(gate, up, down);
+    let actual = experts
+        .forward_gather_m1_shared_fused(
+            &x,
+            &ids,
+            &weights,
+            &shared.gate_proj,
+            &shared.up_proj,
+            &shared.down_proj,
+        )
+        .unwrap();
+    assert_same_bf16(&actual, &expected);
 }
 
 #[test]
