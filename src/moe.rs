@@ -731,47 +731,10 @@ impl GroupedLinear {
             if cached.as_ref().map(|(bits, variant, _)| (*bits, *variant))
                 != Some((self.bits, coalesced))
             {
-                let (name, header, source) = match (self.bits, coalesced) {
-                    (4, true) => (
-                        "giga_moe_mpp_q4_coalesced",
-                        metal::MPP_Q4_COALESCED_HEADER,
-                        metal::MPP_Q4_COALESCED_OFFSET,
-                    ),
-                    (4, false) => (
-                        "giga_moe_mpp_q4_strided",
-                        metal::MPP_Q4_STRIDED_HEADER,
-                        metal::MPP_Q4_STRIDED_OFFSET,
-                    ),
-                    (6, false) => (
-                        "giga_moe_mpp_q6_strided",
-                        metal::MPP_Q6_STRIDED_HEADER,
-                        metal::MPP_Q6_STRIDED_OFFSET,
-                    ),
-                    (_, true) => (
-                        "giga_moe_mpp_q8_coalesced",
-                        metal::MPP_Q8_COALESCED_HEADER,
-                        metal::MPP_Q8_COALESCED_OFFSET,
-                    ),
-                    _ => (
-                        "giga_moe_mpp_q8_strided",
-                        metal::MPP_Q8_STRIDED_HEADER,
-                        metal::MPP_Q8_STRIDED_OFFSET,
-                    ),
-                };
                 *cached = Some((
                     self.bits,
                     coalesced,
-                    MetalKernel::new(
-                        name,
-                        &["x", "w", "scales", "biases", "offsets"],
-                        &["out"],
-                        source,
-                        MetalKernelOptions {
-                            header: header.to_string(),
-                            ensure_row_contiguous: true,
-                            ..Default::default()
-                        },
-                    )?,
+                    adaptive_mpp_kernel(self.bits, coalesced)?,
                 ));
             }
             let tiles = std::cmp::min(rows, (rows + tile_rows - 1) / tile_rows + experts - 1);
@@ -1855,6 +1818,47 @@ fn mpp_shared_stage_enabled() -> bool {
     })
 }
 
+fn adaptive_mpp_kernel(bits: u8, coalesced: bool) -> Result<MetalKernel> {
+    let (name, header, source) = match (bits, coalesced) {
+        (4, true) => (
+            "giga_moe_mpp_q4_coalesced",
+            metal::MPP_Q4_COALESCED_HEADER,
+            metal::MPP_Q4_COALESCED_OFFSET,
+        ),
+        (4, false) => (
+            "giga_moe_mpp_q4_strided",
+            metal::MPP_Q4_STRIDED_HEADER,
+            metal::MPP_Q4_STRIDED_OFFSET,
+        ),
+        (6, false) => (
+            "giga_moe_mpp_q6_strided",
+            metal::MPP_Q6_STRIDED_HEADER,
+            metal::MPP_Q6_STRIDED_OFFSET,
+        ),
+        (_, true) => (
+            "giga_moe_mpp_q8_coalesced",
+            metal::MPP_Q8_COALESCED_HEADER,
+            metal::MPP_Q8_COALESCED_OFFSET,
+        ),
+        _ => (
+            "giga_moe_mpp_q8_strided",
+            metal::MPP_Q8_STRIDED_HEADER,
+            metal::MPP_Q8_STRIDED_OFFSET,
+        ),
+    };
+    MetalKernel::new(
+        name,
+        &["x", "w", "scales", "biases", "offsets"],
+        &["out"],
+        source,
+        MetalKernelOptions {
+            header: header.to_string(),
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )
+}
+
 fn shared_mpp_kernel(bits: u8, coalesced: bool, swiglu: bool) -> Result<MetalKernel> {
     let (base_name, header, source, call) = match (bits, coalesced) {
         (4, true) => (
@@ -1912,17 +1916,77 @@ fn shared_mpp_kernel(bits: u8, coalesced: bool, swiglu: bool) -> Result<MetalKer
     )
 }
 
-/// Compiles the cold-prefill hybrid MoE templates before the first prompt.
+/// Compiles cold-prefill MoE templates before the first prompt.
 pub(crate) fn prewarm_shared_stage(bits: u8) {
-    if !matches!(bits, 4 | 6 | 8) || !mpp_shared_stage_enabled() || mpp_tile_rows() != 32 {
+    if !matches!(bits, 4 | 6 | 8) {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if let Err(err) = prewarm_shared_stage_inner(bits) {
+        if bits == 4
+            && let Err(err) = prewarm_adaptive_128(bits)
+        {
+            eprintln!("MoE adaptive prewarm failed: {err}");
+        }
+        if mpp_shared_stage_enabled()
+            && mpp_tile_rows() == 32
+            && let Err(err) = prewarm_shared_stage_inner(bits)
+        {
             eprintln!("MoE shared-stage prewarm failed: {err}");
         }
     });
+}
+
+fn prewarm_adaptive_128(bits: u8) -> Result<()> {
+    if mpp_tile_rows() != 32
+        || !(if bits == 4 {
+            mpp_q4_enabled(128)
+        } else if bits == 6 {
+            mpp_q6_enabled(128)
+        } else {
+            mpp_q8_enabled(128)
+        })
+    {
+        return Ok(());
+    }
+    let rows = 128 * EXPERTS_PER_TOKEN as i32;
+    let experts = 192;
+    let sgs = mpp_sgs(128);
+    let coalesced = mpp_coalesced_loader(bits, 128, false);
+    let kernel = adaptive_mpp_kernel(bits, coalesced)?;
+    let x = Array::zeros::<half::bf16>(&[8])?;
+    let scales = Array::zeros::<half::bf16>(&[8])?;
+    let biases = Array::zeros::<half::bf16>(&[8])?;
+    let weight = Array::from_slice(&[0u32; 8], &[8]);
+    let offsets_data = vec![rows as u32; experts as usize];
+    let offsets = Array::from_slice(&offsets_data, &[experts]);
+    for (inputs, outputs) in [(2560, 768), (768, 2560)] {
+        let column_groups = ((outputs / 32) + sgs - 1) / sgs;
+        let result = unsafe {
+            kernel.apply(
+                &[&x, &weight, &scales, &biases, &offsets],
+                &[MetalKernelOutput {
+                    shape: vec![8],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (column_groups * 32 * sgs, 1, 1),
+                (32 * sgs, 1, 1),
+                fast::MetalKernelApplyOptions {
+                    template_args: vec![
+                        ("ROWS".into(), TemplateArg::Int(32)),
+                        ("SGS".into(), TemplateArg::Int(sgs)),
+                        ("K".into(), TemplateArg::Int(inputs)),
+                        ("N".into(), TemplateArg::Int(outputs)),
+                        ("M".into(), TemplateArg::Int(rows)),
+                        ("E".into(), TemplateArg::Int(experts)),
+                    ],
+                    ..Default::default()
+                },
+            )?
+        };
+        transforms::eval(result.iter())?;
+    }
+    Ok(())
 }
 
 fn prewarm_shared_stage_inner(bits: u8) -> Result<()> {

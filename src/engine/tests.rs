@@ -264,6 +264,16 @@ fn joint_weight_evaluation_is_the_default_with_explicit_fallbacks() {
 }
 
 #[test]
+fn load_cache_clear_preserves_q4_with_explicit_overrides() {
+    for bits in [4, 6, 8] {
+        assert!(clear_cache_after_load_policy(bits, Some("load"), false));
+        assert!(!clear_cache_after_load_policy(bits, Some("off"), true));
+        assert_eq!(clear_cache_after_load_policy(bits, None, true), bits != 4);
+        assert!(!clear_cache_after_load_policy(bits, None, false));
+    }
+}
+
+#[test]
 fn wired_limit_defaults_cover_large_high_bit_checkpoints_and_allow_off() {
     const GIB: u64 = 1 << 30;
     assert_eq!(

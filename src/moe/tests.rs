@@ -1016,7 +1016,10 @@ fn mpp_coalesced_loader_gating_matches_qualified_regimes() {
         assert!(!mpp_coalesced_loader(4, tokens, true));
         assert!(!mpp_coalesced_loader(4, tokens, false));
     }
-    assert!(!mpp_coalesced_loader(6, 128, true));
+    for tokens in [128, 512, 1024, 2048] {
+        assert!(!mpp_coalesced_loader(6, tokens, false));
+        assert!(!mpp_coalesced_loader(6, tokens, true));
+    }
     assert!(!mpp_coalesced_loader(8, 64, false));
 }
 

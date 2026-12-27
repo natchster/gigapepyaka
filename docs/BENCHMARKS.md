@@ -4009,3 +4009,28 @@ The cold applerum campaign completed all 30 reports with accepted quiet-run load
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 66.4 | 38.7 |
 
 The fresh warm GigaChat comparisons all favor Gigapepyaka. Fresh cold Q8 also leads every applerum cell, while cold Q4/Q6 prefill and round-trip rows remain slower despite faster fixed64 decode. These cold regressions are release limitations and first-touch investigation targets, not hidden by retaining the older favorable rows.
+
+
+## 1.0.1 Q6 packed-word dequantization and Q4 cold-prefill repair
+
+Q6 dense and grouped-expert MPP now load each 48-byte packed group through three `uint4` loads in adaptive tiles and packed `uint` words in shared segments. Four 24-bit quads are reconstructed from three 32-bit words, then the original four 6-bit extractions, BF16 scale/bias FMA, and MPP accumulation order are retained. Dense/adaptive/shared bitwise tests pass across production shapes, row tails, SGS 1/2/4, and fused SwiGLU. The initial warm-1K same-binary ABBA screen improved 891.7→917.7 tok/s (+2.91%) with exact `cec7aba2...` output.
+
+Final fresh warm rows use two processes with two warmups/two samples per cell and accepted quiet-run loads. All warmup/sample hashes match the established goldens. Raw reports are under `target/q6-next/final101-q6-*` and `release101-q4-*`.
+
+| Model | Warm prefill 128/512/1024/2048, tok/s | Warm TTFT, s | Warm fixed64 decode / round trip, tok/s |
+|---|---|---|---|
+| Q4 | 632.9 / 925.4 / 985.8 / 879.0 | 0.20 / 0.55 / 1.04 / 2.33 | 93.7 / 85.2 |
+| Q6 | 537.8 / 845.0 / 916.2 / 821.3 | 0.24 / 0.61 / 1.12 / 2.49 | 69.9 / 63.9 |
+
+Q4 cold repair preserves the joint-loading cache by default for Q4 (`GIGA_CLEAR_CACHE=load` restores the old cleanup) and prewarms the Q4 adaptive 128-token MoE templates through the same kernel factory used by production. The extra adaptive prewarm is Q4-only: applying it to Q6 depressed warm 1K from 906.9 to 845.0 tok/s despite equal cache totals, and removing it restored 916.0 tok/s. The final Q4 rows pool two fresh processes per size; fixed64 pools two fresh processes. Every output hash is exact.
+
+| Q4 cold cell | Gigapepyaka | Applerum | Gigapepyaka TTFT, s |
+|---|---:|---:|---:|
+| 128 prefill tok/s | **556.5** | 401.0 | 0.23 |
+| 512 prefill tok/s | **901.5** | 670.0 | 0.57 |
+| 1024 prefill tok/s | **974.9** | 731.9 | 1.05 |
+| 2048 prefill tok/s | **899.6** | 740.8 | 2.28 |
+| Fixed64 decode tok/s | **97.4** | 61.4 | 0.10 |
+| Fixed64 round-trip tok/s | **85.3** | 51.4 | 0.10 |
+
+Rejected Q6 candidates remain out of source. Two-phase adjacent-lane loading passed bitwise tests but measured 902.0 versus 914.9 tok/s at warm 1K. SGS=4 measured 908.9 versus 918.7 for SGS=2. Adaptive register prefetch measured 902.0 versus 916.8; half-group decoding 890.8 versus 907.1; double-buffered adaptive staging 838.1 versus 915.5. The older paired-Q6 kernel measured 468.9 versus 535.4 at 128 and 761.0 versus 844.9 at 512. All used exact outputs; rejected binaries and load reports remain under `target/q6-next/`.

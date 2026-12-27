@@ -240,20 +240,33 @@ giga_qmm_mpp_q4_run<RowTile>(
 pub(super) const MPP_Q6_DENSE_HEADER: &str = r#"
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
-inline void giga_qmm_mpp_q6_quad(
+inline void giga_qmm_mpp_q6_quad24(
     threadgroup bfloat* dst,
-    device const uint8_t* q,
+    uint q,
     float scale,
     float bias
 ) {
     float4 values = float4(
-        fma(float(q[0] & 0x3f), scale, bias),
-        fma(float(((q[0] >> 6) & 0x03) | ((q[1] & 0x0f) << 2)), scale, bias),
-        fma(float(((q[1] >> 4) & 0x0f) | ((q[2] & 0x03) << 4)), scale, bias),
-        fma(float((q[2] >> 2) & 0x3f), scale, bias)
+        fma(float(q & 0x3f), scale, bias),
+        fma(float((q >> 6) & 0x3f), scale, bias),
+        fma(float((q >> 12) & 0x3f), scale, bias),
+        fma(float((q >> 18) & 0x3f), scale, bias)
     );
     *reinterpret_cast<threadgroup metal::vec<bfloat, 4>*>(dst) =
         metal::vec<bfloat, 4>(values);
+}
+inline void giga_qmm_mpp_q6_quads4(
+    threadgroup bfloat* dst,
+    uint w0,
+    uint w1,
+    uint w2,
+    float scale,
+    float bias
+) {
+    giga_qmm_mpp_q6_quad24(dst, w0, scale, bias);
+    giga_qmm_mpp_q6_quad24(dst + 4, (w0 >> 24) | (w1 << 8), scale, bias);
+    giga_qmm_mpp_q6_quad24(dst + 8, (w1 >> 16) | (w2 << 16), scale, bias);
+    giga_qmm_mpp_q6_quad24(dst + 12, w2 >> 8, scale, bias);
 }
 template <ushort RowTile>
 __attribute__((always_inline)) inline void giga_qmm_mpp_q6_run(
@@ -295,13 +308,16 @@ __attribute__((always_inline)) inline void giga_qmm_mpp_q6_run(
 #pragma unroll 1
     for (int step = 0; step < groups; ++step) {
         threadgroup bfloat* dst = stage + lane * Stage;
-        device const uint8_t* packed = w_row + step * 48;
+        device const uint4* packed = reinterpret_cast<device const uint4*>(w_row + step * 48);
+        const uint4 p0 = packed[0];
+        const uint4 p1 = packed[1];
+        const uint4 p2 = packed[2];
         const float scale = float(scale_row[step]);
         const float bias = float(bias_row[step]);
-#pragma unroll
-        for (int quad = 0; quad < 16; ++quad) {
-            giga_qmm_mpp_q6_quad(dst + quad * 4, packed + quad * 3, scale, bias);
-        }
+        giga_qmm_mpp_q6_quads4(dst, p0.x, p0.y, p0.z, scale, bias);
+        giga_qmm_mpp_q6_quads4(dst + 16, p0.w, p1.x, p1.y, scale, bias);
+        giga_qmm_mpp_q6_quads4(dst + 32, p1.z, p1.w, p2.x, scale, bias);
+        giga_qmm_mpp_q6_quads4(dst + 48, p2.y, p2.z, p2.w, scale, bias);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         auto as = a.template slice<KS, RowTile>(step * KS, 0);
         op.run(as, b0, acc);
@@ -1251,13 +1267,10 @@ device const uint8_t* w_row = reinterpret_cast<device const uint8_t*>(w) +
 for (int step = 0; step < groups; ++step) {
     threadgroup bfloat* dst = stages + (step & 1) * (Cols * Stage) +
         local_col * Stage + seg * 16u;
-    device const uint8_t* packed = w_row + step * 48;
+    device const uint* packed = reinterpret_cast<device const uint*>(w_row + step * 48);
     const float scale = float(scale_row[step]);
     const float bias = float(bias_row[step]);
-#pragma unroll
-    for (int quad = 0; quad < 4; ++quad) {
-        giga_qmm_mpp_q6_quad(dst + quad * 4, packed + quad * 3, scale, bias);
-    }
+    giga_qmm_mpp_q6_quads4(dst, packed[0], packed[1], packed[2], scale, bias);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto as = a.template slice<KS, RowTile>(step * KS, 0);
     if (step & 1) op.run(as, b1, acc);

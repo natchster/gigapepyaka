@@ -702,7 +702,7 @@ impl GigaChat4 {
             crate::mla::prewarm_dense_attention();
         }
         crate::ops::prewarm_gated_norm();
-        if clear_cache_after_load_enabled() {
+        if clear_cache_after_load_enabled(quantization_bits) {
             mlx_rs::memory::clear_cache()?;
         }
         if quantization_bits == 4 {
@@ -1782,13 +1782,24 @@ fn joint_weight_eval_enabled() -> bool {
     })
 }
 
-fn clear_cache_after_load_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("GIGA_CLEAR_CACHE").as_deref() {
-        Ok("load") => true,
-        Ok("off") => false,
-        _ => joint_weight_eval_enabled(),
-    })
+fn clear_cache_after_load_policy(
+    quantization_bits: u8,
+    value: Option<&str>,
+    joint_weight_eval: bool,
+) -> bool {
+    match value {
+        Some("load") => true,
+        Some("off") => false,
+        _ => quantization_bits != 4 && joint_weight_eval,
+    }
+}
+
+fn clear_cache_after_load_enabled(quantization_bits: u8) -> bool {
+    clear_cache_after_load_policy(
+        quantization_bits,
+        std::env::var("GIGA_CLEAR_CACHE").ok().as_deref(),
+        joint_weight_eval_enabled(),
+    )
 }
 
 fn final_moe_row_pruning_enabled() -> bool {
