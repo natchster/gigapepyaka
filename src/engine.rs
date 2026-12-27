@@ -710,6 +710,7 @@ impl GigaChat4 {
         } else if quantization_bits == 8 {
             crate::ops::prewarm_mpp_q8_dense();
         }
+        crate::moe::prewarm_shared_stage(quantization_bits);
         if layers
             .iter()
             .any(|layer| matches!(layer.attention, Attention::GatedDeltaNet(_)))

@@ -2299,6 +2299,219 @@ __attribute__((always_inline)) inline void giga_moe_mpp_q4_run(
 }
 "#;
 
+pub(super) const MPP_Q8_COALESCED_OFFSET_SHARED: &str = r#"
+// Hybrid row/column schedule: full 32-row tile groups share one double-buffered
+// cooperatively staged weight tile across SGS simdgroups, while remainder and
+// partial row tiles run the existing per-simdgroup adaptive path. One flat task
+// grid keeps the production launch count (total tile bound times column groups).
+constexpr ushort Cols = 32;
+constexpr ushort KS = 32;
+constexpr ushort RowTile = ushort(ROWS);
+constexpr int ColumnTiles = N / 32;
+constexpr int ColumnGroups = (ColumnTiles + SGS - 1) / SGS;
+threadgroup bfloat stages[SGS * 2 * Cols * KS];
+const uint tid = thread_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const int task = int(threadgroup_position_in_grid.x);
+int group = -1;
+int y_row = 0;
+short rows = 0;
+int col_tile = -1;
+bool row_shared = false;
+int tasks_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + int(lane);
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int count = end - start;
+    int nfull = count / int(RowTile);
+    int rem = count - nfull * int(RowTile);
+    int row_groups = nfull / SGS;
+    int rem_tiles = nfull - row_groups * SGS + (rem > 0 ? 1 : 0);
+    int total = row_groups * ColumnTiles + rem_tiles * ColumnGroups;
+    int through = tasks_before + simd_prefix_inclusive_sum(total);
+    ushort owner = ushort(simd_sum(int(through <= task)));
+    if (owner < 32) {
+        group = e + int(owner);
+        int local = task - simd_shuffle(through - total, int(owner));
+        int ostart = simd_shuffle(start, int(owner));
+        int oend = simd_shuffle(end, int(owner));
+        int ocount = oend - ostart;
+        int onfull = ocount / int(RowTile);
+        int orem = ocount - onfull * int(RowTile);
+        int orow_groups = onfull / SGS;
+        int orow_tasks = orow_groups * ColumnTiles;
+        int orem_tiles = onfull - orow_groups * SGS + (orem > 0 ? 1 : 0);
+        if (local < orow_tasks) {
+            row_shared = true;
+            int rg = local / ColumnTiles;
+            col_tile = local - rg * ColumnTiles;
+            y_row = ostart + (rg * SGS + int(sg)) * int(RowTile);
+            rows = short(RowTile);
+        } else if (local < orow_tasks + orem_tiles * ColumnGroups) {
+            int t = local - orow_tasks;
+            int remtile = t / ColumnGroups;
+            int col_group = t - remtile * ColumnGroups;
+            col_tile = col_group * SGS + int(sg);
+            int tile_idx = orow_groups * SGS + remtile;
+            y_row = ostart + tile_idx * int(RowTile);
+            rows = short(min(int(RowTile), oend - y_row));
+        }
+        break;
+    }
+    tasks_before = simd_shuffle(through, 31);
+}
+if (rows == 0) return;
+if (row_shared) {
+    const uint local_col = tid / uint(SGS);
+    const uint seg = tid % uint(SGS);
+    const uint col = uint(col_tile) * 32u + local_col;
+    threadgroup bfloat* stage0 = stages;
+    threadgroup bfloat* stage1 = stages + Cols * KS;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+        stage0, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(
+        stage1, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    auto b1 = bt1.slice<KS, Cols>(0, 0);
+    device bfloat* xp = const_cast<device bfloat*>(x);
+    auto a = tensor(xp + size_t(y_row) * K,
+        dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = a.template slice<KS, RowTile>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    const int groups = K / 64;
+    device const bfloat* scale_row = scales + (size_t(group) * N + col) * groups;
+    device const bfloat* bias_row = biases + (size_t(group) * N + col) * groups;
+    device const uint* w_row = w + (size_t(group) * N + col) * (K / 4);
+    device const uint2* w2 = reinterpret_cast<device const uint2*>(w_row);
+    device const uint4* w4 = reinterpret_cast<device const uint4*>(w_row);
+    uint2 cur2 = uint2(0);
+    uint4 cur4 = uint4(0);
+    if constexpr (SGS == 4) cur2 = w2[seg];
+    else cur4 = w4[seg];
+    float cur_scale = float(scale_row[0]);
+    float cur_bias = float(bias_row[0]);
+    constexpr uint SegValues = KS / uint(SGS);
+    constexpr int steps = K / 32;
+#pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        threadgroup bfloat* dst = ((step & 1) ? stage1 : stage0) +
+            local_col * KS + seg * SegValues;
+        float4 scale4 = float4(cur_scale);
+        float4 bias4 = float4(cur_bias);
+        if constexpr (SGS == 4) {
+            giga_moe_mpp_q8_word(dst + 0, cur2.x, scale4, bias4);
+            giga_moe_mpp_q8_word(dst + 4, cur2.y, scale4, bias4);
+        } else {
+            giga_moe_mpp_q8_word(dst + 0, cur4.x, scale4, bias4);
+            giga_moe_mpp_q8_word(dst + 4, cur4.y, scale4, bias4);
+            giga_moe_mpp_q8_word(dst + 8, cur4.z, scale4, bias4);
+            giga_moe_mpp_q8_word(dst + 12, cur4.w, scale4, bias4);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (step + 1 < steps) {
+            const int next = step + 1;
+            if constexpr (SGS == 4) cur2 = w2[next * 4 + int(seg)];
+            else cur4 = w4[next * 2 + int(seg)];
+            cur_scale = float(scale_row[next >> 1]);
+            cur_bias = float(bias_row[next >> 1]);
+        }
+        auto as = a.template slice<KS, RowTile>(step * KS, 0);
+        if (step & 1) op.run(as, b1, acc);
+        else op.run(as, b0, acc);
+    }
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        out[size_t(y_row + r) * N + uint(col_tile) * 32u + uint(c)] = bfloat(float(acc[i]));
+    }
+} else {
+    if (col_tile < 0 || col_tile >= ColumnTiles) return;
+    threadgroup bfloat* stage = stages + sg * (2 * Cols * KS);
+    device bfloat* xp = const_cast<device bfloat*>(x);
+__ADAPTIVE_CALL__
+}
+"#;
+
+pub(super) const MPP_Q8_SHARED_CALL_COALESCED: &str = r#"
+    if (rows <= 8) {
+        giga_moe_mpp_q8_run<8, K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    } else if (rows <= 16) {
+        giga_moe_mpp_q8_run<16, K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    } else if (ROWS > 24 && rows <= 24) {
+        giga_moe_mpp_q8_run<24, K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    } else {
+        giga_moe_mpp_q8_run<ushort(ROWS), K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    }
+"#;
+
+pub(super) const MPP_Q8_SHARED_CALL_STRIDED: &str = r#"
+    const int column = col_tile * 32 + int(lane);
+    if (rows <= 8) {
+        giga_moe_mpp_q8_run<8, K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else if (rows <= 16) {
+        giga_moe_mpp_q8_run<16, K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else if (ROWS > 24 && rows <= 24) {
+        giga_moe_mpp_q8_run<24, K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else {
+        giga_moe_mpp_q8_run<ushort(ROWS), K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    }
+"#;
+
+pub(super) const MPP_Q4_SHARED_CALL_COALESCED: &str = r#"
+    if (rows <= 8) {
+        giga_moe_mpp_q4_run<8, K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    } else if (rows <= 16) {
+        giga_moe_mpp_q4_run<16, K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    } else if (ROWS > 24 && rows <= 24) {
+        giga_moe_mpp_q4_run<24, K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    } else {
+        giga_moe_mpp_q4_run<ushort(ROWS), K, N>(
+            xp, w, scales, biases, out, stage, group, col_tile, y_row, int(rows), lane);
+    }
+"#;
+
+pub(super) const MPP_Q4_SHARED_CALL_STRIDED: &str = r#"
+    const int column = col_tile * 32 + int(lane);
+    if (rows <= 8) {
+        giga_moe_mpp_q4_run<8, K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else if (rows <= 16) {
+        giga_moe_mpp_q4_run<16, K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else if (ROWS > 24 && rows <= 24) {
+        giga_moe_mpp_q4_run<24, K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    } else {
+        giga_moe_mpp_q4_run<ushort(ROWS), K, N>(
+            xp, w, scales, biases, out, stage, group, column, col_tile, y_row, int(rows), lane);
+    }
+"#;
+
 pub(super) const MPP_Q8_COALESCED_OFFSET: &str = r#"
 // Scheduling and affine tile shape follow the offset-down kernel above; weight
 // dequantization stages bfloat values and feeds MPP matmul2d bfloat tensor
@@ -2349,6 +2562,149 @@ if (rows <= 8) {
     giga_moe_mpp_q8_run<24, K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
 } else {
     giga_moe_mpp_q8_run<ushort(ROWS), K, N>(xp, w, scales, biases, out, stage, group, int(col_tile), y_row, int(rows), lane);
+}
+"#;
+
+pub(super) const MPP_Q4_COALESCED_OFFSET_SHARED: &str = r#"
+// Affine Q4 hybrid row/column schedule matching MPP_Q4_COALESCED_OFFSET.
+constexpr ushort Cols = 32;
+constexpr ushort KS = 64;
+constexpr ushort Stage = KS + 4;
+constexpr ushort RowTile = ushort(ROWS);
+constexpr int ColumnTiles = N / 32;
+constexpr int ColumnGroups = (ColumnTiles + SGS - 1) / SGS;
+threadgroup bfloat stages[SGS * Cols * Stage];
+const uint tid = thread_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const int task = int(threadgroup_position_in_grid.x);
+int group = -1;
+int y_row = 0;
+short rows = 0;
+int col_tile = -1;
+bool row_shared = false;
+int tasks_before = 0;
+for (int e = 0; e < E; e += 32) {
+    int g = e + int(lane);
+    int start = M;
+    int end = M;
+    if (g < E) {
+        start = offsets[g];
+        end = g + 1 < E ? offsets[g + 1] : M;
+    }
+    int count = end - start;
+    int nfull = count / int(RowTile);
+    int rem = count - nfull * int(RowTile);
+    int row_groups = nfull / SGS;
+    int rem_tiles = nfull - row_groups * SGS + (rem > 0 ? 1 : 0);
+    int total = row_groups * ColumnTiles + rem_tiles * ColumnGroups;
+    int through = tasks_before + simd_prefix_inclusive_sum(total);
+    ushort owner = ushort(simd_sum(int(through <= task)));
+    if (owner < 32) {
+        group = e + int(owner);
+        int local = task - simd_shuffle(through - total, int(owner));
+        int ostart = simd_shuffle(start, int(owner));
+        int oend = simd_shuffle(end, int(owner));
+        int ocount = oend - ostart;
+        int onfull = ocount / int(RowTile);
+        int orem = ocount - onfull * int(RowTile);
+        int orow_groups = onfull / SGS;
+        int orow_tasks = orow_groups * ColumnTiles;
+        int orem_tiles = onfull - orow_groups * SGS + (orem > 0 ? 1 : 0);
+        if (local < orow_tasks) {
+            row_shared = true;
+            int rg = local / ColumnTiles;
+            col_tile = local - rg * ColumnTiles;
+            y_row = ostart + (rg * SGS + int(sg)) * int(RowTile);
+            rows = short(RowTile);
+        } else if (local < orow_tasks + orem_tiles * ColumnGroups) {
+            int t = local - orow_tasks;
+            int remtile = t / ColumnGroups;
+            int col_group = t - remtile * ColumnGroups;
+            col_tile = col_group * SGS + int(sg);
+            int tile_idx = orow_groups * SGS + remtile;
+            y_row = ostart + tile_idx * int(RowTile);
+            rows = short(min(int(RowTile), oend - y_row));
+        }
+        break;
+    }
+    tasks_before = simd_shuffle(through, 31);
+}
+if (rows == 0) return;
+if (row_shared) {
+    const uint local_col = tid / uint(SGS);
+    const uint seg = tid % uint(SGS);
+    const uint col = uint(col_tile) * 32u + local_col;
+    threadgroup bfloat* stage0 = stages;
+    threadgroup bfloat* stage1 = stages + Cols * Stage;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(
+        stage0, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(
+        stage1, dextents<int, 2>{KS, Cols}, array<int, 2>{1, Stage});
+    auto b0 = bt0.slice<KS, Cols>(0, 0);
+    auto b1 = bt1.slice<KS, Cols>(0, 0);
+    device bfloat* xp = const_cast<device bfloat*>(x);
+    auto a = tensor(xp + size_t(y_row) * K,
+        dextents<int, 2>{K, int(RowTile)}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(RowTile, Cols, KS, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = a.template slice<KS, RowTile>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    const int groups = K / 64;
+    device const bfloat* scale_row = scales + (size_t(group) * N + col) * groups;
+    device const bfloat* bias_row = biases + (size_t(group) * N + col) * groups;
+    device const uint* w_row = w + (size_t(group) * N + col) * (K / 8);
+    device const uint2* w2 = reinterpret_cast<device const uint2*>(w_row);
+    device const uint4* w4 = reinterpret_cast<device const uint4*>(w_row);
+    uint2 cur2 = uint2(0);
+    uint4 cur4 = uint4(0);
+    if constexpr (SGS == 4) cur2 = w2[seg];
+    else cur4 = w4[seg];
+    float cur_scale = float(scale_row[0]);
+    float cur_bias = float(bias_row[0]);
+    constexpr uint SegValues = KS / uint(SGS);
+    const int steps = K / 64;
+#pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        threadgroup bfloat* dst = ((step & 1) ? stage1 : stage0) +
+            local_col * Stage + seg * SegValues;
+        if constexpr (SGS == 4) {
+            giga_moe_mpp_q4_word(dst + 0, cur2.x, cur_scale, cur_bias);
+            giga_moe_mpp_q4_word(dst + 8, cur2.y, cur_scale, cur_bias);
+        } else {
+            giga_moe_mpp_q4_word(dst + 0, cur4.x, cur_scale, cur_bias);
+            giga_moe_mpp_q4_word(dst + 8, cur4.y, cur_scale, cur_bias);
+            giga_moe_mpp_q4_word(dst + 16, cur4.z, cur_scale, cur_bias);
+            giga_moe_mpp_q4_word(dst + 24, cur4.w, cur_scale, cur_bias);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (step + 1 < steps) {
+            const int next = step + 1;
+            if constexpr (SGS == 4) cur2 = w2[next * 4 + int(seg)];
+            else cur4 = w4[next * 2 + int(seg)];
+            cur_scale = float(scale_row[next]);
+            cur_bias = float(bias_row[next]);
+        }
+        auto as = a.template slice<KS, RowTile>(step * KS, 0);
+        if (step & 1) op.run(as, b1, acc);
+        else op.run(as, b0, acc);
+    }
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto index = acc.get_multidimensional_index(i);
+        const int r = int(index[1]);
+        const int c = int(index[0]);
+        out[size_t(y_row + r) * N + uint(col_tile) * 32u + uint(c)] = bfloat(float(acc[i]));
+    }
+} else {
+    if (col_tile < 0 || col_tile >= ColumnTiles) return;
+    threadgroup bfloat* stage = stages + sg * (Cols * Stage);
+    device bfloat* xp = const_cast<device bfloat*>(x);
+__ADAPTIVE_CALL__
 }
 "#;
 

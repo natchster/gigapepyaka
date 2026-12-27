@@ -1105,18 +1105,18 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
             ? log_decay_[thread_index_in_simdgroup * Hv]                            \
             : 0.0f;                                                                \
         float gamma_val = simd_prefix_inclusive_sum(g_val);                         \
-        if (thread_index_in_simdgroup < C) {                                        \
-            gamma[thread_index_in_simdgroup] = gamma_val;                           \
-        }                                                                          \
-        simdgroup_barrier(mem_flags::mem_threadgroup);                              \
-        float gamma_fm = metal::fast::exp(gamma[fm]);                               \
+        float gamma_fm_val = simd_shuffle(gamma_val, ushort(fm));                   \
+        float gamma_fn_val = simd_shuffle(gamma_val, ushort(fn));                   \
+        float gamma_fn1_val = simd_shuffle(gamma_val, ushort(fn + 1));              \
+        float gamma_C_val = simd_shuffle(gamma_val, ushort(C - 1));                 \
+        float gamma_fm = metal::fast::exp(gamma_fm_val);                            \
         float gamma_fmdfn = metal::fast::exp(                                       \
-            metal::min(gamma[fm] - gamma[fn], 0.0f));                               \
+            metal::min(gamma_fm_val - gamma_fn_val, 0.0f));                         \
         float gamma_fmdfn1 = metal::fast::exp(                                      \
-            metal::min(gamma[fm] - gamma[fn + 1], 0.0f));                           \
-        float gamma_Cdfn = metal::fast::exp(gamma[C - 1] - gamma[fn]);              \
-        float gamma_Cdfn1 = metal::fast::exp(gamma[C - 1] - gamma[fn + 1]);         \
-        float gamma_C = metal::fast::exp(gamma[C - 1]);                             \
+            metal::min(gamma_fm_val - gamma_fn1_val, 0.0f));                        \
+        float gamma_Cdfn = metal::fast::exp(gamma_C_val - gamma_fn_val);            \
+        float gamma_Cdfn1 = metal::fast::exp(gamma_C_val - gamma_fn1_val);          \
+        float gamma_C = metal::fast::exp(gamma_C_val);                              \
         float beta_fm = fm < valid_rows                                             \
             ? static_cast<float>(beta_[fm * Hv])                                    \
             : 0.0f;                                                                 \
@@ -1145,8 +1145,8 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
                 simdgroup_multiply_accumulate(                                      \
                     Tinv_shared_mat, Tinv_shared_mat, P, Tinv_shared_mat);          \
             }                                                                       \
-            shared_tinv[lane * 2 + 0] = GIGA_AT(Tinv_shared_mat, 0);               \
-            shared_tinv[lane * 2 + 1] = GIGA_AT(Tinv_shared_mat, 1);               \
+            shared_tinv[lane] = GIGA_AT(Tinv_shared_mat, 0);                       \
+            shared_tinv[32 + lane] = GIGA_AT(Tinv_shared_mat, 1);                  \
         }                                                                          \
         if (sg == 1) {                                                              \
             QKt_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                \
@@ -1157,13 +1157,13 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
                 simdgroup_multiply_accumulate(QKt_tile, Q_tile, K_tile, QKt_tile);  \
             }                                                                       \
             GIGA_SCALE_TRI(QKt_tile, gamma_fmdfn, gamma_fmdfn1)                     \
-            shared_qkt[(SLOT) * 64 + lane * 2 + 0] = GIGA_AT(QKt_tile, 0);          \
-            shared_qkt[(SLOT) * 64 + lane * 2 + 1] = GIGA_AT(QKt_tile, 1);          \
+            shared_qkt[(SLOT) * 64 + lane] = GIGA_AT(QKt_tile, 0);                 \
+            shared_qkt[(SLOT) * 64 + 32 + lane] = GIGA_AT(QKt_tile, 1);            \
         }                                                                          \
         threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         simdgroup_float8x8 Tinv;                                                    \
-        GIGA_AT(Tinv, 0) = shared_tinv[lane * 2 + 0];                               \
-        GIGA_AT(Tinv, 1) = shared_tinv[lane * 2 + 1];                               \
+        GIGA_AT(Tinv, 0) = shared_tinv[lane];                                       \
+        GIGA_AT(Tinv, 1) = shared_tinv[32 + lane];                                  \
         const int tiles_per_sg = (Dk / 8) / SGS;                                    \
         const int tile_base = int(sg) * tiles_per_sg;                               \
         for (int ti = 0; ti < tiles_per_sg; ++ti) {                                 \
@@ -1173,16 +1173,16 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
             GIGA_SCALE(K_tile, beta_fm)                                             \
             simdgroup_multiply(W_tile, Tinv, K_tile);                               \
             GIGA_SCALE(W_tile, gamma_fm)                                            \
-            shared_w[tile_idx * 64 + lane * 2 + 0] = GIGA_AT(W_tile, 0);            \
-            shared_w[tile_idx * 64 + lane * 2 + 1] = GIGA_AT(W_tile, 1);            \
+            shared_w[tile_idx * 64 + lane] = GIGA_AT(W_tile, 0);                   \
+            shared_w[tile_idx * 64 + 32 + lane] = GIGA_AT(W_tile, 1);              \
         }                                                                          \
         GIGA_SCALE_TRI(Tinv, gamma_fmdfn, gamma_fmdfn1)                             \
         threadgroup_barrier(mem_flags::mem_threadgroup);                            \
         WS_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);                     \
         _Pragma("unroll")                                                           \
         for (int kk = 0; kk < Dk; kk += 8) {                                        \
-            GIGA_AT(W_tile, 0) = shared_w[(kk / 8) * 64 + lane * 2 + 0];            \
-            GIGA_AT(W_tile, 1) = shared_w[(kk / 8) * 64 + lane * 2 + 1];            \
+            GIGA_AT(W_tile, 0) = shared_w[(kk / 8) * 64 + lane];                   \
+            GIGA_AT(W_tile, 1) = shared_w[(kk / 8) * 64 + 32 + lane];              \
             simdgroup_multiply_accumulate(WS_tile, W_tile, S_tile[kk / 8], WS_tile); \
         }                                                                          \
         GIGA_LOAD_M(V_tile, v_, Dv * Hv, B)                                         \
@@ -1196,8 +1196,8 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
             GIGA_SCALE(Q_tile, gamma_fm)                                            \
             simdgroup_multiply_accumulate(tmp_tile, Q_tile, S_tile[kk / 8], tmp_tile); \
         }                                                                          \
-        GIGA_AT(QKt_tile, 0) = shared_qkt[(SLOT) * 64 + lane * 2 + 0];              \
-        GIGA_AT(QKt_tile, 1) = shared_qkt[(SLOT) * 64 + lane * 2 + 1];              \
+        GIGA_AT(QKt_tile, 0) = shared_qkt[(SLOT) * 64 + lane];                     \
+        GIGA_AT(QKt_tile, 1) = shared_qkt[(SLOT) * 64 + 32 + lane];                \
         simdgroup_multiply_accumulate(out_tile, QKt_tile, delta_tile, tmp_tile);    \
         if (fm < valid_rows) {                                                       \
             y_[fm * Hv * Dv + fn] = GIGA_AT(out_tile, 0) / metal::sqrt(float(Dk));  \
@@ -1224,7 +1224,6 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
     const short fn = (qid & 2) * 2 + (thread_index_in_simdgroup % 2) * 2;
     const int dv_idx = thread_position_in_grid.y * C;
     const uint lane = thread_index_in_simdgroup;
-    const uint sg_id = thread_position_in_threadgroup.y;
 
     auto q_ = q + hv_idx * Dk;
     auto k_ = k + hv_idx * Dk;
@@ -1236,11 +1235,10 @@ pub(super) const CHUNKED_RECURRENT_PREFILL_C8_SHARED: &str = r#"
     auto o_state = state_out + hv_idx * Dk * Dv + dv_idx;
 
     simdgroup_float8x8 S_tile[Dk / 8];
+    // Shared tiles use lane-major storage: element 0 at [lane], element 1 at [32 + lane].
     threadgroup float shared_tinv[64];
     threadgroup float shared_qkt[2 * 64];
     threadgroup float shared_w[(Dk / 8) * 64];
-    threadgroup float gamma_all[C * SGS];
-    threadgroup float* gamma = gamma_all + sg_id * C;
     simdgroup_float8x8 I_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);
     GIGA_AT(I_tile, 0) = fm == fn ? 1.0f : 0.0f;
     GIGA_AT(I_tile, 1) = fm == fn + 1 ? 1.0f : 0.0f;

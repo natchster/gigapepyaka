@@ -825,6 +825,59 @@ fn expert_mpp_q4_offset_matches_stock_bitwise() {
     assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 2, true), (32, 4, true)], true);
     assert_mpp_offset_matches_mlx(&linear, &ids, &[(32, 4, true)], false);
 }
+#[test]
+fn expert_mpp_shared_offset_matches_mpp_bitwise() {
+    for bits in [8u8, 4] {
+        for (experts, outputs, inputs) in [(7usize, 128usize, 192usize), (65, 96, 192)] {
+            let linear =
+                grouped_affine_linear_with_seed(experts, outputs, inputs, bits as usize, 0);
+            let row_cases: &[usize] = if experts == 65 { &[257] } else { &[63, 257] };
+            let configs: &[(i32, bool)] = if experts == 65 {
+                &[(4, true), (2, true)]
+            } else {
+                &[(4, true), (2, true), (4, false)]
+            };
+            for &rows in row_cases {
+                let values = (0..rows * inputs)
+                    .map(|index| ((index * 11 + index / inputs * 23) % 29) as f32 * 0.0625 - 0.875)
+                    .collect::<Vec<_>>();
+                let x = bf16_array(&values, &[rows as i32, 1, inputs as i32]);
+                let distributed = (0..rows)
+                    .map(|row| ((row * 37 + row / 3 + row / 71 * 5) % experts) as u32)
+                    .collect::<Vec<_>>();
+                let mid = (experts / 2 + 1) as u32;
+                let last = (experts - 1) as u32;
+                let mut concentrated = vec![1u32; rows * 2 / 3];
+                concentrated.extend(std::iter::repeat_n(mid, (rows / 4).max(1)));
+                concentrated.resize(rows, last);
+                for mut ids in [distributed, concentrated] {
+                    ids.sort_unstable();
+                    let ids_array = Array::from_slice(&ids, &[rows as i32]);
+                    let offsets = expert_offsets(&ids_array, experts as i32).unwrap();
+                    for &(sgs, coalesced) in configs {
+                        if rows == 63 && !coalesced {
+                            continue;
+                        }
+                        let expected = linear
+                            .gather_mpp_offset(&x, &ids_array, 32, sgs, Some(&offsets), coalesced)
+                            .unwrap();
+                        let actual = linear
+                            .gather_mpp_offset_shared(
+                                &x,
+                                &ids_array,
+                                32,
+                                sgs,
+                                Some(&offsets),
+                                coalesced,
+                            )
+                            .unwrap();
+                        assert_same_bf16(&actual, &expected);
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn mpp_coalesced_loader_gating_matches_qualified_regimes() {
@@ -844,6 +897,25 @@ fn mpp_coalesced_loader_gating_matches_qualified_regimes() {
     }
     assert!(!mpp_coalesced_loader(6, 128, true));
     assert!(!mpp_coalesced_loader(8, 64, false));
+}
+
+#[test]
+fn mpp_shared_stage_policy_and_eligibility() {
+    assert!(mpp_shared_stage_policy(None));
+    for disabled in ["off", "0", "false", "none", "stock", "legacy", "mlx"] {
+        assert!(!mpp_shared_stage_policy(Some(disabled)));
+    }
+    assert!(mpp_shared_stage_policy(Some("on")));
+    for bits in [4, 8] {
+        for sgs in [2, 4] {
+            assert!(mpp_shared_stage_eligible(bits, 512, 32, sgs));
+            assert!(mpp_shared_stage_eligible(bits, 2048, 32, sgs));
+        }
+    }
+    assert!(!mpp_shared_stage_eligible(8, 128, 32, 2));
+    assert!(!mpp_shared_stage_eligible(6, 1024, 32, 4));
+    assert!(!mpp_shared_stage_eligible(8, 1024, 24, 4));
+    assert!(!mpp_shared_stage_eligible(8, 1024, 32, 1));
 }
 
 #[test]

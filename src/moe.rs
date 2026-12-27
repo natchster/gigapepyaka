@@ -603,14 +603,20 @@ impl GroupedLinear {
     ) -> Result<Array> {
         let tokens = ids.shape()[0] / EXPERTS_PER_TOKEN as i32;
         let coalesced = mpp_coalesced_loader(self.bits, tokens, warm_prefill);
-        self.gather_mpp_offset(
-            x,
-            ids,
-            tile_rows,
-            mpp_sgs(tokens),
-            shared_offsets,
-            coalesced,
-        )
+        let sgs = mpp_sgs(tokens);
+        if mpp_shared_stage_enabled()
+            && mpp_shared_stage_eligible(self.bits, tokens, tile_rows, sgs)
+        {
+            return self.gather_mpp_offset_shared(
+                x,
+                ids,
+                tile_rows,
+                sgs,
+                shared_offsets,
+                coalesced,
+            );
+        }
+        self.gather_mpp_offset(x, ids, tile_rows, sgs, shared_offsets, coalesced)
     }
 
     fn gather_mpp_offset(
@@ -726,6 +732,93 @@ impl GroupedLinear {
                 )?
             };
             Ok(outputs.remove(0))
+        })
+    }
+
+    fn gather_mpp_offset_shared(
+        &self,
+        x: &Array,
+        ids: &Array,
+        tile_rows: i32,
+        sgs: i32,
+        shared_offsets: Option<&Array>,
+        coalesced: bool,
+    ) -> Result<Array> {
+        let rows = ids.shape()[0];
+        let experts = self.weight.shape()[0];
+        let outputs = self.weight.shape()[1];
+        let inputs = x.shape().last().copied().unwrap_or(0);
+        if !matches!(self.bits, 4 | 8)
+            || !matches!(tile_rows, 8 | 16 | 24 | 32)
+            || !matches!(sgs, 2 | 4)
+            || x.ndim() != 3
+            || x.shape() != [rows, 1, inputs]
+            || x.dtype() != Dtype::Bfloat16
+            || ids.ndim() != 1
+            || ids.dtype() != Dtype::Uint32
+            || self.weight.shape() != [experts, outputs, inputs * i32::from(self.bits) / 32]
+            || self.scales.shape() != [experts, outputs, inputs / 64]
+            || self.biases.shape() != self.scales.shape()
+            || self.scales.dtype() != Dtype::Bfloat16
+            || self.biases.dtype() != Dtype::Bfloat16
+            || rows < tile_rows
+            || inputs % 64 != 0
+            || outputs % 32 != 0
+        {
+            return Err(Exception::custom(
+                "expert-offset shared MPP requires aligned shapes",
+            ));
+        }
+        let offsets = match shared_offsets {
+            Some(offsets) => offsets.clone(),
+            None => expert_offsets(ids, experts)?,
+        };
+        thread_local! {
+            static KERNELS: RefCell<Vec<(u8, bool, MetalKernel)>> = const { RefCell::new(Vec::new()) };
+        }
+        KERNELS.with(|cached| {
+            let mut cached = cached.borrow_mut();
+            if !cached
+                .iter()
+                .any(|(bits, loader, _)| *bits == self.bits && *loader == coalesced)
+            {
+                cached.push((
+                    self.bits,
+                    coalesced,
+                    shared_mpp_kernel(self.bits, coalesced)?,
+                ));
+            }
+            let kernel = &cached
+                .iter()
+                .find(|(bits, loader, _)| *bits == self.bits && *loader == coalesced)
+                .ok_or_else(|| Exception::custom("missing shared MPP kernel"))?
+                .2;
+            let tiles = std::cmp::min(rows, (rows + tile_rows - 1) / tile_rows + experts - 1);
+            let column_groups = ((outputs / 32) + sgs - 1) / sgs;
+            let tasks = tiles * column_groups;
+            let mut outputs_array = unsafe {
+                kernel.apply(
+                    &[x, &self.weight, &self.scales, &self.biases, &offsets],
+                    &[MetalKernelOutput {
+                        shape: vec![rows, 1, outputs],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (tasks * 32 * sgs, 1, 1),
+                    (32 * sgs, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("ROWS".into(), TemplateArg::Int(tile_rows)),
+                            ("SGS".into(), TemplateArg::Int(sgs)),
+                            ("K".into(), TemplateArg::Int(inputs)),
+                            ("N".into(), TemplateArg::Int(outputs)),
+                            ("M".into(), TemplateArg::Int(rows)),
+                            ("E".into(), TemplateArg::Int(experts)),
+                        ],
+                        ..Default::default()
+                    },
+                )?
+            };
+            Ok(outputs_array.remove(0))
         })
     }
 
@@ -1586,6 +1679,133 @@ fn mpp_q8_enabled(tokens: i32) -> bool {
 // Coalesced adjacent-lane loading is qualified for Q8 128/512 warm and cold prefill,
 // Q8 warm 1024, and Q4 warm 128; Q8 cold 1024 (not repeatable), 2048, Q4 warm 512
 // (neutral/mixed), and other Q4 cells retain the strided loader.
+fn mpp_shared_stage_policy(value: Option<&str>) -> bool {
+    !matches!(
+        value,
+        Some("off" | "0" | "false" | "none" | "stock" | "legacy" | "mlx")
+    )
+}
+
+fn mpp_shared_stage_eligible(bits: u8, tokens: i32, tile_rows: i32, sgs: i32) -> bool {
+    matches!(bits, 4 | 8) && tile_rows == 32 && tokens >= 512 && matches!(sgs, 2 | 4)
+}
+
+fn mpp_shared_stage_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        mpp_shared_stage_policy(std::env::var("GIGA_MOE_SHARED_STAGE").ok().as_deref())
+    })
+}
+
+fn shared_mpp_kernel(bits: u8, coalesced: bool) -> Result<MetalKernel> {
+    let (name, header, source, call) = match (bits, coalesced) {
+        (4, true) => (
+            "giga_moe_mpp_q4_shared_coalesced_offset",
+            metal::MPP_Q4_COALESCED_HEADER,
+            metal::MPP_Q4_COALESCED_OFFSET_SHARED,
+            metal::MPP_Q4_SHARED_CALL_COALESCED,
+        ),
+        (4, false) => (
+            "giga_moe_mpp_q4_shared_strided_offset",
+            metal::MPP_Q4_STRIDED_HEADER,
+            metal::MPP_Q4_COALESCED_OFFSET_SHARED,
+            metal::MPP_Q4_SHARED_CALL_STRIDED,
+        ),
+        (_, true) => (
+            "giga_moe_mpp_q8_shared_coalesced_offset",
+            metal::MPP_Q8_COALESCED_HEADER,
+            metal::MPP_Q8_COALESCED_OFFSET_SHARED,
+            metal::MPP_Q8_SHARED_CALL_COALESCED,
+        ),
+        _ => (
+            "giga_moe_mpp_q8_shared_strided_offset",
+            metal::MPP_Q8_STRIDED_HEADER,
+            metal::MPP_Q8_COALESCED_OFFSET_SHARED,
+            metal::MPP_Q8_SHARED_CALL_STRIDED,
+        ),
+    };
+    let source = source.replace("__ADAPTIVE_CALL__", call);
+    MetalKernel::new(
+        name,
+        &["x", "w", "scales", "biases", "offsets"],
+        &["out"],
+        &source,
+        MetalKernelOptions {
+            header: header.to_string(),
+            ensure_row_contiguous: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// Compiles the cold-prefill hybrid MoE templates before the first prompt.
+pub(crate) fn prewarm_shared_stage(bits: u8) {
+    if !matches!(bits, 4 | 8) || !mpp_shared_stage_enabled() || mpp_tile_rows() != 32 {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Err(err) = prewarm_shared_stage_inner(bits) {
+            eprintln!("MoE shared-stage prewarm failed: {err}");
+        }
+    });
+}
+
+fn prewarm_shared_stage_inner(bits: u8) -> Result<()> {
+    let tile_rows = 32;
+    let experts = 192;
+    for tokens in [512, 1024, 2048] {
+        if !(if bits == 4 {
+            mpp_q4_enabled(tokens)
+        } else {
+            mpp_q8_enabled(tokens)
+        }) {
+            continue;
+        }
+        let sgs = mpp_sgs(tokens);
+        if !mpp_shared_stage_eligible(bits, tokens, tile_rows, sgs) {
+            continue;
+        }
+        let rows = tokens * EXPERTS_PER_TOKEN as i32;
+        let coalesced = mpp_coalesced_loader(bits, tokens, false);
+        let kernel = shared_mpp_kernel(bits, coalesced)?;
+        // Dummy buffers stay on MLX's device-pointer path (size >= 8); all
+        // expert ranges are empty so the launch returns before reading weights.
+        let x = Array::zeros::<half::bf16>(&[8])?;
+        let scales = Array::zeros::<half::bf16>(&[8])?;
+        let biases = Array::zeros::<half::bf16>(&[8])?;
+        let weight = Array::from_slice(&[0u32; 8], &[8]);
+        let offsets_data = vec![rows as u32; experts as usize];
+        let offsets = Array::from_slice(&offsets_data, &[experts]);
+        for (inputs, outputs) in [(2560, 768), (768, 2560)] {
+            let result = unsafe {
+                kernel.apply(
+                    &[&x, &weight, &scales, &biases, &offsets],
+                    &[MetalKernelOutput {
+                        shape: vec![8],
+                        dtype: Dtype::Bfloat16,
+                    }],
+                    (32 * sgs, 1, 1),
+                    (32 * sgs, 1, 1),
+                    fast::MetalKernelApplyOptions {
+                        template_args: vec![
+                            ("ROWS".into(), TemplateArg::Int(tile_rows)),
+                            ("SGS".into(), TemplateArg::Int(sgs)),
+                            ("K".into(), TemplateArg::Int(inputs)),
+                            ("N".into(), TemplateArg::Int(outputs)),
+                            ("M".into(), TemplateArg::Int(rows)),
+                            ("E".into(), TemplateArg::Int(experts)),
+                        ],
+                        ..Default::default()
+                    },
+                )
+            }?;
+            transforms::eval(result.iter())?;
+        }
+    }
+    Ok(())
+}
+
 fn mpp_coalesced_loader(bits: u8, tokens: i32, warm_prefill: bool) -> bool {
     match bits {
         8 => matches!(tokens, 128 | 512) || (warm_prefill && tokens == 1024),
