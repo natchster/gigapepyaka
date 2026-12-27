@@ -116,27 +116,56 @@ fn grouped_q8_linear(experts: usize, rows: usize, inputs: usize) -> GroupedLinea
 }
 
 fn packed_grouped_q8_weights(experts: usize, rows: usize, inputs: usize, seed: usize) -> Vec<u32> {
-    assert_eq!(inputs % 4, 0);
-    let mut packed = Vec::with_capacity(experts * rows * inputs / 4);
-    for expert in 0..experts {
-        for row in 0..rows {
-            let global_row = expert * rows + row;
-            let base = global_row * inputs * 37 + global_row * 29 + expert * 61 + seed * 43;
-            let mut value = (base & 0xff) as u32;
-            for _ in 0..inputs / 4 {
-                let b0 = value;
-                value = (value + 37) & 0xff;
-                let b1 = value;
-                value = (value + 37) & 0xff;
-                let b2 = value;
-                value = (value + 37) & 0xff;
-                let b3 = value;
-                value = (value + 37) & 0xff;
-                packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    packed_grouped_affine_weights(experts, rows, inputs, 8, seed)
+}
+
+// The affine test weights repeat with period 2^bits because the per-element step is 37
+// and inputs are multiples of 64. Precomputing one period per row base keeps large
+// GigaChat-shape parity fixtures cheap while producing the exact same words.
+fn affine_word_pattern(bits: usize, base: usize) -> Vec<u32> {
+    let mask = (1usize << bits) - 1;
+    let mut value = base & mask;
+    let element_width = 1usize << bits;
+    let mut words = Vec::new();
+    match bits {
+        4 => {
+            for _ in 0..element_width / 8 {
+                let mut word = 0_u32;
+                for shift in (0..32).step_by(4) {
+                    word |= (value as u32) << shift;
+                    value = (value + 37) & mask;
+                }
+                words.push(word);
             }
         }
+        6 => {
+            for _ in 0..element_width / 16 {
+                let mut word = 0_u128;
+                for shift in (0..96).step_by(6) {
+                    word |= (value as u128) << shift;
+                    value = (value + 37) & mask;
+                }
+                words.push(word as u32);
+                words.push((word >> 32) as u32);
+                words.push((word >> 64) as u32);
+            }
+        }
+        8 => {
+            for _ in 0..element_width / 4 {
+                let b0 = value as u32;
+                value = (value + 37) & mask;
+                let b1 = value as u32;
+                value = (value + 37) & mask;
+                let b2 = value as u32;
+                value = (value + 37) & mask;
+                let b3 = value as u32;
+                value = (value + 37) & mask;
+                words.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+            }
+        }
+        _ => unreachable!(),
     }
-    packed
+    words
 }
 
 fn packed_grouped_affine_weights(
@@ -149,50 +178,22 @@ fn packed_grouped_affine_weights(
     assert!(matches!(bits, 4 | 6 | 8));
     assert_eq!(inputs % 64, 0);
     let mask = (1usize << bits) - 1;
-    let mut packed = Vec::with_capacity(experts * rows * inputs * bits / 32);
+    let patterns = (0..=mask)
+        .map(|base| affine_word_pattern(bits, base))
+        .collect::<Vec<_>>();
+    let row_words = inputs * bits / 32;
+    let mut packed = Vec::with_capacity(experts * rows * row_words);
     for expert in 0..experts {
         for row in 0..rows {
             let global_row = expert * rows + row;
             let base =
                 (global_row * inputs * 37 + global_row * 29 + expert * 61 + seed * 43) & mask;
-            let mut value = base;
-            match bits {
-                4 => {
-                    for _ in 0..inputs / 8 {
-                        let mut word = 0_u32;
-                        for shift in (0..32).step_by(4) {
-                            word |= (value as u32) << shift;
-                            value = (value + 37) & mask;
-                        }
-                        packed.push(word);
-                    }
-                }
-                6 => {
-                    for _ in 0..inputs / 16 {
-                        let mut word = 0_u128;
-                        for shift in (0..96).step_by(6) {
-                            word |= (value as u128) << shift;
-                            value = (value + 37) & mask;
-                        }
-                        packed.push(word as u32);
-                        packed.push((word >> 32) as u32);
-                        packed.push((word >> 64) as u32);
-                    }
-                }
-                8 => {
-                    for _ in 0..inputs / 4 {
-                        let b0 = value as u32;
-                        value = (value + 37) & mask;
-                        let b1 = value as u32;
-                        value = (value + 37) & mask;
-                        let b2 = value as u32;
-                        value = (value + 37) & mask;
-                        let b3 = value as u32;
-                        value = (value + 37) & mask;
-                        packed.push(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-                    }
-                }
-                _ => unreachable!(),
+            let pattern = &patterns[base];
+            let mut remaining = row_words;
+            while remaining > 0 {
+                let take = remaining.min(pattern.len());
+                packed.extend_from_slice(&pattern[..take]);
+                remaining -= take;
             }
         }
     }

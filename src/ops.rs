@@ -115,49 +115,11 @@ impl Linear {
             weight,
             scales,
             biases,
-            bits: 8,
+            bits,
         } = self
-            && mpp_q8_dense_enabled()
+            && let Some(output) = dense_mpp_affine_forward(x, weight, scales, biases, *bits)?
         {
-            let tile_rows = mpp_q8_dense_tile_rows();
-            let sgs = mpp_q8_dense_sgs();
-            let inputs = x.shape().last().copied().unwrap_or(0);
-            let rows = (x.size() / inputs.max(1) as usize) as i32;
-            let outputs = weight.shape()[0];
-            if x.ndim() == 2 && dense_mpp_q8_eligible(rows, inputs, outputs, tile_rows) {
-                if tile_rows == 32
-                    && mpp_q8_shared_dense_enabled()
-                    && inputs % 64 == 0
-                    && outputs % 32 == 0
-                {
-                    return mpp_q8_shared_dense_matmul(x, weight, scales, biases);
-                }
-                return mpp_q8_dense_matmul(x, weight, scales, biases, tile_rows, sgs);
-            }
-        }
-        if let Self::Affine {
-            weight,
-            scales,
-            biases,
-            bits: 4,
-        } = self
-            && mpp_q4_dense_enabled()
-        {
-            let tile_rows = mpp_q4_dense_tile_rows();
-            let sgs = mpp_q4_dense_sgs();
-            let inputs = x.shape().last().copied().unwrap_or(0);
-            let rows = (x.size() / inputs.max(1) as usize) as i32;
-            let outputs = weight.shape()[0];
-            if x.ndim() == 2 && dense_mpp_q4_eligible(rows, inputs, outputs, tile_rows) {
-                if tile_rows == 32
-                    && mpp_q4_shared_dense_enabled()
-                    && inputs % 64 == 0
-                    && outputs % 32 == 0
-                {
-                    return mpp_q4_shared_dense_matmul(x, weight, scales, biases);
-                }
-                return mpp_q4_dense_matmul(x, weight, scales, biases, tile_rows, sgs);
-            }
+            return Ok(output);
         }
         if dense_qmv_enabled() && dense_qmv_eligible(self, x) {
             return dense_qmv_forward(self, x);
@@ -188,6 +150,62 @@ impl Linear {
             )?),
         }
     }
+}
+
+type DenseMppMatmul = fn(&Array, &Array, &Array, &Array, i32, i32) -> Result<Array>;
+type SharedDenseMppMatmul = fn(&Array, &Array, &Array, &Array) -> Result<Array>;
+
+struct DenseMppAffineConfig {
+    shared_enabled: bool,
+    tile_rows: i32,
+    sgs: i32,
+    eligible: fn(i32, i32, i32, i32) -> bool,
+    dense_matmul: DenseMppMatmul,
+    shared_matmul: SharedDenseMppMatmul,
+}
+
+fn dense_mpp_affine_config(bits: u8) -> Option<DenseMppAffineConfig> {
+    match bits {
+        8 if mpp_q8_dense_enabled() => Some(DenseMppAffineConfig {
+            shared_enabled: mpp_q8_shared_dense_enabled(),
+            tile_rows: mpp_q8_dense_tile_rows(),
+            sgs: mpp_q8_dense_sgs(),
+            eligible: dense_mpp_q8_eligible,
+            dense_matmul: mpp_q8_dense_matmul,
+            shared_matmul: mpp_q8_shared_dense_matmul,
+        }),
+        4 if mpp_q4_dense_enabled() => Some(DenseMppAffineConfig {
+            shared_enabled: mpp_q4_shared_dense_enabled(),
+            tile_rows: mpp_q4_dense_tile_rows(),
+            sgs: mpp_q4_dense_sgs(),
+            eligible: dense_mpp_q4_eligible,
+            dense_matmul: mpp_q4_dense_matmul,
+            shared_matmul: mpp_q4_shared_dense_matmul,
+        }),
+        _ => None,
+    }
+}
+
+fn dense_mpp_affine_forward(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: &Array,
+    bits: u8,
+) -> Result<Option<Array>> {
+    let Some(config) = dense_mpp_affine_config(bits) else {
+        return Ok(None);
+    };
+    let inputs = x.shape().last().copied().unwrap_or(0);
+    let rows = (x.size() / inputs.max(1) as usize) as i32;
+    let outputs = weight.shape()[0];
+    if x.ndim() != 2 || !(config.eligible)(rows, inputs, outputs, config.tile_rows) {
+        return Ok(None);
+    }
+    if config.tile_rows == 32 && config.shared_enabled && inputs % 64 == 0 && outputs % 32 == 0 {
+        return (config.shared_matmul)(x, weight, scales, biases).map(Some);
+    }
+    (config.dense_matmul)(x, weight, scales, biases, config.tile_rows, config.sgs).map(Some)
 }
 
 fn dense_qmv_policy(value: Option<&str>) -> bool {
