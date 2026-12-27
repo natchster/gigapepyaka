@@ -1823,7 +1823,8 @@ fn mpp_sgs(tokens: i32) -> i32 {
         Ok("4") => Some(4),
         _ => None,
     });
-    forced.unwrap_or(if tokens == 128 { 2 } else { 4 })
+    let _ = tokens;
+    forced.unwrap_or(2)
 }
 
 fn mpp_tile_rows() -> i32 {

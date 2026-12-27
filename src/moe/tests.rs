@@ -831,11 +831,15 @@ fn expert_mpp_shared_offset_matches_mpp_bitwise() {
         for (experts, outputs, inputs) in [(7usize, 128usize, 192usize), (65, 96, 192)] {
             let linear =
                 grouped_affine_linear_with_seed(experts, outputs, inputs, bits as usize, 0);
-            let row_cases: &[usize] = if experts == 65 { &[257] } else { &[63, 257] };
-            let configs: &[(i32, bool)] = if experts == 65 {
-                &[(4, true), (2, true)]
+            let row_cases: &[usize] = if experts == 65 {
+                &[257, 515]
             } else {
-                &[(4, true), (2, true), (4, false)]
+                &[63, 257, 515]
+            };
+            let configs: &[(i32, bool)] = if experts == 65 {
+                &[(4, true), (4, false), (2, true), (2, false)]
+            } else {
+                &[(4, true), (2, true), (4, false), (2, false)]
             };
             for &rows in row_cases {
                 let values = (0..rows * inputs)
@@ -2846,8 +2850,9 @@ fn small_prompt_dispatch_has_explicit_ranges_and_large_tile_boundaries() {
     assert!(prefer_stock_rhs(4, 128));
     assert!(stock_offset_all_enabled(128));
     assert_eq!(mpp_sgs(128), 2);
-    assert_eq!(mpp_sgs(512), 4);
-    assert_eq!(mpp_sgs(1024), 4);
+    assert_eq!(mpp_sgs(512), 2);
+    assert_eq!(mpp_sgs(1024), 2);
+    assert_eq!(mpp_sgs(2048), 2);
     for tokens in [128, 512, 1024, 2048] {
         assert!(mpp_policy(None, tokens));
         assert!(mpp_policy(Some(true), tokens));
