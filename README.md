@@ -71,7 +71,7 @@ The server provides health/readiness, model discovery, and streaming or non-stre
 
 Measurements use the reference M4 Pro/64 GB and the local checkpoints identified below. Values are arithmetic means. Fixed64 uses 19 explicit input IDs and 64 greedy output tokens; round-trip throughput includes prefill and detokenization. Splash uses streaming HTTP and DFlash2; its warm prefill uses unique seeded prompts to prevent prefix-cache hits. Full conditions, output hashes, memory data, and historical controls are in [benchmark evidence](docs/BENCHMARKS.md).
 
-Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4 cold leads at every size. Q6 cold leads Q8 at 128/512 and fixed64; 1K/2K remain optimization targets.
+Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4 cold leads at every size. Q6 cold leads Q8 at 128/512/1K and fixed64, and is on par with Q8 at 2K.
 
 ### Warm prefill tok/s
 
@@ -117,11 +117,11 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 55.3 | 173.6 | 231.8 | 307.6 |
-| GigaChat4-37B Q8 | Gigapepyaka | **336.2** | **640.3** | **961.7** | **874.2** |
+| GigaChat4-37B Q8 | Gigapepyaka | **336.2** | **640.3** | **942.4** | **973.7** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 401.0 | 670.0 | 731.9 | 740.8 |
 | GigaChat4-37B Q4 | Gigapepyaka | **556.5** | **901.5** | **974.9** | **899.6** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 192.1 | 468.5 | 589.6 | 654.2 |
-| GigaChat4-37B Q6 | Gigapepyaka | **510.4** | **811.6** | **900.1** | **824.2** |
+| GigaChat4-37B Q6 | Gigapepyaka | **510.4** | **811.6** | **948.7** | **973.5** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 79.5 | 202.6 | 307.5 | 409.3 |
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 95.3 | 300.2 | 526.5 | 999.3 |
 
@@ -130,11 +130,11 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 2.32 | 2.97 | 5.11 | 6.72 |
-| GigaChat4-37B Q8 | Gigapepyaka | **0.49** | **0.94** | **1.06** | **2.34** |
+| GigaChat4-37B Q8 | Gigapepyaka | **0.49** | **0.94** | **1.09** | **2.10** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.32 | 0.76 | 1.40 | 2.76 |
 | GigaChat4-37B Q4 | Gigapepyaka | **0.23** | **0.57** | **1.05** | **2.28** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 0.67 | 1.09 | 1.74 | 3.13 |
-| GigaChat4-37B Q6 | Gigapepyaka | **0.25** | **0.63** | **1.14** | **2.48** |
+| GigaChat4-37B Q6 | Gigapepyaka | **0.25** | **0.63** | **1.08** | **2.10** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 1.70 | 2.53 | 3.33 | 5.00 |
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 1.39 | 1.72 | 1.95 | 2.05 |
 

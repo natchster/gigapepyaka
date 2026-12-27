@@ -4054,3 +4054,28 @@ Final direct Q6/Q8 cold comparisons use the same binary, two fresh processes per
 Q6 therefore leads cold 128/512 and fixed64, while 1K/2K remain about 6% behind in this final campaign. Earlier isolated cells are not used to hide those final gaps.
 
 Rejected diagnostics remain out of source: 36/40 GiB wired budgets measured 730.5/735.6 tok/s at cold 1K; forced cold batch routing measured 875.7; shared-weight register prefetch settled below baseline after its first-compile process; all-pairs remainder sharing was bitwise exact but neutral/slower after compilation. Detailed logs and rejected-attempt reports remain under `target/q6-next/`.
+
+
+## 1.0.3 Q6 cold 1K/2K routed-down MPP dispatch
+
+Cold Q6 1024/2048 now sends the routed down projection through the existing exact MPP shared-stage path along with gate/up. The previous down-specific `use_mpp` condition included Q8 and Q4 but omitted Q6, so those Q6 cells unexpectedly retained the slower BM24 offset-down projection. The promotion is limited to cold 1024/2048; other Q6 regimes retain their prior dispatch. Existing adaptive/shared bitwise tests cover the selected down kernels, and every real benchmark retained `cec7aba2...` at 1024 and `3b5453e4...` at 2048.
+
+Pre/post qualification compared the saved pre-fix binary with the candidate using fresh-process ABBA order, no warmup, one sample, seed-zero prompts, EOS disabled, and speculation off. Every quiet-run report was accepted. Six 1024 rounds and four 2048 rounds retain all first-use and host-window tails in the pooled statistics.
+
+| Cell | Pre-fix tok/s mean / median (range) | Fixed tok/s mean / median (range) | Mean / median change |
+|---|---:|---:|---:|
+| Cold 1024 | 864.1 / 889.0 (757.3–914.3) | **904.1 / 950.0** (712.7–976.7) | **+4.62% / +6.87%** |
+| Cold 2048 | 868.4 / 862.7 (809.6–943.8) | **913.5 / 889.2** (862.6–982.0) | **+5.19% / +3.07%** |
+
+The 1024 candidate retains one 712.7 tok/s first-candidate tail and later 814–826 tok/s host-window samples; the added rounds improved both pooled statistics rather than removing those samples. The 2048 candidate retains its 904.8 tok/s initial pair reversal in the underlying four-round values.
+
+Fresh direct Q6/Q8 comparisons used the same binary, four ABBA rounds per size, and identical conditions. These are the core-row refresh values.
+
+| Cell | Q6 tok/s mean / median | Q8 tok/s mean / median | Q6 / Q8 TTFT, s |
+|---|---:|---:|---:|
+| Cold 1024 | **948.7 / 950.4** | 942.4 / 943.3 | 1.08 / 1.09 |
+| Cold 2048 | 973.5 / 971.8 | 973.7 / 974.7 | 2.10 / 2.10 |
+
+Every 1024 paired round favored Q6. At 2048 the implementations are effectively tied, with overlapping process ranges and a small Q8 pooled advantage. A separate clean-tree two-process refresh measured Q6 **949.1** and **972.7 tok/s** at 1024/2048 with exact hashes; the same refresh's Q8 2048 pair retained 737.7 and 964.9 tok/s, so its 851.3 mean does not replace the larger four-round Q8 row. Raw reports and accepted load reports are `target/q6-next/q6downfix-*`, `q6down-vs-q8-*`, and `final103-*`.
+
+Two researched alternatives were not promoted. Exact direct-register 8/16/24-row Q6 MPP fragments passed the full release suite and real hashes but were neutral in paired cold tests (1024 direct/control means 793.3/816.5; 2048 846.0/840.2 tok/s with retained first-use tails). An opt-in Q6-to-Q8 execution repack preserved the long one-token hashes only after clearing its 12.3 GiB conversion cache, but changed the short fixed64 golden, was slightly slower at 1024, and did not beat fresh Q8 at 2048. Both experiments and their diagnostics are archived as patches and raw reports under `target/q6-next/`.
