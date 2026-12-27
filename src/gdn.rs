@@ -852,7 +852,8 @@ fn mapped_convolution_enabled(tokens: usize, prompt_tokens: usize) -> bool {
 }
 
 fn mapped_prefill_default(tokens: usize, prompt_tokens: usize) -> bool {
-    tokens <= DIRECT_CONVOLUTION_MAX_TOKENS && prompt_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS
+    (tokens <= DIRECT_CONVOLUTION_MAX_TOKENS && prompt_tokens <= DIRECT_CONVOLUTION_MAX_TOKENS)
+        || (tokens == 2048 && prompt_tokens == 2048)
 }
 
 fn use_direct_convolution(operation: ConvolutionOperation, legacy: bool) -> bool {

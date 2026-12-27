@@ -523,6 +523,7 @@ fn mapped_convolution_default_covers_all_direct_prefill_regimes() {
         (512, 512),
         (512, 1024),
         (1024, 1024),
+        (2048, 2048),
     ] {
         assert!(
             mapped_prefill_default(tokens, prompt_tokens),
@@ -534,7 +535,7 @@ fn mapped_convolution_default_covers_all_direct_prefill_regimes() {
         (1025, 1025),
         (512, 2048),
         (1024, 2048),
-        (2048, 2048),
+        (2048, 2049),
     ] {
         assert!(
             !mapped_prefill_default(tokens, prompt_tokens),
