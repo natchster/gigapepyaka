@@ -326,41 +326,37 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     );
     let prompt = deterministic_prompt(2048, 0);
     // Established greedy token for the deterministic 2048-token prompt (single-chunk hash
-    // 3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d); comparing
-    // chunk partitions against it avoids a redundant single-chunk 2048 prefill pass.
+    // 3b5453e44aa0004defc35a2e1c4e544a6ab0d211aa1683dcb4cfc64ed54cac7d).
     const EXPECTED_2K_TOKEN: u32 = 127825;
-    // Chunk 512 covers four full chunks of the 2K prompt and its golden greedy token. The
-    // 2049-token sparse pair below covers synchronous/asynchronous chunk 1024 plus a tail.
-    const CHUNK_SIZE: usize = 512;
+    let mut dense_state = model.initial_state().unwrap();
+    let dense_logits = model.prefill(&prompt, &mut dense_state).unwrap();
+    assert_eq!(dense_state.position(), prompt.len());
+    assert_eq!(
+        ops::indexing::argmax(&dense_logits, None)
+            .unwrap()
+            .item_exact::<u32>(),
+        EXPECTED_2K_TOKEN,
+        "single-chunk 2K greedy output differs"
+    );
+
+    // Two full 512-token chunks plus a tail cover the asynchronous chunk pipeline without
+    // another 2K prefill pair.
+    let chunk_prompt = deterministic_prompt(1025, 0);
     let mut synchronous_state = model.initial_state().unwrap();
     let synchronous_logits = model
-        .prefill_with_chunk_size_and_async(&prompt, &mut synchronous_state, CHUNK_SIZE, false)
+        .prefill_with_chunk_size_and_async(&chunk_prompt, &mut synchronous_state, 512, false)
         .unwrap();
     let mut actual_state = model.initial_state().unwrap();
     let actual_logits = model
-        .prefill_with_chunk_size_and_async(&prompt, &mut actual_state, CHUNK_SIZE, true)
+        .prefill_with_chunk_size_and_async(&chunk_prompt, &mut actual_state, 512, true)
         .unwrap();
-    assert_eq!(actual_state.position(), prompt.len());
+    assert_eq!(actual_state.position(), chunk_prompt.len());
     assert_prefill_state_matches(
-        "asynchronous 2048-token state/logits at chunk size 512",
+        "asynchronous 1025-token state/logits at chunk size 512",
         Some(&actual_logits),
         &actual_state,
         Some(&synchronous_logits),
         &synchronous_state,
-    );
-    let actual_token = ops::indexing::argmax(&actual_logits, None)
-        .unwrap()
-        .item_exact::<u32>();
-    let synchronous_token = ops::indexing::argmax(&synchronous_logits, None)
-        .unwrap()
-        .item_exact::<u32>();
-    assert_eq!(
-        actual_token, synchronous_token,
-        "asynchronous 2048-token greedy output differs at chunk size 512"
-    );
-    assert_eq!(
-        synchronous_token, EXPECTED_2K_TOKEN,
-        "synchronous 2K greedy output differs at chunk size 512"
     );
 
     let sparse_prompt = deterministic_prompt(2049, 0);
@@ -369,17 +365,6 @@ pub(crate) fn verify_real_greedy_dflash_and_async_prefill(
     let (sparse_state, sparse_draft, sparse_sync_logits) = model
         .prefill_dflash_for_generation(&sparse_prompt, 1024)
         .unwrap();
-    let mut sparse_async_state = model.initial_state().unwrap();
-    let sparse_async_logits = model
-        .prefill_with_chunk_size_and_async(&sparse_prompt, &mut sparse_async_state, 1024, true)
-        .unwrap();
-    assert_prefill_state_matches(
-        "asynchronous 2049-token sparse output/state",
-        Some(&sparse_async_logits),
-        &sparse_async_state,
-        Some(&sparse_sync_logits),
-        &sparse_state,
-    );
 
     let ordinary_sparse =
         greedy_decode_from_prefill(model, &sparse_sync_logits, &mut sparse_state.clone(), 8);

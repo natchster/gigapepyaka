@@ -711,7 +711,7 @@ pub(crate) fn mpp_q8_dense_matmul(
     )
 }
 
-fn mpp_q8_shared_dense_policy(value: Option<&str>) -> bool {
+fn mpp_shared_dense_policy(value: Option<&str>) -> bool {
     default_on_policy(
         value,
         &["off", "0", "false", "none", "stock", "legacy", "mlx"],
@@ -721,16 +721,34 @@ fn mpp_q8_shared_dense_policy(value: Option<&str>) -> bool {
 fn mpp_q8_shared_dense_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        mpp_q8_shared_dense_policy(std::env::var("GIGA_MPP_Q8_SHARED").ok().as_deref())
+        mpp_shared_dense_policy(std::env::var("GIGA_MPP_Q8_SHARED").ok().as_deref())
     })
 }
 
-pub(crate) fn mpp_q8_shared_dense_matmul(
+fn mpp_shared_dense_matmul(
     x: &Array,
     weight: &Array,
     scales: &Array,
     biases: &Array,
+    bits: u8,
 ) -> Result<Array> {
+    let (weight_divisor, kernel_name, source, header, error) = match bits {
+        8 => (
+            4,
+            "giga_qmm_mpp_q8_shared",
+            metal::MPP_Q8_SHARED,
+            metal::MPP_Q8_DENSE_HEADER,
+            "shared dense MPP Q8 matmul requires aligned affine Q8 shapes and 2D BF16 rows",
+        ),
+        4 => (
+            8,
+            "giga_qmm_mpp_q4_shared",
+            metal::MPP_Q4_SHARED,
+            metal::MPP_Q4_DENSE_HEADER,
+            "shared dense MPP Q4 matmul requires aligned affine Q4 shapes and 2D BF16 rows",
+        ),
+        _ => return Err(Exception::custom("unsupported shared dense MPP bit width")),
+    };
     let inputs = x.shape().last().copied().unwrap_or(0);
     let outputs = weight.shape()[0];
     let rows = x.shape()[0];
@@ -738,7 +756,7 @@ pub(crate) fn mpp_q8_shared_dense_matmul(
         || x.dtype() != Dtype::Bfloat16
         || weight.ndim() != 2
         || weight.dtype() != Dtype::Uint32
-        || weight.shape()[1] != inputs / 4
+        || weight.shape()[1] != inputs / weight_divisor
         || scales.ndim() != 2
         || scales.dtype() != Dtype::Bfloat16
         || biases.ndim() != 2
@@ -749,24 +767,28 @@ pub(crate) fn mpp_q8_shared_dense_matmul(
         || outputs % 32 != 0
         || rows < 32
     {
-        return Err(Exception::custom(
-            "shared dense MPP Q8 matmul requires aligned affine Q8 shapes and 2D BF16 rows",
-        ));
+        return Err(Exception::custom(error));
     }
     let tiles = (rows + 127) / 128;
     thread_local! {
-        static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+        static Q8_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
+        static Q4_KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
     }
+    let cache = match bits {
+        8 => &Q8_KERNEL,
+        4 => &Q4_KERNEL,
+        _ => unreachable!(),
+    };
     with_cached_metal_kernel(
-        &KERNEL,
+        cache,
         || {
             fast::MetalKernel::new(
-                "giga_qmm_mpp_q8_shared",
+                kernel_name,
                 &["x", "w", "scales", "biases"],
                 &["out"],
-                metal::MPP_Q8_SHARED,
+                source,
                 fast::MetalKernelOptions {
-                    header: metal::MPP_Q8_DENSE_HEADER.to_string(),
+                    header: header.to_string(),
                     ensure_row_contiguous: true,
                     ..Default::default()
                 },
@@ -791,6 +813,24 @@ pub(crate) fn mpp_q8_shared_dense_matmul(
             Ok(outputs_array.remove(0))
         },
     )
+}
+
+pub(crate) fn mpp_q8_shared_dense_matmul(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: &Array,
+) -> Result<Array> {
+    mpp_shared_dense_matmul(x, weight, scales, biases, 8)
+}
+
+pub(crate) fn mpp_q4_shared_dense_matmul(
+    x: &Array,
+    weight: &Array,
+    scales: &Array,
+    biases: &Array,
+) -> Result<Array> {
+    mpp_shared_dense_matmul(x, weight, scales, biases, 4)
 }
 
 fn mpp_q4_dense_policy(value: Option<&str>) -> bool {
@@ -833,86 +873,11 @@ fn mpp_q4_dense_sgs() -> i32 {
     })
 }
 
-fn mpp_q4_shared_dense_policy(value: Option<&str>) -> bool {
-    default_on_policy(
-        value,
-        &["off", "0", "false", "none", "stock", "legacy", "mlx"],
-    )
-}
-
 fn mpp_q4_shared_dense_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        mpp_q4_shared_dense_policy(std::env::var("GIGA_MPP_Q4_SHARED").ok().as_deref())
+        mpp_shared_dense_policy(std::env::var("GIGA_MPP_Q4_SHARED").ok().as_deref())
     })
-}
-
-pub(crate) fn mpp_q4_shared_dense_matmul(
-    x: &Array,
-    weight: &Array,
-    scales: &Array,
-    biases: &Array,
-) -> Result<Array> {
-    let inputs = x.shape().last().copied().unwrap_or(0);
-    let outputs = weight.shape()[0];
-    let rows = x.shape()[0];
-    if x.ndim() != 2
-        || x.dtype() != Dtype::Bfloat16
-        || weight.ndim() != 2
-        || weight.dtype() != Dtype::Uint32
-        || weight.shape()[1] != inputs / 8
-        || scales.ndim() != 2
-        || scales.dtype() != Dtype::Bfloat16
-        || biases.ndim() != 2
-        || biases.dtype() != Dtype::Bfloat16
-        || scales.shape() != [outputs, inputs / 64]
-        || biases.shape() != [outputs, inputs / 64]
-        || inputs % 64 != 0
-        || outputs % 32 != 0
-        || rows < 32
-    {
-        return Err(Exception::custom(
-            "shared dense MPP Q4 matmul requires aligned affine Q4 shapes and 2D BF16 rows",
-        ));
-    }
-    let tiles = (rows + 127) / 128;
-    thread_local! {
-        static KERNEL: RefCell<Option<fast::MetalKernel>> = const { RefCell::new(None) };
-    }
-    with_cached_metal_kernel(
-        &KERNEL,
-        || {
-            fast::MetalKernel::new(
-                "giga_qmm_mpp_q4_shared",
-                &["x", "w", "scales", "biases"],
-                &["out"],
-                metal::MPP_Q4_SHARED,
-                fast::MetalKernelOptions {
-                    header: metal::MPP_Q4_DENSE_HEADER.to_string(),
-                    ensure_row_contiguous: true,
-                    ..Default::default()
-                },
-            )
-        },
-        |kernel| {
-            let mut outputs_array = unsafe {
-                // SAFETY: each threadgroup covers one 32-column tile for up to four
-                // 32-row tiles; only live rows are written and the stage is protected
-                // by threadgroup barriers.
-                kernel.apply(
-                    &[x, weight, scales, biases],
-                    &[fast::MetalKernelOutput {
-                        shape: vec![rows, outputs],
-                        dtype: Dtype::Bfloat16,
-                    }],
-                    ((outputs / 32) * 128, tiles, 1),
-                    (128, 1, 1),
-                    Default::default(),
-                )?
-            };
-            Ok(outputs_array.remove(0))
-        },
-    )
 }
 
 pub(crate) fn mpp_q4_dense_matmul(
@@ -1000,6 +965,24 @@ pub(crate) fn mpp_q4_dense_matmul(
     )
 }
 
+fn prewarm_mpp_shared_dense(bits: u8) {
+    let (Ok(x), Ok(scales), Ok(biases)) = (
+        ops::zeros_dtype(&[128, 64], Dtype::Bfloat16),
+        ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
+        ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
+    ) else {
+        return;
+    };
+    let weight = match bits {
+        8 => Array::from_slice(&[0u32; 32 * 16], &[32, 16]),
+        4 => Array::from_slice(&[0u32; 32 * 8], &[32, 8]),
+        _ => return,
+    };
+    if let Ok(out) = mpp_shared_dense_matmul(&x, &weight, &scales, &biases, bits) {
+        let _ = transforms::eval([&out]);
+    }
+}
+
 pub(crate) fn prewarm_mpp_q4_dense() {
     if !mpp_q4_dense_enabled() {
         return;
@@ -1020,17 +1003,7 @@ pub(crate) fn prewarm_mpp_q4_dense() {
             let _ = transforms::eval([&out]);
         }
         if tile_rows == 32 && mpp_q4_shared_dense_enabled() {
-            let (Ok(x), Ok(scales), Ok(biases)) = (
-                ops::zeros_dtype(&[128, 64], Dtype::Bfloat16),
-                ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
-                ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
-            ) else {
-                return;
-            };
-            let weight = Array::from_slice(&[0u32; 32 * 8], &[32, 8]);
-            if let Ok(out) = mpp_q4_shared_dense_matmul(&x, &weight, &scales, &biases) {
-                let _ = transforms::eval([&out]);
-            }
+            prewarm_mpp_shared_dense(4);
         }
     });
 }
@@ -1055,17 +1028,7 @@ pub(crate) fn prewarm_mpp_q8_dense() {
             let _ = transforms::eval([&out]);
         }
         if tile_rows == 32 && mpp_q8_shared_dense_enabled() {
-            let (Ok(x), Ok(scales), Ok(biases)) = (
-                ops::zeros_dtype(&[128, 64], Dtype::Bfloat16),
-                ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
-                ops::zeros_dtype(&[32, 1], Dtype::Bfloat16),
-            ) else {
-                return;
-            };
-            let weight = Array::from_slice(&[0u32; 32 * 16], &[32, 16]);
-            if let Ok(out) = mpp_q8_shared_dense_matmul(&x, &weight, &scales, &biases) {
-                let _ = transforms::eval([&out]);
-            }
+            prewarm_mpp_shared_dense(8);
         }
     });
 }
@@ -2979,8 +2942,8 @@ mod tests {
     fn dense_mpp_q4_policy_and_eligibility_cover_large_only_shapes() {
         assert_default_on_metal_policy(mpp_q4_dense_policy);
         assert!(!mpp_q4_dense_policy(Some("none")));
-        assert_default_on_metal_policy(mpp_q4_shared_dense_policy);
-        assert!(!mpp_q4_shared_dense_policy(Some("none")));
+        assert_default_on_metal_policy(mpp_shared_dense_policy);
+        assert!(!mpp_shared_dense_policy(Some("none")));
         assert!(dense_mpp_q4_eligible(512, 2560, 12288, 32));
         assert!(dense_mpp_q4_eligible(512, 512, 8192, 32));
         assert!(dense_mpp_q4_eligible(2048, 2560, 8192, 32));
@@ -3120,20 +3083,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dense_mpp_q8_shared_matches_stock_bitwise() {
-        let mut state = 0xfeed_dead_beef_cafe_u64;
+    fn assert_shared_dense_mpp_matches_mpp(bits: u8, seed: u64) {
+        let mut state = seed;
         let mut next = || {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 32) as u32
         };
+        let weight_divisor = 32 / i32::from(bits);
         for (rows, n, k) in [
             (130_i32, 128_i32, 256_i32),
             (512, 256, 512),
             (513, 128, 1024),
         ] {
-            let weight_u32: Vec<u32> = (0..(n * (k / 4)) as usize).map(|_| next()).collect();
-            let weight = Array::from_slice(&weight_u32, &[n, k / 4]);
+            let weight_u32: Vec<u32> = (0..(n * (k / weight_divisor)) as usize)
+                .map(|_| next())
+                .collect();
+            let weight = Array::from_slice(&weight_u32, &[n, k / weight_divisor]);
             let scales = Array::from_slice(
                 &(0..(n * (k / 64)) as usize)
                     .map(|i| bf16::from_f32(0.01 + (i % 7) as f32 * 0.002))
@@ -3147,55 +3112,26 @@ mod tests {
                 &[n, k / 64],
             );
             let x = bf16_array(&synthetic_bf16(99, (rows * k) as usize, 1.0), &[rows, k]);
-            let expected = mpp_q8_dense_matmul(&x, &weight, &scales, &biases, 32, 2)
+            let expected = match bits {
+                8 => mpp_q8_dense_matmul(&x, &weight, &scales, &biases, 32, 2),
+                4 => mpp_q4_dense_matmul(&x, &weight, &scales, &biases, 32, 2),
+                _ => unreachable!(),
+            }
+            .unwrap()
+            .to_vec_exact::<bf16>()
+            .unwrap();
+            let actual = mpp_shared_dense_matmul(&x, &weight, &scales, &biases, bits)
                 .unwrap()
                 .to_vec_exact::<bf16>()
                 .unwrap();
-            let actual = mpp_q8_shared_dense_matmul(&x, &weight, &scales, &biases)
-                .unwrap()
-                .to_vec_exact::<bf16>()
-                .unwrap();
-            assert!(actual == expected, "rows={rows} n={n} k={k}");
+            assert!(actual == expected, "bits={bits} rows={rows} n={n} k={k}");
         }
     }
 
     #[test]
-    fn dense_mpp_q4_shared_matches_mpp_bitwise() {
-        let mut state = 0xfeed_beef_dead_cafe_u64;
-        let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (state >> 32) as u32
-        };
-        for (rows, n, k) in [
-            (130_i32, 128_i32, 256_i32),
-            (512, 256, 512),
-            (513, 128, 1024),
-        ] {
-            let weight_u32: Vec<u32> = (0..(n * (k / 8)) as usize).map(|_| next()).collect();
-            let weight = Array::from_slice(&weight_u32, &[n, k / 8]);
-            let scales = Array::from_slice(
-                &(0..(n * (k / 64)) as usize)
-                    .map(|i| bf16::from_f32(0.01 + (i % 7) as f32 * 0.002))
-                    .collect::<Vec<_>>(),
-                &[n, k / 64],
-            );
-            let biases = Array::from_slice(
-                &(0..(n * (k / 64)) as usize)
-                    .map(|i| bf16::from_f32(-0.02 + (i % 5) as f32 * 0.003))
-                    .collect::<Vec<_>>(),
-                &[n, k / 64],
-            );
-            let x = bf16_array(&synthetic_bf16(99, (rows * k) as usize, 1.0), &[rows, k]);
-            let expected = mpp_q4_dense_matmul(&x, &weight, &scales, &biases, 32, 2)
-                .unwrap()
-                .to_vec_exact::<bf16>()
-                .unwrap();
-            let actual = mpp_q4_shared_dense_matmul(&x, &weight, &scales, &biases)
-                .unwrap()
-                .to_vec_exact::<bf16>()
-                .unwrap();
-            assert!(actual == expected, "rows={rows} n={n} k={k}");
-        }
+    fn dense_mpp_shared_kernels_match_mpp_bitwise() {
+        assert_shared_dense_mpp_matches_mpp(8, 0xfeed_dead_beef_cafe_u64);
+        assert_shared_dense_mpp_matches_mpp(4, 0xfeed_beef_dead_cafe_u64);
     }
 
     #[test]
@@ -3311,8 +3247,6 @@ mod tests {
     fn dense_mpp_q8_eligibility_covers_large_only_shapes() {
         assert_default_on_metal_policy(mpp_q8_dense_policy);
         assert!(!mpp_q8_dense_policy(Some("none")));
-        assert_default_on_metal_policy(mpp_q8_shared_dense_policy);
-        assert!(!mpp_q8_shared_dense_policy(Some("none")));
         assert!(dense_mpp_q8_eligible(512, 2560, 12288, 32));
         assert!(dense_mpp_q8_eligible(512, 512, 8192, 32));
         assert!(dense_mpp_q8_eligible(2048, 2560, 8192, 32));
