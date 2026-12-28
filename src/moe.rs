@@ -2507,9 +2507,7 @@ impl GroupedExperts {
                 shared_expert_offsets(&mut shared_offsets, &ids, self.gate_proj.weight.shape()[0])?;
             let tile_rows = stock_offset_tile_rows(self.gate_proj.bits, tokens, warm_prefill);
             let mpp_rows = mpp_tile_rows();
-            let use_mpp = (q8 && mpp_q8_enabled(tokens))
-                || (q6_mpp && !warm_prefill && matches!(tokens, 1024 | 2048))
-                || q4_mpp;
+            let use_mpp = (q8 && mpp_q8_enabled(tokens)) || q6_mpp || q4_mpp;
             if use_mpp && slots >= mpp_rows {
                 self.down_proj.gather_mpp_offset_with_tile_rows(
                     &hidden,

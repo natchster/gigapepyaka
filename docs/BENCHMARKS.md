@@ -4079,3 +4079,28 @@ Fresh direct Q6/Q8 comparisons used the same binary, four ABBA rounds per size, 
 Every 1024 paired round favored Q6. At 2048 the implementations are effectively tied, with overlapping process ranges and a small Q8 pooled advantage. A separate clean-tree two-process refresh measured Q6 **949.1** and **972.7 tok/s** at 1024/2048 with exact hashes; the same refresh's Q8 2048 pair retained 737.7 and 964.9 tok/s, so its 851.3 mean does not replace the larger four-round Q8 row. Raw reports and accepted load reports are `target/q6-next/q6downfix-*`, `q6down-vs-q8-*`, and `final103-*`.
 
 Two researched alternatives were not promoted. Exact direct-register 8/16/24-row Q6 MPP fragments passed the full release suite and real hashes but were neutral in paired cold tests (1024 direct/control means 793.3/816.5; 2048 846.0/840.2 tok/s with retained first-use tails). An opt-in Q6-to-Q8 execution repack preserved the long one-token hashes only after clearing its 12.3 GiB conversion cache, but changed the short fixed64 golden, was slightly slower at 1024, and did not beat fresh Q8 at 2048. Both experiments and their diagnostics are archived as patches and raw reports under `target/q6-next/`.
+
+
+## 1.0.4 Q6 routed-down MPP across all qualified prefill regimes
+
+The 1.0.3 cold 1024/2048 down-dispatch correction is extended to every Q6 MPP prefill cell: warm and cold 128/512 plus warm 1024/2048. Cold 1024/2048 retain the 1.0.3 path. This is dispatch-only; arithmetic, kernel geometry, packing, routing, and output hashes are unchanged. Two fresh-process ABBA rounds per cell used accepted quiet-run reports, seed-zero prompts, EOS disabled, and speculation off. Warm cells pool two warmups and two samples per process; cold cells use no warmup and one sample.
+
+| Cell | Pre-fix tok/s mean / median (range) | MPP-down tok/s mean / median (range) | Mean / median change |
+|---|---:|---:|---:|
+| Warm 128 | 541.1 / 544.5 (518.5–546.5) | **600.1 / 600.1** (595.1–604.8) | **+10.91% / +10.22%** |
+| Warm 512 | 857.7 / 857.6 (856.9–859.4) | **922.0 / 921.9** (921.4–922.7) | **+7.50% / +7.50%** |
+| Warm 1024 | 926.2 / 926.5 (923.8–926.8) | **991.2 / 991.4** (990.0–991.9) | **+7.01% / +7.01%** |
+| Warm 2048 | 941.9 / 937.5 (915.7–968.5) | **992.8 / 998.6** (968.4–1008.5) | **+5.40% / +6.52%** |
+| Cold 128 | 512.0 / 514.1 (503.1–516.5) | **560.5 / 560.9** (556.8–563.5) | **+9.48% / +9.10%** |
+| Cold 512 | 831.4 / 831.0 (828.9–834.8) | **899.7 / 900.2** (895.5–902.9) | **+8.21% / +8.33%** |
+
+Every warmup and measured sample retained `5653b365...`, `b3e0adaf...`, `cec7aba2...`, or `3b5453e4...` by size. Raw reports are `target/q6-next/q6downall-{warm,cold}*`.
+
+Fresh warm Q6/Q8 comparisons then ran two ABBA rounds per size with two warmups and two samples per process. Q6 leads both pooled statistics at 1024/2048, with exact common hashes.
+
+| Cell | Q6 tok/s mean / median | Q8 tok/s mean / median | Q6 / Q8 TTFT, s |
+|---|---:|---:|---:|
+| Warm 1024 | **991.5 / 992.1** | 988.3 / 988.5 | 1.03 / 1.04 |
+| Warm 2048 | **1009.8 / 1010.0** | 1008.0 / 1008.0 | 2.03 / 2.03 |
+
+At 1024 the nearest Q6/Q8 samples overlap by only 0.06 tok/s, while all eight 2048 Q6 samples exceed every Q8 sample. Raw reports are `target/q6-next/q6downall-vs-q8-warm*`. Refreshed Q6 core prefill rows are warm **600.1/922.0/991.5/1009.8 tok/s** at **0.21/0.56/1.03/2.03 s** TTFT and cold **560.5/899.7/948.7/973.5 tok/s** at **0.23/0.57/1.08/2.10 s**. Q8 warm 1024/2048 refresh to **988.3/1008.0 tok/s** at **1.04/2.03 s**. Fixed64 is unchanged because its 19-token prompt does not enter these MPP prefill cells.
