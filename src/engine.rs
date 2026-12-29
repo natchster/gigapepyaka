@@ -719,6 +719,7 @@ impl GigaChat4 {
         {
             crate::gdn::prewarm_mapped_convolution();
             crate::gdn::prewarm_chunked_recurrence();
+            crate::gdn::prewarm_prefill_prologue();
         }
         Ok(Self {
             package,

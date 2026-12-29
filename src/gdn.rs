@@ -74,6 +74,34 @@ pub(crate) fn prewarm_mapped_convolution() {
     });
 }
 
+pub(crate) fn prewarm_prefill_prologue() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for log_decay in [false, true] {
+            let Ok(conv) = Array::zeros::<half::bf16>(&[1, 8192]) else {
+                return;
+            };
+            let Ok(a) = Array::zeros::<half::bf16>(&[1, 32]) else {
+                return;
+            };
+            let Ok(b) = Array::zeros::<half::bf16>(&[1, 32]) else {
+                return;
+            };
+            let Ok(a_log) = Array::zeros::<half::bf16>(&[32]) else {
+                return;
+            };
+            let Ok(dt_bias) = Array::zeros::<half::bf16>(&[32]) else {
+                return;
+            };
+            if let Ok(FusedPrefillPrologue { q, k, decay, beta }) =
+                fused_prefill_prologue_impl(&conv, &a, &b, &a_log, &dt_bias, log_decay)
+            {
+                let _ = transforms::eval([&q, &k, &decay, &beta]);
+            }
+        }
+    });
+}
+
 use std::cell::Cell;
 
 use mlx_rs::{
@@ -609,7 +637,6 @@ impl GatedDeltaNet {
             && fused_prefill_prologue_enabled(
                 tokens as usize,
                 prompt_tokens,
-                self.prefill_warm.get(),
                 self.weights.in_proj_qkvz.bits(),
             );
         let (prepared, q, k, v, b, a) = if use_fused_prologue {
@@ -1093,7 +1120,6 @@ fn chunked_prefill_default(tokens: usize) -> bool {
 fn fused_prefill_prologue_enabled(
     tokens: usize,
     prompt_tokens: usize,
-    warm_prefill: bool,
     quantization_bits: u8,
 ) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
@@ -1107,9 +1133,7 @@ fn fused_prefill_prologue_enabled(
             || (256..=384).contains(&tokens)
             || (tokens == 512 && prompt_tokens == 512)
             || (tokens == 1024 && prompt_tokens == 1024)
-            || (tokens == 2048
-                && prompt_tokens == 2048
-                && (warm_prefill || matches!(quantization_bits, 6 | 8))),
+            || (tokens == 2048 && prompt_tokens == 2048 && matches!(quantization_bits, 4 | 6 | 8)),
     )
 }
 

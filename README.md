@@ -72,7 +72,7 @@ The server provides health/readiness, model discovery, and streaming or non-stre
 
 Measurements use the reference M4 Pro/64 GB and the local checkpoints identified below. Values are arithmetic means. Fixed64 uses 19 explicit input IDs and 64 greedy output tokens; round-trip throughput includes prefill and detokenization. Splash uses streaming HTTP and DFlash2; its warm prefill uses unique seeded prompts to prevent prefix-cache hits. Full conditions, output hashes, memory data, and historical controls are in [benchmark evidence](docs/BENCHMARKS.md).
 
-Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4 cold leads at every size. Q6 leads fresh Q8 warm prefill and fixed64; cold Q6 leads at 128/512/1K and fixed64, with 2K on par.
+Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4's refreshed cold rows exceed current Q6 at every size. Q6 leads fresh Q8 warm prefill and fixed64; cold Q6 leads Q8 at 128/512/1K and fixed64, with 2K on par.
 
 ### Warm prefill tok/s
 
@@ -120,7 +120,7 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | GigaChat4-37B Q8 | applerum MLX-LM | 55.3 | 173.6 | 231.8 | 307.6 |
 | GigaChat4-37B Q8 | Gigapepyaka | **336.2** | **640.3** | **942.4** | **973.7** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 401.0 | 670.0 | 731.9 | 740.8 |
-| GigaChat4-37B Q4 | Gigapepyaka | **556.5** | **901.5** | **974.9** | **899.6** |
+| GigaChat4-37B Q4 | Gigapepyaka | **578.6** | **901.1** | **976.4** | **998.4** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 192.1 | 468.5 | 589.6 | 654.2 |
 | GigaChat4-37B Q6 | Gigapepyaka | **560.5** | **899.7** | **948.7** | **973.5** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 79.5 | 202.6 | 307.5 | 409.3 |
@@ -133,7 +133,7 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | GigaChat4-37B Q8 | applerum MLX-LM | 2.32 | 2.97 | 5.11 | 6.72 |
 | GigaChat4-37B Q8 | Gigapepyaka | **0.49** | **0.94** | **1.09** | **2.10** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.32 | 0.76 | 1.40 | 2.76 |
-| GigaChat4-37B Q4 | Gigapepyaka | **0.23** | **0.57** | **1.05** | **2.28** |
+| GigaChat4-37B Q4 | Gigapepyaka | **0.22** | **0.57** | **1.05** | **2.05** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 0.67 | 1.09 | 1.74 | 3.13 |
 | GigaChat4-37B Q6 | Gigapepyaka | **0.23** | **0.57** | **1.08** | **2.10** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 1.70 | 2.53 | 3.33 | 5.00 |

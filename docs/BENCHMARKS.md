@@ -4104,3 +4104,21 @@ Fresh warm Q6/Q8 comparisons then ran two ABBA rounds per size with two warmups 
 | Warm 2048 | **1009.8 / 1010.0** | 1008.0 / 1008.0 | 2.03 / 2.03 |
 
 At 1024 the nearest Q6/Q8 samples overlap by only 0.06 tok/s, while all eight 2048 Q6 samples exceed every Q8 sample. Raw reports are `target/q6-next/q6downall-vs-q8-warm*`. Refreshed Q6 core prefill rows are warm **600.1/922.0/991.5/1009.8 tok/s** at **0.21/0.56/1.03/2.03 s** TTFT and cold **560.5/899.7/948.7/973.5 tok/s** at **0.23/0.57/1.08/2.10 s**. Q8 warm 1024/2048 refresh to **988.3/1008.0 tok/s** at **1.04/2.03 s**. Fixed64 is unchanged because its 19-token prompt does not enter these MPP prefill cells.
+
+
+## 1.0.5 Q4 cold prologue fusion and load prewarm
+
+Cold single-chunk Q4 2048 now uses the existing exact fused GDN prefill prologue, matching the Q6/Q8 policy. The prologue's `LOG_DECAY=false` and `LOG_DECAY=true` Metal specializations are also prewarmed at model load for GDN checkpoints. This removes the remaining cold-Q4-2048 unfused dispatch asymmetry and moves first-use prologue compilation out of measured prefill. Arithmetic, recurrent state, routing, and output hashes are unchanged.
+
+Qualification compared the saved 1.0.4 binary with the candidate using fresh-process ABBA order, no warmup, one sample, seed-zero prompts, EOS disabled, and speculation off. Cold 2048 ran four rounds; 128/512/1024 ran two. All quiet-run reports were accepted and every sample retained `5653b365...`, `b3e0adaf...`, `cec7aba2...`, or `835fffb4...` by size.
+
+| Cell | 1.0.4 tok/s mean / median (range) | Candidate tok/s mean / median (range) | Mean / median change |
+|---|---:|---:|---:|
+| Cold 128 | 571.4 / 574.7 (553.3–582.8) | **578.6 / 578.6** (578.4–578.9) | **+1.26% / +0.67%** |
+| Cold 512 | 899.3 / 899.2 (898.4–900.2) | **901.1 / 901.3** (896.7–905.1) | **+0.21% / +0.23%** |
+| Cold 1024 | 973.8 / 974.5 (966.9–979.2) | **976.4 / 976.5** (974.1–978.5) | **+0.27% / +0.21%** |
+| Cold 2048 | 986.2 / 986.1 (984.5–989.1) | **998.4 / 998.9** (995.0–1000.5) | **+1.23% / +1.31%** |
+
+Every 2048 candidate process exceeded every control. The smaller 512/1024 gains retain their first-round reversals and overlapping ranges; they support a neutral-to-positive no-regression result rather than a large standalone claim. Candidate load time at 2048 increased by about 0.05 s mean, while TTFT fell to 2.05 s. Raw reports are `target/q6-next/q4prologue-qual*`.
+
+Refreshed Q4 cold rows are **578.6/901.1/976.4/998.4 tok/s** at **0.22/0.57/1.05/2.05 s** TTFT. These exceed the current Q6 cold core rows at every size. Fixed64, warm execution, Q6/Q8 dispatch, and all golden outputs are unchanged; the additional load prewarm is outside measured warm throughput.

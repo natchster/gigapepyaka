@@ -372,24 +372,18 @@ fn chunked_prefill_default_starts_above_the_text_fixture_range() {
 fn fused_prepare_default_covers_only_the_validated_prompt_ranges() {
     for tokens in 1..=512 {
         assert_eq!(
-            fused_prefill_prologue_enabled(tokens, tokens, false, 8),
+            fused_prefill_prologue_enabled(tokens, tokens, 8),
             (96..=176).contains(&tokens) || (256..=384).contains(&tokens) || tokens == 512,
             "tokens={tokens}"
         );
     }
-    assert!(!fused_prefill_prologue_enabled(512, 2048, false, 8));
-    assert!(!fused_prefill_prologue_enabled(1024, 2048, false, 8));
-    assert!(!fused_prefill_prologue_enabled(2048, 1024, false, 8));
+    assert!(!fused_prefill_prologue_enabled(512, 2048, 8));
+    assert!(!fused_prefill_prologue_enabled(1024, 2048, 8));
+    assert!(!fused_prefill_prologue_enabled(2048, 1024, 8));
     for bits in [4, 6, 8] {
-        assert!(fused_prefill_prologue_enabled(1024, 1024, false, bits));
+        assert!(fused_prefill_prologue_enabled(1024, 1024, bits));
+        assert!(fused_prefill_prologue_enabled(2048, 2048, bits));
     }
-    assert!(fused_prefill_prologue_enabled(2048, 2048, false, 8));
-    assert!(fused_prefill_prologue_enabled(2048, 2048, false, 6));
-    assert!(!fused_prefill_prologue_enabled(2048, 2048, false, 4));
-    for bits in [4, 6, 8] {
-        assert!(fused_prefill_prologue_enabled(1024, 1024, true, bits));
-    }
-    assert!(fused_prefill_prologue_enabled(2048, 2048, true, 8));
 }
 
 #[test]
