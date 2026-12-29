@@ -4122,3 +4122,28 @@ Qualification compared the saved 1.0.4 binary with the candidate using fresh-pro
 Every 2048 candidate process exceeded every control. The smaller 512/1024 gains retain their first-round reversals and overlapping ranges; they support a neutral-to-positive no-regression result rather than a large standalone claim. Candidate load time at 2048 increased by about 0.05 s mean, while TTFT fell to 2.05 s. Raw reports are `target/q6-next/q4prologue-qual*`.
 
 Refreshed Q4 cold rows are **578.6/901.1/976.4/998.4 tok/s** at **0.22/0.57/1.05/2.05 s** TTFT. These exceed the current Q6 cold core rows at every size. Fixed64, warm execution, Q6/Q8 dispatch, and all golden outputs are unchanged; the additional load prewarm is outside measured warm throughput.
+
+
+## 1.0.6 External-engine audit and Q4 cold roofline
+
+### Mainstream GigaChat4 support and warm Q6 benchmark
+
+The current source audit found no independent mainline MLX-LM GigaChat4 implementation. oMLX PR #5917 adds a GigaChat4 DFlash drafter target, not a standalone base-model runtime. Mainline Ollama inherits llama.cpp architecture support, where GigaChat4 remains unmerged. The viable local alternative is [llama.cpp PR #32767](https://github.com/ggml-org/llama.cpp/pull/32767), built at `b7d68b6` with Metal on the M4 Pro.
+
+The benchmark used the existing local official Q6_K GGUF, `-ngl 999 -fa on -b 2048 -ub 1024`, three repetitions, and two fresh processes. Both quiet-run reports were accepted. A separate greedy chat check generated `Столица России — Москва.` correctly. Values below pool the two process means; raw JSON is `target/q6-next/llamacpp-q6-warm{,2}.attempt1.log`.
+
+| Implementation | 128 prefill | 512 prefill | 1024 prefill | 2048 prefill | TTFT 128/512/1024/2048, s |
+|---|---:|---:|---:|---:|---:|
+| applerum MLX-LM | 365.2 | 579.8 | 587.9 | **645.8** | 0.35 / 0.88 / 1.74 / **3.18** |
+| llama.cpp PR32767 | **431.8** | **623.8** | **626.9** | 546.1 | **0.30 / 0.82 / 1.63** / 3.75 |
+| Gigapepyaka | **600.1** | **922.0** | **991.5** | **1009.8** | **0.21 / 0.56 / 1.03 / 2.03** |
+
+llama.cpp is therefore the stronger external reference at 128/512/1024, while applerum remains stronger at 2048. Future comparisons should use the best external cell rather than assuming applerum is always the control. Gigapepyaka remains faster than both at every warm prefill size, so there is no production engine switch. These are synthetic warm-prefill results; the separate llama.cpp chat check establishes basic semantic execution, not fixed64 equivalence.
+
+### Why the Q4/Q6 cold difference is small
+
+Current synchronized cold-2048 profiles measured Q4/Q6 grouped experts at 30.43/29.29 ms per layer and dense GDN input projections at 18.41/18.41 ms. Isolated real-route shared-stage MPP measured Q4/Q6 gate/up at 9.48/9.63 ms and down at 9.53/9.69 ms: Q4 retains only about a 1.6% projection advantage despite half the packed weight bytes. After dequantization both formats write the same BF16 tiles and execute the same MPP matrix operations. Dense Q4 GDN input already reaches about 7.12 TFLOP/s at 2048, so the remaining opportunity is common MMA/staging efficiency rather than weight bandwidth alone.
+
+An exact adaptive-Q4 lookup-table prototype used separate low/high-nibble tables to preserve rounding while halving dequantization FMAs. It passed the full Q4 MPP bitwise matrix but regressed settled cold-128 throughput from about 577.2 to 447.3 tok/s median because threadgroup lookups cost more than the saved arithmetic. It was reverted; the patch is `target/q6-next/q4-lut-rejected.patch`.
+
+Fallback screens at cold 2048 measured default 1003.4 tok/s, separate SwiGLU 1001.7, no multirow GatedNorm 1000.6, no dense shared stage 994.7, SGS4 670.2, and no MoE shared stage 785.8. The current default remains best. A 24 GiB Q4 wired limit improved cold 128/512/1024/2048 means by 3.75%/0.64%/0.64%/0.25%, but warm 128 regressed 0.39% mean and 0.41% median, so it is only an opt-in for cold-dedicated processes (`GIGA_WIRED_LIMIT_GIB=24`), not a new default. Raw reports are `target/q6-next/q4research-*`, `q4fallback2k-*`, and `q4wiredqual*`. No Q4 source default changed in 1.0.6.

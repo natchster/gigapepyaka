@@ -72,7 +72,7 @@ The server provides health/readiness, model discovery, and streaming or non-stre
 
 Measurements use the reference M4 Pro/64 GB and the local checkpoints identified below. Values are arithmetic means. Fixed64 uses 19 explicit input IDs and 64 greedy output tokens; round-trip throughput includes prefill and detokenization. Splash uses streaming HTTP and DFlash2; its warm prefill uses unique seeded prompts to prevent prefix-cache hits. Full conditions, output hashes, memory data, and historical controls are in [benchmark evidence](docs/BENCHMARKS.md).
 
-Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4's refreshed cold rows exceed current Q6 at every size. Q6 leads fresh Q8 warm prefill and fixed64; cold Q6 leads Q8 at 128/512/1K and fixed64, with 2K on par.
+Gigapepyaka leads every fresh warm GigaChat comparison, including llama.cpp PR32767. Q4's refreshed cold rows exceed current Q6 at every size. Q6 leads fresh Q8 warm prefill and fixed64; cold Q6 leads Q8 at 128/512/1K and fixed64, with 2K on par.
 
 ### Warm prefill tok/s
 
@@ -83,6 +83,7 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | GigaChat4-37B Q4 | applerum MLX-LM | 425.5 | 652.3 | 671.2 | 697.6 |
 | GigaChat4-37B Q4 | Gigapepyaka | **632.9** | **925.4** | **985.8** | **879.0** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 365.2 | 579.8 | 587.9 | 645.8 |
+| GigaChat4-37B Q6 | llama.cpp PR32767 Q6_K | 431.8 | 623.8 | 626.9 | 546.1 |
 | GigaChat4-37B Q6 | Gigapepyaka | **600.1** | **922.0** | **991.5** | **1009.8** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 352.6 | 628.8 | 577.9 | 564.1 |
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 431.0 | 802.0 | 943.0 | 978.8 |
@@ -96,6 +97,7 @@ Gigapepyaka leads every fresh warm GigaChat comparison with current applerum. Q4
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.30 | 0.79 | 1.53 | 2.94 |
 | GigaChat4-37B Q4 | Gigapepyaka | **0.20** | **0.55** | **1.04** | **2.33** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 0.35 | 0.88 | 1.74 | 3.18 |
+| GigaChat4-37B Q6 | llama.cpp PR32767 Q6_K | 0.30 | 0.82 | 1.63 | 3.75 |
 | GigaChat4-37B Q6 | Gigapepyaka | **0.21** | **0.56** | **1.03** | **2.03** |
 | Qwen4-35B-A3B oQ4e | MLX-VLM, historical | 0.36 | 0.81 | 1.77 | 3.63 |
 | Qwen4-35B-A3B Q8 | Splash 1.9.3 DFlash2, HTTP | 0.30 | 0.64 | 1.09 | 2.09 |
