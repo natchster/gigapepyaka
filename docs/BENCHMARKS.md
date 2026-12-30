@@ -4147,3 +4147,23 @@ Current synchronized cold-2048 profiles measured Q4/Q6 grouped experts at 30.43/
 An exact adaptive-Q4 lookup-table prototype used separate low/high-nibble tables to preserve rounding while halving dequantization FMAs. It passed the full Q4 MPP bitwise matrix but regressed settled cold-128 throughput from about 577.2 to 447.3 tok/s median because threadgroup lookups cost more than the saved arithmetic. It was reverted; the patch is `target/q6-next/q4-lut-rejected.patch`.
 
 Fallback screens at cold 2048 measured default 1003.4 tok/s, separate SwiGLU 1001.7, no multirow GatedNorm 1000.6, no dense shared stage 994.7, SGS4 670.2, and no MoE shared stage 785.8. The current default remains best. A 24 GiB Q4 wired limit improved cold 128/512/1024/2048 means by 3.75%/0.64%/0.64%/0.25%, but warm 128 regressed 0.39% mean and 0.41% median, so it is only an opt-in for cold-dedicated processes (`GIGA_WIRED_LIMIT_GIB=24`), not a new default. Raw reports are `target/q6-next/q4research-*`, `q4fallback2k-*`, and `q4wiredqual*`. No Q4 source default changed in 1.0.6.
+
+
+## 1.0.7 llama.cpp Q4 and Q8 warm-prefill baselines
+
+The official Q4_K_M and Q8_0 GGUFs were downloaded from `ai-sage/GigaChat4-37B-A4B-GGUF` at repository revision `833bd9ec...` and benchmarked with the same llama.cpp PR32767 `b7d68b6` Metal build used for Q6. Conditions were `-ngl 999 -fa on -b 2048 -ub 1024`, three repetitions, and two fresh processes per quantization. All four quiet-run reports were accepted. Separate greedy chat checks for both Q4 and Q8 generated `Столица России — Москва.` correctly.
+
+Values pool the two process means. Throughput is warm prefill tok/s; TTFT is seconds.
+
+| Model | Implementation | 128 | 512 | 1024 | 2048 | TTFT 128/512/1024/2048 |
+|---|---|---:|---:|---:|---:|---:|
+| Q4 | applerum MLX-LM | 425.5 | **652.3** | **671.2** | **697.6** | 0.30 / **0.79 / 1.53 / 2.94** |
+| Q4 | llama.cpp PR32767 | **443.1** | 636.1 | 625.1 | 537.9 | **0.29** / 0.80 / 1.64 / 3.81 |
+| Q4 | Gigapepyaka | **632.9** | **925.4** | **985.8** | **879.0** | **0.20 / 0.55 / 1.04 / 2.33** |
+| Q8 | applerum MLX-LM | 413.1 | **654.6** | **651.0** | **628.9** | 0.31 / **0.78 / 1.58 / 3.26** |
+| Q8 | llama.cpp PR32767 | **437.1** | 623.2 | 620.7 | 524.3 | **0.29** / 0.82 / 1.65 / 3.91 |
+| Q8 | Gigapepyaka | **566.7** | **909.2** | **988.3** | **1008.0** | **0.23 / 0.56 / 1.04 / 2.03** |
+
+For Q4 and Q8, llama.cpp is the best external reference only at warm 128; applerum remains the stronger external reference at 512/1024/2048. This completes the per-cell baseline policy: Q6 uses llama.cpp through 1024 and applerum at 2048, while Q4/Q8 use llama.cpp only at 128. Gigapepyaka remains faster than both external implementations at every warm prefill size, so there is no production engine switch.
+
+Raw reports are `target/q6-next/llamacpp-q{4,8}-warm{1,2}.attempt1.log`; acceptance logs are `llamacpp-q{4,8}-accept.log`. The GGUFs remain local benchmark artifacts under `target/gguf-models/` and are not committed.

@@ -79,8 +79,10 @@ Gigapepyaka leads every fresh warm GigaChat comparison, including llama.cpp PR32
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 413.1 | 654.6 | 651.0 | 628.9 |
+| GigaChat4-37B Q8 | llama.cpp PR32767 Q8_0 | 437.1 | 623.2 | 620.7 | 524.3 |
 | GigaChat4-37B Q8 | Gigapepyaka | **566.7** | **909.2** | **988.3** | **1008.0** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 425.5 | 652.3 | 671.2 | 697.6 |
+| GigaChat4-37B Q4 | llama.cpp PR32767 Q4_K_M | 443.1 | 636.1 | 625.1 | 537.9 |
 | GigaChat4-37B Q4 | Gigapepyaka | **632.9** | **925.4** | **985.8** | **879.0** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 365.2 | 579.8 | 587.9 | 645.8 |
 | GigaChat4-37B Q6 | llama.cpp PR32767 Q6_K | 431.8 | 623.8 | 626.9 | 546.1 |
@@ -93,8 +95,10 @@ Gigapepyaka leads every fresh warm GigaChat comparison, including llama.cpp PR32
 | Model | Implementation | 128 | 512 | 1024 | 2048 |
 |---|---|---:|---:|---:|---:|
 | GigaChat4-37B Q8 | applerum MLX-LM | 0.31 | 0.78 | 1.58 | 3.26 |
+| GigaChat4-37B Q8 | llama.cpp PR32767 Q8_0 | 0.29 | 0.82 | 1.65 | 3.91 |
 | GigaChat4-37B Q8 | Gigapepyaka | **0.23** | **0.56** | **1.04** | **2.03** |
 | GigaChat4-37B Q4 | applerum MLX-LM | 0.30 | 0.79 | 1.53 | 2.94 |
+| GigaChat4-37B Q4 | llama.cpp PR32767 Q4_K_M | 0.29 | 0.80 | 1.64 | 3.81 |
 | GigaChat4-37B Q4 | Gigapepyaka | **0.20** | **0.55** | **1.04** | **2.33** |
 | GigaChat4-37B Q6 | applerum MLX-LM | 0.35 | 0.88 | 1.74 | 3.18 |
 | GigaChat4-37B Q6 | llama.cpp PR32767 Q6_K | 0.30 | 0.82 | 1.63 | 3.75 |
